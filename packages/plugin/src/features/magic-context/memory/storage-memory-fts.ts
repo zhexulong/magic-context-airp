@@ -79,6 +79,181 @@ export function sanitizeFtsQuery(query: string): string {
     return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(" ");
 }
 
+const CJK_CHAR_REGEX = /\p{Script=Han}/u;
+const CJK_RUN_REGEX = /\p{Script=Han}+/gu;
+const ASCII_WORD_REGEX = /[A-Za-z0-9_]{2,}/gu;
+const CJK_STOP_BIGRAMS = new Set([
+	"今天",
+	"现在",
+	"这里",
+	"那里",
+	"那边",
+	"这边",
+	"我们",
+	"你们",
+	"他们",
+	"什么",
+	"怎么",
+	"可以",
+	"好的",
+	"因为",
+	"所以",
+	"一个",
+	"一下",
+	"农场",
+	"牧场",
+	"箱子",
+	"工具",
+]);
+
+const cjkFtsTableCache = new WeakMap<Database, boolean>();
+
+export function hasMemoryCjkFtsTable(db: Database): boolean {
+	const cached = cjkFtsTableCache.get(db);
+	if (cached === true) return true;
+	const exists = Boolean(
+		db
+			.prepare(
+				"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_cjk_fts'",
+			)
+			.get(),
+	);
+	if (exists) cjkFtsTableCache.set(db, true);
+	return exists;
+}
+
+/** Tokenize text into ASCII terms plus overlapping CJK bigrams/trigrams for FTS5 indexing. */
+export function tokenizeForCjkFts(text: string): string {
+	const tokens = new Set<string>();
+	for (const match of text.match(CJK_RUN_REGEX) ?? []) {
+		if (match.length === 1) {
+			tokens.add(match);
+			continue;
+		}
+		for (let i = 0; i <= match.length - 2; i += 1) {
+			tokens.add(match.slice(i, i + 2));
+			if (i <= match.length - 3) tokens.add(match.slice(i, i + 3));
+		}
+	}
+	for (const ascii of text.match(ASCII_WORD_REGEX) ?? []) {
+		tokens.add(ascii.toLowerCase());
+	}
+	return [...tokens].join(" ");
+}
+
+export function extractDistinctiveCjkQueryTokens(query: string): string[] {
+	const tokens: string[] = [];
+	const seen = new Set<string>();
+	for (const run of query.match(CJK_RUN_REGEX) ?? []) {
+		for (let i = 0; i <= run.length - 2; i += 1) {
+			const bigram = run.slice(i, i + 2);
+			if (CJK_STOP_BIGRAMS.has(bigram) || seen.has(bigram)) continue;
+			seen.add(bigram);
+			tokens.push(bigram);
+		}
+	}
+	for (const ascii of query.match(ASCII_WORD_REGEX) ?? []) {
+		const lower = ascii.toLowerCase();
+		if (seen.has(lower)) continue;
+		seen.add(lower);
+		tokens.push(lower);
+	}
+	return tokens.slice(0, 16);
+}
+
+export function syncMemoryCjkFtsRow(
+	db: Database,
+	memoryId: number,
+	content: string,
+	category: string,
+): void {
+	if (!hasMemoryCjkFtsTable(db)) return;
+	const tokens = tokenizeForCjkFts(content);
+	db.prepare("DELETE FROM memories_cjk_fts WHERE rowid = ?").run(memoryId);
+	if (tokens.length > 0) {
+		db.prepare(
+			"INSERT INTO memories_cjk_fts(rowid, content_tokens, category) VALUES (?, ?, ?)",
+		).run(memoryId, tokens, category);
+	}
+}
+
+export function deleteMemoryCjkFtsRow(db: Database, memoryId: number): void {
+	if (!hasMemoryCjkFtsTable(db)) return;
+	db.prepare("DELETE FROM memories_cjk_fts WHERE rowid = ?").run(memoryId);
+}
+
+function scoreCjkTokenOverlap(content: string, queryTokens: readonly string[]): number {
+	const lower = content.toLowerCase();
+	let hits = 0;
+	for (const token of queryTokens) {
+		if (lower.includes(token)) hits += 1;
+	}
+	return hits;
+}
+
+function searchMemoriesCjkFts(
+	db: Database,
+	projectPaths: readonly string[],
+	query: string,
+	limit: number,
+	dateRange: MemorySearchDateRange | null,
+	sharingFilter?: { active: boolean; clause: string; params: readonly (string | number)[] },
+): Memory[] {
+	if (!hasMemoryCjkFtsTable(db) || projectPaths.length === 0 || limit <= 0) {
+		return [];
+	}
+	const queryTokens = extractDistinctiveCjkQueryTokens(query);
+	if (queryTokens.length === 0) return [];
+	const matchExpr = queryTokens
+		.map((token) => `"${token.replace(/"/g, '""')}"`)
+		.join(" OR ");
+	const placeholders = projectPaths.map(() => "?").join(", ");
+	const extraClause = sharingFilter?.active ? sharingFilter.clause : "";
+	const extraParams = sharingFilter?.active ? sharingFilter.params : [];
+	const rows = db
+		.prepare(
+			`SELECT ${getMemorySelectColumns(db)} FROM memories_cjk_fts INNER JOIN memories ON memories.id = memories_cjk_fts.rowid WHERE memories.project_path IN (${placeholders}) AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?)${dateRange === null ? "" : " AND memories.created_at BETWEEN ? AND ?"} AND memories_cjk_fts MATCH ?${extraClause} ORDER BY bm25(memories_cjk_fts), memories.updated_at DESC, memories.id ASC LIMIT ?`,
+		)
+		.all(
+			...projectPaths,
+			Date.now(),
+			...(dateRange === null ? [] : [dateRange.from, dateRange.to]),
+			matchExpr,
+			...extraParams,
+			Math.max(limit * 3, limit),
+		)
+		.filter(isMemoryRow)
+		.map(toMemory);
+
+	const minHits = queryTokens.length >= 4 ? 2 : 1;
+	return rows
+		.map((memory) => ({
+			memory,
+			hits: scoreCjkTokenOverlap(memory.content, queryTokens),
+		}))
+		.filter((entry) => entry.hits >= minHits)
+		.sort((left, right) => right.hits - left.hits || right.memory.updatedAt - left.memory.updatedAt)
+		.slice(0, limit)
+		.map((entry) => entry.memory);
+}
+
+function mergeMemoryMatches(
+	primary: readonly Memory[],
+	secondary: readonly Memory[],
+	limit: number,
+): Memory[] {
+	if (secondary.length === 0) return primary.slice(0, limit);
+	const merged: Memory[] = [];
+	const seen = new Set<number>();
+	for (const memory of [...primary, ...secondary]) {
+		if (seen.has(memory.id)) continue;
+		seen.add(memory.id);
+		merged.push(memory);
+		if (merged.length >= limit) break;
+	}
+	return merged;
+}
+
 export function searchMemoriesFTS(
     db: Database,
     projectPath: string,
@@ -119,7 +294,13 @@ export function searchMemoriesFTS(
                 .filter(isMemoryRow);
     }
 
-    return rows.map(toMemory);
+    const ftsMemories = rows.map(toMemory);
+    if (CJK_CHAR_REGEX.test(trimmedQuery)) {
+        const cjkMemories = searchMemoriesCjkFts(db, [projectPath], trimmedQuery, limit, dateRange);
+        return mergeMemoryMatches(cjkMemories, ftsMemories, limit);
+    }
+
+    return ftsMemories;
 }
 
 export function searchMemoriesFTSUnion(
@@ -202,5 +383,18 @@ export function searchMemoriesFTSUnion(
                 .filter(isMemoryRow);
         }
     }
-    return rows.map(toMemory);
+    const ftsMemories = rows.map(toMemory);
+    if (CJK_CHAR_REGEX.test(trimmedQuery)) {
+        const cjkMemories = searchMemoriesCjkFts(
+            db,
+            identities,
+            trimmedQuery,
+            limit,
+            dateRange,
+            sharingFilter,
+        );
+        return mergeMemoryMatches(cjkMemories, ftsMemories, limit);
+    }
+
+    return ftsMemories;
 }

@@ -17,6 +17,7 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
+import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import { log } from "@magic-context/core/shared/logger";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "@magic-context/core/shared/prompt-surface-runtime";
@@ -62,6 +63,7 @@ export interface RegisterToolsOptions {
 		db: ContextDatabase,
 	) => Promise<void>;
 	memoryEnabled?: boolean;
+	memoryDomain?: MemoryDomain;
 	embeddingEnabled?: boolean;
 	gitCommitsEnabled?: boolean;
 	/** Resolve the current directory's project identity using the user-level home-project setting. */
@@ -154,6 +156,7 @@ export function registerMagicContextTools(
 				db: opts.db,
 				ensureProjectRegistered: opts.ensureProjectRegistered,
 				memoryEnabled: opts.memoryEnabled,
+				memoryDomain: opts.memoryDomain,
 				embeddingEnabled: opts.embeddingEnabled,
 				gitCommitsEnabled: opts.gitCommitsEnabled,
 				resolveProjectIdentity,
@@ -166,6 +169,7 @@ export function registerMagicContextTools(
 			db: opts.db,
 			ensureProjectRegistered: opts.ensureProjectRegistered,
 			memoryEnabled: opts.memoryEnabled,
+			memoryDomain: opts.memoryDomain,
 			embeddingEnabled: opts.embeddingEnabled,
 			allowDreamerActions: opts.allowDreamerActions ?? false,
 			resolveProjectIdentity,

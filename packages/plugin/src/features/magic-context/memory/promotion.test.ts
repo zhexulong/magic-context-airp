@@ -620,10 +620,22 @@ describe("promotion", () => {
                         category: "INTERACTION_EPISODE",
                         content: "玩家明确约定以后继续讨论这个未解决的话题。",
                     },
+                    {
+                        category: "INTERACTION_EPISODE",
+                        content: "明天等这批土豆收获后再一起规划下矿。",
+                    },
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "你习惯把矿石存在门口蓝箱子的位置。",
+                    },
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "今天我收了12个防风草。",
+                    },
                 ],
                 "ongoing-interaction",
             );
-            expect(getMemoryCount(db)).toBe(2);
+            expect(getMemoryCount(db)).toBe(4);
         });
 
         it("skips SESSION_NOTES category", () => {

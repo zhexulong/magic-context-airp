@@ -20,6 +20,7 @@ import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
+import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import {
 	directoryHasGitMetadata,
 	resolveProjectIdentityForSession,
@@ -43,47 +44,57 @@ import { type Static, Type } from "typebox";
 
 const DEFAULT_LIMIT = 10;
 
-const ParamsSchema = Type.Object(
-	{
-		query: Type.Optional(
-			Type.String({
-				description:
-					"A natural-language question carrying the exact terms you expect in the answer.",
-			}),
-		),
-		limit: Type.Optional(
-			Type.Number({
-				description: "Maximum results (default 10).",
-			}),
-		),
-		from: Type.Optional(
-			Type.String({
-				description: "Earliest date, YYYY-MM-DD (inclusive).",
-			}),
-		),
-		to: Type.Optional(
-			Type.String({
-				description: "Latest date, YYYY-MM-DD (inclusive; default open).",
-			}),
-		),
-		sources: Type.Optional(
-			Type.Array(
-				Type.Union([
-					Type.Literal("memory"),
-					Type.Literal("message"),
-					Type.Literal("git_commit"),
-					Type.Literal("primer"),
-					Type.Literal("note"),
-				]),
-				{
+const ALL_SEARCH_SOURCES = [
+	"memory",
+	"message",
+	"git_commit",
+	"primer",
+	"note",
+] as const;
+
+const ONGOING_INTERACTION_SEARCH_SOURCES = [
+	"memory",
+	"message",
+	"primer",
+	"note",
+] as const;
+
+function buildSearchParamsSchema(sourcesList: readonly (typeof ALL_SEARCH_SOURCES)[number][]) {
+	return Type.Object(
+		{
+			query: Type.Optional(
+				Type.String({
+					description:
+						"A natural-language question carrying the exact terms you expect in the answer.",
+				}),
+			),
+			limit: Type.Optional(
+				Type.Number({
+					description: "Maximum results (default 10).",
+				}),
+			),
+			from: Type.Optional(
+				Type.String({
+					description: "Earliest date, YYYY-MM-DD (inclusive).",
+				}),
+			),
+			to: Type.Optional(
+				Type.String({
+					description: "Latest date, YYYY-MM-DD (inclusive; default open).",
+				}),
+			),
+			sources: Type.Optional(
+				Type.Array(Type.Union(sourcesList.map((source) => Type.Literal(source))), {
 					description:
 						"Restrict to these sources; omitting it or passing [] searches every source.",
-				},
+				}),
 			),
-		),
-	},
-	{ additionalProperties: true },
-);
+		},
+		{ additionalProperties: true },
+	);
+}
+
+const ParamsSchema = buildSearchParamsSchema(ALL_SEARCH_SOURCES);
 
 type CtxSearchParams = Static<typeof ParamsSchema>;
 
@@ -109,6 +120,7 @@ export interface CtxSearchToolDeps {
 	memoryEnabled?: boolean;
 	embeddingEnabled?: boolean;
 	gitCommitsEnabled?: boolean;
+	memoryDomain?: MemoryDomain;
 	/** Resolve a directory's project identity, allowing home only when user-level configuration enables it. */
 	resolveProjectIdentity?: (directory: string) => string | undefined;
 }
@@ -118,11 +130,16 @@ export function createCtxSearchTool(
 ): ToolDefinition<typeof ParamsSchema> {
 	const resolveProject =
 		deps.resolveProjectIdentity ?? resolveProjectIdentityForSession;
+	const allowedSources =
+		deps.memoryDomain === "ongoing-interaction"
+			? ONGOING_INTERACTION_SEARCH_SOURCES
+			: ALL_SEARCH_SOURCES;
+	const schema = buildSearchParamsSchema(allowedSources) as typeof ParamsSchema;
 	return {
 		name: "ctx_search",
 		label: "Magic Context: Search",
 		description: CTX_SEARCH_DESCRIPTION,
-		parameters: ParamsSchema,
+		parameters: schema,
 		async execute(
 			_toolCallId,
 			params: CtxSearchParams,
@@ -138,8 +155,8 @@ export function createCtxSearchTool(
 				sources: {
 					type: "array",
 					items: "string",
-					maxItems: 5,
-					values: ["memory", "message", "git_commit", "primer", "note"],
+					maxItems: allowedSources.length,
+					values: [...allowedSources],
 				},
 			});
 			const query = params.query?.trim();
@@ -186,7 +203,9 @@ export function createCtxSearchTool(
 				? snapshot.historyEnabled
 				: deps.embeddingEnabled;
 			const gitCommitsEnabled =
-				snapshot?.gitCommitEnabled ?? deps.gitCommitsEnabled ?? false;
+				deps.memoryDomain === "ongoing-interaction"
+					? false
+					: (snapshot?.gitCommitEnabled ?? deps.gitCommitsEnabled ?? false);
 
 			// Only search message history up to the last compartment boundary —
 			// anything after that (the live tail, including the current turn) is

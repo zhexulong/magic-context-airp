@@ -73,6 +73,9 @@ export function promoteSessionFactsDurable(
 ): PromoteSessionFactsDurableResult {
     const newMemoryRefs: PromotedMemoryRef[] = [];
     let factsPromoted = 0;
+    let rejectedCategory = 0;
+    let rejectedAdmission = 0;
+    let rejectedExclusion = 0;
     for (const fact of facts) {
         if (
             !fact ||
@@ -83,17 +86,20 @@ export function promoteSessionFactsDurable(
             continue;
         }
         if (!isPromotableCategory(fact.category, domain)) {
+            rejectedCategory += 1;
             continue;
         }
         if (
             domain === "ongoing-interaction" &&
             !isOngoingInteractionDurableFactAdmissible(fact.category, fact.content)
         ) {
+            rejectedAdmission += 1;
             continue;
         }
         // Candidate-time exclusion check. A second check immediately before
         // insertion closes the asynchronous/candidate-to-commit race.
         if (!areMemorySourcesEligible(db, projectPath, fact.sourceRefs)) {
+            rejectedExclusion += 1;
             continue;
         }
 
@@ -131,6 +137,13 @@ export function promoteSessionFactsDurable(
         const memory = insertMemory(db, memoryInput);
         newMemoryRefs.push({ memoryId: memory.id, content: memory.content });
         factsPromoted += 1;
+    }
+
+    if (rejectedCategory > 0 || rejectedAdmission > 0 || rejectedExclusion > 0) {
+        sessionLog(
+            sessionId,
+            `[promotion] domain=${domain} candidates=${facts.length} promoted=${factsPromoted} rejected_category=${rejectedCategory} rejected_admission=${rejectedAdmission} rejected_exclusion=${rejectedExclusion}`,
+        );
     }
 
     return { newMemoryRefs, factsPromoted };

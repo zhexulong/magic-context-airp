@@ -2005,6 +2005,7 @@ async function startPiMagicContextRuntime(
 		expandTools: config.historian?.expand_tools,
 		db,
 		ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
+		memoryDomain: config.memory.domain,
 		// Main extension entry never gets the dreamer-only ctx_memory
 		// surface — those actions are reserved for dreamer subagents
 		// loaded via subagent-entry.ts with the

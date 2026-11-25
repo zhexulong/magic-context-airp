@@ -61,6 +61,10 @@ import {
 	V2_MEMORY_CATEGORIES,
 } from "@magic-context/core/features/magic-context/memory";
 import {
+	factCategoriesForDomain,
+	type MemoryDomain,
+} from "@magic-context/core/features/magic-context/memory/domain";
+import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
@@ -111,59 +115,75 @@ const DREAMER_ONLY_ACTIONS: ReadonlySet<CtxMemoryAction> = new Set(["list"]);
 
 const GET_MAX_IDS = 20;
 
-const ParamsShape = {
-	action: Type.Optional(
-		Type.Union(
-			PRIMARY_ACTIONS.map((a) => Type.Literal(a)),
-			{
-				description: "write | update | archive | merge | get",
-			},
+function memoryCategoriesForTool(
+	memoryDomain?: MemoryDomain,
+): readonly string[] {
+	return memoryDomain === "ongoing-interaction"
+		? factCategoriesForDomain("ongoing-interaction")
+		: V2_MEMORY_CATEGORIES;
+}
+
+function buildParamsShape(categories: readonly string[]) {
+	return {
+		action: Type.Optional(
+			Type.Union(
+				PRIMARY_ACTIONS.map((a) => Type.Literal(a)),
+				{
+					description: "write | update | archive | merge | get",
+				},
+			),
 		),
-	),
-	content: Type.Optional(
-		Type.String({
-			description:
-				"The memory text — one standalone fact (write, update, merge).",
-		}),
-	),
-	category: Type.Optional(
-		Type.Union(
-			V2_MEMORY_CATEGORIES.map((c) => Type.Literal(c)),
-			{
+		content: Type.Optional(
+			Type.String({
 				description:
-					"Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
-			},
+					"The memory text — one standalone fact (write, update, merge).",
+			}),
 		),
-	),
-	ids: Type.Optional(
-		Type.Array(Type.Number(), {
-			description:
-				"Memory ids from <project-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get.",
-		}),
-	),
-	reason: Type.Optional(
-		Type.String({
-			description: "Why it is being archived (optional).",
-		}),
-	),
-};
-const ListParamsSchema = Type.Object(
-	{
 		category: Type.Optional(
 			Type.Union(
-				V2_MEMORY_CATEGORIES.map((category) => Type.Literal(category)),
+				categories.map((c) => Type.Literal(c)),
 				{
 					description:
 						"Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
 				},
 			),
 		),
-		limit: Type.Optional(
-			Type.Number({ description: "Max results for list (default 10)." }),
+		ids: Type.Optional(
+			Type.Array(Type.Number(), {
+				description:
+					"Memory ids from <project-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get.",
+			}),
 		),
-	},
-	{ additionalProperties: true },
-);
+		reason: Type.Optional(
+			Type.String({
+				description: "Why it is being archived (optional).",
+			}),
+		),
+	};
+}
+
+function buildListParamsSchema(categories: readonly string[]) {
+	return Type.Object(
+		{
+			category: Type.Optional(
+				Type.Union(
+					categories.map((category) => Type.Literal(category)),
+					{
+						description:
+							"Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
+					},
+				),
+			),
+			limit: Type.Optional(
+				Type.Number({ description: "Max results for list (default 10)." }),
+			),
+		},
+		{ additionalProperties: true },
+	);
+}
+
+const ParamsShape = buildParamsShape(V2_MEMORY_CATEGORIES);
+const ListParamsSchema = buildListParamsSchema(V2_MEMORY_CATEGORIES);
 type CtxMemoryListParams = Static<typeof ListParamsSchema>;
 
 const PrimaryParamsSchema = Type.Object(ParamsShape, {
@@ -172,23 +192,27 @@ const PrimaryParamsSchema = Type.Object(ParamsShape, {
 // The primary schema omits `limit`: it only sizes the list action, which primary
 // agents cannot run (ctx_memory_list advertises it). `additionalProperties: true`
 // keeps older calls that still carry `limit` valid. The dreamer schema keeps it.
-const DreamerParamsSchema = Type.Object(
-	{
-		...ParamsShape,
-		limit: Type.Optional(
-			Type.Number({
-				description: "Max results for list (default 10).",
-			}),
-		),
-		superseded_by: Type.Optional(
-			Type.Number({
-				description:
-					"Active same-project/category memory that survives a curate consolidation",
-			}),
-		),
-	},
-	{ additionalProperties: true },
-);
+function buildDreamerParamsSchema(shape: ReturnType<typeof buildParamsShape>) {
+	return Type.Object(
+		{
+			...shape,
+			limit: Type.Optional(
+				Type.Number({
+					description: "Max results for list (default 10).",
+				}),
+			),
+			superseded_by: Type.Optional(
+				Type.Number({
+					description:
+						"Active same-project/category memory that survives a curate consolidation",
+				}),
+			),
+		},
+		{ additionalProperties: true },
+	);
+}
+
+const DreamerParamsSchema = buildDreamerParamsSchema(ParamsShape);
 
 type CtxMemoryParams = Static<typeof DreamerParamsSchema>;
 
@@ -384,19 +408,28 @@ export interface CtxMemoryToolDeps {
 	/** When true, Curate-only execution fields and guards are enabled. The separate
 	 *  ctx_memory_list registration uses this mode to reuse the list handler. */
 	allowDreamerActions?: boolean;
+	/** Active memory domain; controls category schema exposed to the agent. */
+	memoryDomain?: MemoryDomain;
 }
 
 export function createCtxMemoryTool(
 	deps: CtxMemoryToolDeps,
 ): ToolDefinition<typeof PrimaryParamsSchema | typeof DreamerParamsSchema> {
 	const dreamerAllowed = deps.allowDreamerActions === true;
+	const allowedCategories = memoryCategoriesForTool(deps.memoryDomain);
+	const shape = buildParamsShape(allowedCategories);
+	const parameters = (
+		dreamerAllowed
+			? buildDreamerParamsSchema(shape)
+			: Type.Object(shape, { additionalProperties: true })
+	) as typeof PrimaryParamsSchema | typeof DreamerParamsSchema;
 	const resolveProject =
 		deps.resolveProjectIdentity ?? resolveProjectIdentityForSession;
 	return {
 		name: "ctx_memory",
 		label: "Magic Context: Memory",
 		description: CTX_MEMORY_DESCRIPTION,
-		parameters: dreamerAllowed ? DreamerParamsSchema : PrimaryParamsSchema,
+		parameters,
 		async execute(
 			_toolCallId,
 			params: CtxMemoryParams,
@@ -407,7 +440,7 @@ export function createCtxMemoryTool(
 			params = unwrapImitatedReducedArgs(params, ["action"], {
 				action: { type: "enum", values: ALL_ACTIONS },
 				content: "string",
-				category: { type: "enum", values: V2_MEMORY_CATEGORIES },
+				category: { type: "enum", values: allowedCategories },
 				ids: { type: "array", items: "number", maxItems: 100 },
 				limit: "number",
 				reason: "string",
@@ -1042,11 +1075,14 @@ export function createCtxMemoryListTool(
 		...deps,
 		allowDreamerActions: true,
 	});
+	const listSchema = buildListParamsSchema(
+		memoryCategoriesForTool(deps.memoryDomain),
+	) as typeof ListParamsSchema;
 	return {
 		name: "ctx_memory_list",
 		label: "Magic Context: Memory List",
 		description: CTX_MEMORY_LIST_DESCRIPTION,
-		parameters: ListParamsSchema,
+		parameters: listSchema,
 		async execute(
 			toolCallId,
 			params: CtxMemoryListParams,

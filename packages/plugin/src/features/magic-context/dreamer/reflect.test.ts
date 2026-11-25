@@ -212,4 +212,65 @@ describe("createDreamTaskExecutor — reflect", () => {
         expect(written).toContain("CONSTRAINTS");
         expect(written).not.toContain("INTERACTION_EPISODE");
     });
+
+    test("falls back to meaningful message_history_fts dialogue when compartments is empty and skips pure mechanical turns", async () => {
+        const seedShortSession = (userContent: string) => {
+            const database = freshDb();
+            insertMemory(database, {
+                projectPath: PROJECT,
+                category: "SEMANTIC_MEMORY",
+                content: "Existing baseline anchor.",
+            });
+            database
+                .prepare(
+                    `INSERT INTO session_meta (session_id, last_response_time, cached_m0_project_identity)
+                     VALUES (?, ?, ?)`,
+                )
+                .run("short-ses", Date.now(), PROJECT);
+            database
+                .prepare(
+                    `INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
+                     VALUES (?, ?, ?, ?, ?)`,
+                )
+                .run("short-ses", "1", "m1", "user", userContent);
+            return database;
+        };
+
+        // 1) Pure mechanical receipt turns with 0 compartments -> skipped without calling LLM.
+        db = seedShortSession("<world-state>Day 1</world-state>\n<execution-result>settled</execution-result>");
+        const skippedPrompts: string[] = [];
+        const skippedExecutor = createDreamTaskExecutor({
+            client: reflectClient("<learnings></learnings>", skippedPrompts) as never,
+            sessionDirectory: PROJECT,
+            openOpenCodeDb: () => null,
+            memoryDomain: "ongoing-interaction",
+        });
+        const skippedOutcome = await skippedExecutor(
+            { task: "reflect", schedule: "", timeoutMinutes: 20 },
+            { db, projectIdentity: PROJECT, holderId: "reflect-holder", leaseKey: leaseKeyFor("reflect", PROJECT) },
+        );
+        expect(skippedOutcome.status).toBe("completed");
+        expect(skippedPrompts).toHaveLength(0);
+        closeQuietly(db);
+
+        // 2) Meaningful player dialogue with 0 compartments -> reflects and saves memory.
+        db = seedShortSession("<world-state>Day 1</world-state>\n今天晚上记得提醒我把金星防风草留给社区中心。");
+        const activePrompts: string[] = [];
+        const activeExecutor = createDreamTaskExecutor({
+            client: reflectClient(
+                `<learnings><learning route="memory" category="SEMANTIC_MEMORY">你提醒我要把金星防风草留给社区中心。</learning></learnings>`,
+                activePrompts,
+            ) as never,
+            sessionDirectory: PROJECT,
+            openOpenCodeDb: () => null,
+            memoryDomain: "ongoing-interaction",
+        });
+        const activeOutcome = await activeExecutor(
+            { task: "reflect", schedule: "", timeoutMinutes: 20 },
+            { db, projectIdentity: PROJECT, holderId: "reflect-holder", leaseKey: leaseKeyFor("reflect", PROJECT) },
+        );
+        expect(activeOutcome.status).toBe("completed");
+        expect(activePrompts).toHaveLength(1);
+        expect(getMemoriesByProject(db, PROJECT).some((m) => m.content.includes("金星防风草"))).toBe(true);
+    });
 });

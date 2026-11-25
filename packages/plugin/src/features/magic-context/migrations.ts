@@ -6,6 +6,7 @@ import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { splitLkgSlotPrefixes, splitReplayDecisions } from "./migration-v94-write-split";
 import { installV95PerfSchema } from "./migration-v95-perf-indexes";
 import { repairOpenCode2HarnessLabels } from "./opencode2-relabel";
+import { tokenizeForCjkFts } from "./memory/storage-memory-fts";
 import { installCompartmentHistoryVersions } from "./storage-compartment-history-version";
 import { ensureColumn, healAllNullColumns } from "./storage-schema-helpers";
 import { bumpEpochsForWorkspaceMemberSet } from "./workspaces";
@@ -3278,6 +3279,37 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             // rather than "duplicate column name: status" failing the DB closed.
             ensureColumn(db, "chapters", "status", "TEXT NOT NULL DEFAULT 'sealed'");
             ensureColumn(db, "chapters", "edited_at", "INTEGER");
+        },
+    },
+    {
+        version: 10_003,
+        description: "CJK bigram FTS5 index for vectorless cross-session memory recall",
+        up(db: Database): void {
+            db.exec(`
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_cjk_fts USING fts5(
+                    content_tokens,
+                    category,
+                    tokenize='unicode61'
+                );
+                CREATE TRIGGER IF NOT EXISTS memories_cjk_fts_delete
+                AFTER DELETE ON memories BEGIN
+                    DELETE FROM memories_cjk_fts WHERE rowid = old.id;
+                END;
+            `);
+            if (tableExists(db, "memories")) {
+                const rows = db
+                    .prepare("SELECT id, content, category FROM memories")
+                    .all() as Array<{ id: number; content: string; category: string }>;
+                const del = db.prepare("DELETE FROM memories_cjk_fts WHERE rowid = ?");
+                const ins = db.prepare(
+                    "INSERT INTO memories_cjk_fts(rowid, content_tokens, category) VALUES (?, ?, ?)",
+                );
+                for (const row of rows) {
+                    const tokens = tokenizeForCjkFts(row.content);
+                    del.run(row.id);
+                    if (tokens.length > 0) ins.run(row.id, tokens, row.category);
+                }
+            }
         },
     },
 ];

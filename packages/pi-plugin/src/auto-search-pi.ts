@@ -51,6 +51,8 @@ import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
+import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
+import { searchMemoriesFTS } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type {
 	UnifiedSearchOptions,
@@ -104,8 +106,76 @@ export interface PiAutoSearchOptions {
 	minPromptChars: number;
 	projectPath: string;
 	visibleMemoryIds?: Set<number> | null;
+	memoryDomain?: MemoryDomain;
 	/** Caveman word rules for hint fragments, from the user-level `language` setting. */
 	wordRules?: CavemanWordRules;
+}
+
+const ONGOING_INLINE_MAX_MEMORIES = 3;
+const ONGOING_INLINE_MAX_CHARS = 2400; // <= 600 estimated tokens at ~4 chars/token
+const ONGOING_INLINE_MIN_CJK_CHARS = 4;
+const ONGOING_INLINE_TRIVIAL_GREETING = /^(?:早|早安|早上好|晚安|好的?|嗯+|哦+|谢谢|去睡了|睡觉|hi|hello|ok)[！!。.~～\s]*$/iu;
+
+function extractOngoingInteractionIntentText(rawPartsText: string): string {
+	return stripNestedSystemReminders(rawPartsText)
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/<world-state>[\s\S]*?<\/world-state>/gi, "")
+		.replace(/<world-facts>[\s\S]*?<\/world-facts>/gi, "")
+		.replace(/<execution-result>[\s\S]*?<\/execution-result>/gi, "")
+		.replace(/<memory-recall>[\s\S]*?<\/memory-recall>/gi, "")
+		.replace(/<ctx-search-hint>[\s\S]*?<\/ctx-search-hint>/gi, "")
+		.replace(/<ctx-search-auto>[\s\S]*?<\/ctx-search-auto>/gi, "")
+		.replace(/<instruction[^>]*>[\s\S]*?<\/instruction>/gi, "")
+		.replace(/<\/?[a-zA-Z][^<>]*>/g, "")
+		.replace(/§\d+§\s*/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: number): boolean {
+	if (intentText.length === 0 || ONGOING_INLINE_TRIVIAL_GREETING.test(intentText)) {
+		return false;
+	}
+	const cjkCount = (intentText.match(/\p{Script=Han}/gu) ?? []).length;
+	if (cjkCount >= ONGOING_INLINE_MIN_CJK_CHARS) return true;
+	return intentText.length >= minPromptChars;
+}
+
+function buildOngoingInlineRecallBlock(
+	memories: readonly { id: number; category: string; content: string }[],
+): string {
+	const lines: string[] = [];
+	let chars = 0;
+	for (const memory of memories) {
+		if (lines.length >= ONGOING_INLINE_MAX_MEMORIES) break;
+		const line = `- #${memory.id} (${memory.category}): ${memory.content.replace(/\s+/g, " ").trim()}`;
+		if (lines.length > 0 && chars + line.length > ONGOING_INLINE_MAX_CHARS) break;
+		lines.push(line);
+		chars += line.length + 1;
+	}
+	if (lines.length === 0) return "";
+	return `<memory-recall>\n${lines.join("\n")}\n</memory-recall>`;
+}
+
+function appendPayloadAtUserMessageTail(message: UserMessage, payload: string): boolean {
+	if (payload.length === 0) return false;
+	const rawText = collectUserPromptParts(message);
+	if (rawText.includes(payload) || rawText.includes("<memory-recall>")) {
+		return false;
+	}
+	if (typeof message.content === "string") {
+		message.content += payload;
+		return true;
+	}
+	for (let i = message.content.length - 1; i >= 0; i -= 1) {
+		const part = message.content[i];
+		if (part?.type === "text") {
+			message.content[i] = { ...part, text: part.text + payload };
+			return true;
+		}
+	}
+	message.content.push({ type: "text", text: payload.trimStart() });
+	return true;
 }
 
 const DEFAULT_SCORE_THRESHOLD = 0.55;
@@ -326,7 +396,11 @@ export async function runAutoSearchHintForPi(args: {
 						: undefined);
 				if (existingForMessage) {
 					if (existingForMessage.decision === "hint") {
-						appendHintToUserMessage(userMsg, existingForMessage.text);
+						if (existingForMessage.text.includes("<memory-recall>")) {
+							appendPayloadAtUserMessageTail(userMsg, existingForMessage.text);
+						} else {
+							appendHintToUserMessage(userMsg, existingForMessage.text);
+						}
 					}
 					return messages;
 				}
@@ -349,7 +423,10 @@ export async function runAutoSearchHintForPi(args: {
 				if (!isUsableProjectIdentity(options.projectPath)) return messages;
 
 				const snapshot = getProjectEmbeddingSnapshot(options.projectPath);
-				if (!snapshot) {
+				const ongoingVectorlessInline =
+					options.memoryDomain === "ongoing-interaction" &&
+					snapshot?.historyEnabled !== true;
+				if (!snapshot && !ongoingVectorlessInline) {
 					queueAutoSearchRegistration(
 						db,
 						options.projectPath,
@@ -383,19 +460,83 @@ export async function runAutoSearchHintForPi(args: {
 						outcome.kind === "already-present" &&
 						outcome.decision.decision === "hint"
 					) {
-						appendHintToUserMessage(userMsg, outcome.decision.text);
+						if (outcome.decision.text.includes("<memory-recall>")) {
+							appendPayloadAtUserMessageTail(userMsg, outcome.decision.text);
+						} else {
+							appendHintToUserMessage(userMsg, outcome.decision.text);
+						}
 					}
 				};
 
 				// Check raw text before stripping because stripping removes the
 				// augmentation tags that tell us a hint was already attached.
 				const rawPartsText = collectUserPromptParts(userMsg);
-				if (hasStackedAugmentation(rawPartsText)) {
+				if (
+					hasStackedAugmentation(rawPartsText) ||
+					rawPartsText.includes("<memory-recall>")
+				) {
 					sessionLog(
 						sessionId,
 						"auto-search: skipping — user message already carries augmentation/hint",
 					);
 					await writeNoHintAndReconcile("stacked");
+					return messages;
+				}
+
+				if (ongoingVectorlessInline) {
+					const memoryEnabled = snapshot?.features.memoryEnabled ?? true;
+					if (!memoryEnabled) {
+						await writeNoHintAndReconcile("empty");
+						return messages;
+					}
+					const minPromptChars =
+						options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
+					const intentText = extractOngoingInteractionIntentText(rawPartsText);
+					if (!hasOngoingInteractionRecallIntent(intentText, minPromptChars)) {
+						await writeNoHintAndReconcile("too-short");
+						return messages;
+					}
+					const ftsHits = searchMemoriesFTS(
+						db,
+						options.projectPath,
+						intentText,
+						ONGOING_INLINE_MAX_MEMORIES * 2,
+					).filter(
+						(memory) =>
+							(memory.category === "SEMANTIC_MEMORY" ||
+								memory.category === "INTERACTION_EPISODE") &&
+							!options.visibleMemoryIds?.has(memory.id),
+					);
+					const recallBlock = buildOngoingInlineRecallBlock(ftsHits);
+					if (!recallBlock) {
+						await writeNoHintAndReconcile("empty");
+						return messages;
+					}
+					const payload = `\n\n${recallBlock}`;
+					args.passGuard?.assert();
+					const outcome = persistAutoSearchDecision(
+						db,
+						sessionId,
+						{
+							messageId: userMsgId,
+							decision: "hint",
+							text: payload,
+						},
+						startedAt,
+					);
+					args.passGuard?.assert();
+					if (outcome === null) {
+						void persistAutoSearchSkip(db, sessionId, userMsgId);
+						return messages;
+					}
+					if (!outcome.ok) return messages;
+					if (outcome.decision.decision === "hint") {
+						appendPayloadAtUserMessageTail(userMsg, outcome.decision.text);
+					}
+					sessionLog(
+						sessionId,
+						`auto-search: attached ongoing FTS5 recall to ${userMsgId} (${Math.min(ftsHits.length, ONGOING_INLINE_MAX_MEMORIES)} memories)`,
+					);
 					return messages;
 				}
 
@@ -551,8 +692,13 @@ export async function runAutoSearchHintForPi(args: {
 				const decision = getAutoSearchHintDecisions(db, sessionId).find(
 					(entry) => entry.messageId === userMsgId,
 				);
-				if (decision?.decision === "hint")
-					appendHintToUserMessage(userMsg, decision.text);
+				if (decision?.decision === "hint") {
+					if (decision.text.includes("<memory-recall>")) {
+						appendPayloadAtUserMessageTail(userMsg, decision.text);
+					} else {
+						appendHintToUserMessage(userMsg, decision.text);
+					}
+				}
 			},
 		),
 	);

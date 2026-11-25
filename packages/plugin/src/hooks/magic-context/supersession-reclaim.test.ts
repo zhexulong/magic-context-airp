@@ -372,4 +372,27 @@ describe("buildEditSupersessionReclaim (superseded-edit compression)", () => {
         expect(ops).toHaveLength(0);
         expect(editMarkerTagIds.size).toBe(0);
     });
+
+    it("keeps newest N frames for a declared protectedTools entry and reclaims older frames outside recentMessageIds", () => {
+        const db = freshDb();
+        insertTag(db, SES, "pw-1", "tool", 4500, 1, 0, "stardew_plan_work", 0, "msg-old-1");
+        insertTag(db, SES, "pw-2", "tool", 4500, 2, 0, "stardew_plan_work", 0, "msg-old-2");
+        insertTag(db, SES, "pw-3", "tool", 4500, 3, 0, "stardew_plan_work", 0, "msg-recent");
+        const targets = new Map<number, TagTarget>([
+            [1, target()],
+            [2, target()],
+            [3, target()],
+        ]);
+
+        const ops = buildSupersessionReclaimOps({
+            db,
+            sessionId: SES,
+            targets,
+            recentMessageIds: new Set(["msg-recent"]),
+            protectedTools: { stardew_plan_work: 1 },
+        });
+
+        // Tag 3 is newest (protected N=1 AND recent); tags 1 & 2 are older frames outside recentMessageIds.
+        expect(ids(ops)).toEqual([1, 2]);
+    });
 });

@@ -3,6 +3,7 @@ import { hasMuralCueColumns, hasMuralCueRejectionCountColumn } from "../mural/st
 import { MEMORY_CATEGORY_ORDER_SQL } from "./constants";
 import { invalidateMemory, invalidateProject } from "./embedding-cache";
 import { computeNormalizedHash } from "./normalize-hash";
+import { deleteMemoryCjkFtsRow, syncMemoryCjkFtsRow } from "./storage-memory-fts";
 import type {
     Memory,
     MemoryCategory,
@@ -655,6 +656,7 @@ export function insertMemory(db: Database, input: MemoryInput): Memory {
 
     const insertedResult = result as { lastInsertRowid?: number | bigint };
     const inserted = loadInsertedMemory(db, insertedResult.lastInsertRowid);
+    syncMemoryCjkFtsRow(db, inserted.id, inserted.content, inserted.category);
 
     invalidateProject(input.projectPath);
     return inserted;
@@ -1122,6 +1124,7 @@ export function updateMemoryContent(
             deleteEmbeddingOnContentUpdateStatements.set(db, stmt);
         }
         stmt.run(id);
+        syncMemoryCjkFtsRow(db, id, content, memory?.category ?? "");
     }).immediate();
 
     if (memory) {
@@ -1249,6 +1252,7 @@ export function deleteMemory(db: Database, id: number): void {
     db.transaction(() => {
         getDeleteMemoryEmbeddingStatement(db).run(id);
         getDeleteMemoryStatement(db).run(id);
+        deleteMemoryCjkFtsRow(db, id);
     }).immediate();
 
     if (memory) {

@@ -3,6 +3,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { runMigrations } from "../migrations";
+import { initializeDatabase } from "../storage-db";
 import {
     archiveMemory,
     clearEmbeddingsForProject,
@@ -521,6 +523,41 @@ describe("storage-memory", () => {
 
             expect(getMemoryCount(db)).toBe(2);
             expect(getMemoryById(db, memoryA.id)).toBeNull();
+        });
+    });
+
+    describe("#given CJK bigram FTS5 migration v10_003", () => {
+        it("#when querying Chinese phrases #then recalls without spaces, filters stop bigrams, and stays synced on update and delete", () => {
+            db = new Database(":memory:");
+            initializeDatabase(db);
+            runMigrations(db);
+
+            const farmMemory = insertMemory(db, {
+                projectPath: "/repo/game",
+                category: "SEMANTIC_MEMORY",
+                content: "以后每天早上先把草莓和蓝莓田浇水，再检查北边那个蓝箱子。",
+            });
+            insertMemory(db, {
+                projectPath: "/repo/game",
+                category: "INTERACTION_EPISODE",
+                content: "昨天我们在农场门口整理了工具，把多余的石头放进箱子里。",
+            });
+
+            const hits = searchMemoriesFTS(db, "/repo/game", "明天要先给草莓浇水吗？", 5);
+            expect(hits.map((m) => m.id)).toEqual([farmMemory.id]);
+
+            const stopOnlyNoise = searchMemoriesFTS(db, "/repo/game", "今天我们农场箱子工具", 5);
+            expect(stopOnlyNoise).toEqual([]);
+
+            const updatedContent = "改成每天先去温室看杨桃，不再种草莓了。";
+            updateMemoryContent(db, farmMemory.id, updatedContent, computeNormalizedHash(updatedContent));
+            expect(searchMemoriesFTS(db, "/repo/game", "温室里的杨桃怎么样", 5).map((m) => m.id)).toEqual([
+                farmMemory.id,
+            ]);
+            expect(searchMemoriesFTS(db, "/repo/game", "蓝箱子在哪", 5)).toEqual([]);
+
+            deleteMemory(db, farmMemory.id);
+            expect(searchMemoriesFTS(db, "/repo/game", "温室杨桃", 5)).toEqual([]);
         });
     });
 });

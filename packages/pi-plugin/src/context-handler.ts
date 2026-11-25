@@ -5543,6 +5543,7 @@ export function registerPiContextHandler(
 								projectPath: projectIdentity,
 								visibleMemoryIds:
 									getVisibleMemoryIds(options.db, sessionId) ?? null,
+								memoryDomain: options.injection?.memoryDomain,
 								// `language` is user-level only; a project config cannot set it.
 								wordRules: cavemanWordRulesForLanguage(options.language),
 							},
@@ -9319,6 +9320,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				sessionId: args.sessionId,
 				targets: newTargets,
 				pendingOps,
+				protectedTools: args.protectedTools,
 				recentMessageIds,
 				protectedToolTags,
 			});

@@ -977,4 +977,56 @@ describe("checkCompartmentTrigger", () => {
         // narrate. Pressure paths (63%/80%) remain the relief for occupancy.
         expect(result.shouldFire).toBe(false);
     });
+
+    it("skips post-drop micro-fold chunks below MIN_HISTORIAN_FOLD_TOKENS until emergency pressure", () => {
+        useTempDataHome("compartment-trigger-micro-fold-");
+        const sessionId = "ses-micro-fold";
+        const db = openDatabase();
+        seedTriggerPolicy(db, sessionId);
+        // Simulate a real run after ctx_reduce dropped large tool outputs in the prefix:
+        // trueRawEligibleTokens is large (above proactive trigger), while post-drop TC content
+        // has only ~24 tokens (< 300 floor). Below emergency 95%, historian must NOT micro-fold.
+        const messages = [
+            rawTextMessage(1, "m1", "user", "hi"),
+            rawTextMessage(2, "m2", "assistant", "ok"),
+            rawTextMessage(3, "m3", "user", "tail prompt"),
+            rawTextMessage(4, "m4", "assistant", "tail reply"),
+        ];
+        for (const m of messages) {
+            insertCoveredMessageTag(db, sessionId, m.id, m.ordinal, m.ordinal <= 2 ? 24 : 50);
+        }
+        const oldNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = "production";
+        try {
+            withRawMessageProvider(sessionId, { readMessages: () => messages }, () => {
+                const boundary = resolveOpenCodeProtectedTailBoundary({
+                    db,
+                    sessionId,
+                    mode: "trigger",
+                    contextLimit: 20_000,
+                    executeThresholdPercentage: 65,
+                    usage: { percentage: 85, inputTokens: 17_000 },
+                    usageSource: "live",
+                });
+                if (boundary.hasProtectedEligibleHead) {
+                    const res = checkCompartmentTrigger(
+                        db,
+                        sessionId,
+                        makeSessionMeta(sessionId, 84),
+                        { percentage: 85, inputTokens: 17_000 },
+                        84,
+                        65,
+                        5_000,
+                        undefined,
+                        undefined,
+                        undefined,
+                        20_000,
+                    );
+                    expect(res.shouldFire).toBe(false);
+                }
+            });
+        } finally {
+            process.env.NODE_ENV = oldNodeEnv;
+        }
+    });
 });

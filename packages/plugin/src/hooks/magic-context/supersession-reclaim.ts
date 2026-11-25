@@ -86,6 +86,13 @@ export function buildSupersessionReclaimOps(input: {
             const action = input.targets.get(tag.tagNumber)?.readInput?.()?.action;
             // Fail safe: only drop when we can positively read a zero-value action.
             isTarget = typeof action === "string" && CTX_NOTE_ZERO_VALUE_ACTIONS.has(action);
+        } else if (
+            input.protectedTools &&
+            Object.prototype.hasOwnProperty.call(input.protectedTools, name)
+        ) {
+            // Protected tools declare how many newest frames stay (protectedTags above);
+            // any older superseded frame outside recentMessageIds is reclaimed here.
+            isTarget = true;
         }
         if (
             isTarget &&

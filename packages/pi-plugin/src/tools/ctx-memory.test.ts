@@ -1627,5 +1627,36 @@ describe("createCtxMemoryTool", () => {
 				closeQuietly(db);
 			}
 		});
+
+		it("narrows category schema to ongoing-interaction categories when memoryDomain is ongoing-interaction", () => {
+			const db = createTestDb();
+			try {
+				const ongoing = createCtxMemoryTool({
+					db,
+					memoryEnabled: true,
+					embeddingEnabled: false,
+					memoryDomain: "ongoing-interaction",
+				});
+				const list = createCtxMemoryListTool({
+					db,
+					memoryEnabled: true,
+					embeddingEnabled: false,
+					memoryDomain: "ongoing-interaction",
+				});
+				const rawSchema = ongoing.parameters.properties.category as {
+					anyOf?: Array<{ anyOf?: Array<{ const?: string }>; const?: string }>;
+				};
+				const schemaJson = JSON.stringify(rawSchema);
+				expect(schemaJson).toContain("SEMANTIC_MEMORY");
+				expect(schemaJson).toContain("INTERACTION_EPISODE");
+				expect(schemaJson).not.toContain("PROJECT_RULES");
+				expect(schemaJson).not.toContain("ARCHITECTURE");
+				const listSchemaJson = JSON.stringify(list.parameters.properties.category);
+				expect(listSchemaJson).toContain("SEMANTIC_MEMORY");
+				expect(listSchemaJson).not.toContain("PROJECT_RULES");
+			} finally {
+				closeQuietly(db);
+			}
+		});
 	});
 });

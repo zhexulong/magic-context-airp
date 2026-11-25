@@ -46,14 +46,10 @@ const REFLECT_TITLE = "magic-context-dream-reflect";
  */
 export function readReflectWindow(
     db: Database,
-    projectIdentity: string,
+    _projectIdentity: string,
     since: number,
     limit: number = REFLECT_WINDOW_LIMIT,
 ): ReflectPromptMemory[] {
-    // Owner ruling (a), 2026-10-15: read the stream this product actually keeps. GameBuddy runs with promotion
-    // off, so the historian's long-term memory is the compartment stream - the narrative the player reads as
-    // history and chapters - while `memories` stays empty by configuration. Reading that table made every
-    // reflection run a no-op with nothing to say.
     const rows = db
         .prepare(
             `SELECT sequence, title, content, created_at
@@ -63,13 +59,45 @@ export function readReflectWindow(
               LIMIT ?`,
         )
         .all(since, limit) as Array<{ title: string | null; content: string | null }>;
-    return rows.map((row) => ({
-        category: "INTERACTION_EPISODE",
-        content: [row.title, row.content]
-            .map((part) => (typeof part === "string" ? part.trim() : ""))
-            .filter((part) => part.length > 0)
-            .join("\n"),
-    }));
+    if (rows.length > 0) {
+        return rows.map((row) => ({
+            category: "INTERACTION_EPISODE",
+            content: [row.title, row.content]
+                .map((part) => (typeof part === "string" ? part.trim() : ""))
+                .filter((part) => part.length > 0)
+                .join("\n"),
+        }));
+    }
+
+    // Short sessions / early overnight sleep transitions can finish before Historian
+    // reaches execute_threshold. When compartments is still empty, inspect indexed
+    // dialogue messages directly — still requiring meaningful user utterances outside
+    // mechanical XML blocks so silent work sessions remain clean no-ops.
+    const rawRows = db
+        .prepare(
+            `SELECT m.role AS role, m.content AS content
+               FROM message_history_fts AS m
+               JOIN session_meta AS s ON s.session_id = m.session_id
+              WHERE m.role IN ('user', 'assistant')
+                AND COALESCE(s.last_response_time, 0) > ?
+              ORDER BY CAST(m.message_ordinal AS INTEGER) DESC
+              LIMIT ?`,
+        )
+        .all(since, limit) as Array<{ role: string | null; content: string | null }>;
+    const meaningfulUser = rawRows.some((row) => {
+        if (row.role !== "user" || typeof row.content !== "string") return false;
+        const stripped = row.content
+            .replace(/<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder)>[\s\S]*?<\/\1>/gi, "")
+            .trim();
+        return stripped.length >= 4;
+    });
+    if (!meaningfulUser) return [];
+    return rawRows
+        .filter((row) => typeof row.content === "string" && row.content.trim().length > 0)
+        .map((row) => ({
+            category: "INTERACTION_EPISODE",
+            content: `${row.role ?? "message"}: ${(row.content ?? "").trim().slice(0, 600)}`,
+        }));
 }
 
 /**

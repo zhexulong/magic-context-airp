@@ -317,4 +317,32 @@ describe("createCtxSearchTool", () => {
 			spy.mockRestore();
 		}
 	});
+
+	it("omits git_commit from sources schema when memoryDomain is ongoing-interaction", () => {
+		const db = createTestDb();
+		try {
+			const ongoingSearch = createCtxSearchTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				gitCommitsEnabled: true,
+				memoryDomain: "ongoing-interaction",
+			});
+			const codingSearch = createCtxSearchTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				gitCommitsEnabled: true,
+				memoryDomain: "coding-project",
+			});
+			expect(JSON.stringify(ongoingSearch.parameters.properties.sources)).not.toContain(
+				"git_commit",
+			);
+			expect(JSON.stringify(codingSearch.parameters.properties.sources)).toContain(
+				"git_commit",
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });

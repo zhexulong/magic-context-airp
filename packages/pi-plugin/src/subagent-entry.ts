@@ -120,6 +120,7 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 			registerMagicContextTools(pi, {
 				db,
 				ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
+				memoryDomain: cfg.memory.domain,
 				resolveProjectIdentity: (ctx) =>
 					resolveProjectIdentityForSession(ctx.cwd, cfg.allow_home_project),
 				memoryToolEnabled: dreamerActionsEnabled,

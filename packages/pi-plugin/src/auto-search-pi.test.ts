@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import * as embeddingModule from "@magic-context/core/features/magic-context/memory/embedding";
+import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import type { UnifiedSearchResult } from "@magic-context/core/features/magic-context/search";
 import {
 	appendAutoSearchHintDecision,
@@ -846,6 +847,64 @@ describe("runAutoSearchHintForPi", () => {
 
 			expect(spy).toHaveBeenCalledTimes(1);
 			expect(textOf(messages[0]).match(/<ctx-search-hint>/g)).toHaveLength(1);
+		} finally {
+			spy.mockRestore();
+			closeQuietly(db);
+		}
+	});
+
+	it("inlines vectorless FTS5 <memory-recall> at tail for ongoing-interaction dialogue and skips mechanical receipt turns", async () => {
+		snapshotSpy.mockReturnValue(null);
+		const db = createTestDb();
+		const spy = spyOn(searchModule, "searchAutoHint").mockResolvedValue([
+			memoryResult(),
+		]);
+		const projectIdentity = baseOptions.projectPath;
+		insertMemory(db, {
+			projectPath: projectIdentity,
+			category: "SEMANTIC_MEMORY",
+			content: "我喜欢把草莓种子和洒水器放在北边蓝箱子里。",
+		});
+		try {
+			const ongoingOptions = {
+				...baseOptions,
+				projectPath: projectIdentity,
+				memoryDomain: "ongoing-interaction" as const,
+			};
+			const dialogueTurn = [
+				userMessage(
+					"<world-state>Day 2 06:00\n<world-facts>farm clear</world-facts></world-state>\n等下我们要去北边蓝箱子拿草莓种子吗？",
+					1,
+				),
+			];
+			await runAutoSearchHintForPi({
+				sessionId: "ses-auto",
+				db,
+				messages: dialogueTurn,
+				options: ongoingOptions,
+			});
+
+			const recalled = textOf(dialogueTurn[0]);
+			expect(recalled).toContain("<memory-recall>");
+			expect(recalled).toContain("草莓种子");
+			expect(recalled.startsWith("<world-state>")).toBe(true);
+			expect(recalled.endsWith("</memory-recall>")).toBe(true);
+			expect(spy).toHaveBeenCalledTimes(0);
+
+			const mechanicalTurn = [
+				userMessage(
+					"<world-state>Day 2 09:00</world-state>\n<execution-result>stardew_plan_work settled</execution-result>",
+					2,
+				),
+			];
+			await runAutoSearchHintForPi({
+				sessionId: "ses-auto-2",
+				db,
+				messages: mechanicalTurn,
+				options: ongoingOptions,
+			});
+			expect(textOf(mechanicalTurn[0])).not.toContain("<memory-recall>");
+			expect(spy).toHaveBeenCalledTimes(0);
 		} finally {
 			spy.mockRestore();
 			closeQuietly(db);

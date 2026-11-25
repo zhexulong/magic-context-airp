@@ -44,11 +44,12 @@ const PROACTIVE_TRIGGER_OFFSET_PERCENTAGE = 2;
 const POST_DROP_TARGET_RATIO = 0.75;
 const MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE = 6_000;
 const MIN_PROACTIVE_TAIL_MESSAGE_COUNT = 12;
+const MIN_HISTORIAN_FOLD_TOKENS = 250;
 const DEFAULT_MIN_COMMIT_CLUSTERS_FOR_TRIGGER = 3;
 const TAIL_SIZE_TRIGGER_MULTIPLIER = 3;
 const BLOCK_UNTIL_DONE_PERCENTAGE = 95;
 
-export { BLOCK_UNTIL_DONE_PERCENTAGE, POST_DROP_TARGET_RATIO };
+export { BLOCK_UNTIL_DONE_PERCENTAGE, MIN_HISTORIAN_FOLD_TOKENS, POST_DROP_TARGET_RATIO };
 
 export interface CompartmentTriggerResult {
     shouldFire: boolean;
@@ -428,11 +429,15 @@ function getUnsummarizedTailInfo(
                 rawEligibility.offset,
                 boundary.eligibleEndOrdinal,
             );
+            const calibratedPostDropTokens = Math.ceil(chunk.tokenEstimate * sourceRatio);
+            const hasMinNarratableContent =
+                chunk.hasMore || calibratedPostDropTokens >= MIN_HISTORIAN_FOLD_TOKENS;
             const isMeaningful =
-                chunk.hasMore ||
-                boundary.trueRawEligibleTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
-                Math.ceil(chunk.tokenEstimate * sourceRatio) >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
-                chunk.messageCount >= MIN_PROACTIVE_TAIL_MESSAGE_COUNT;
+                hasMinNarratableContent &&
+                (chunk.hasMore ||
+                    boundary.trueRawEligibleTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
+                    calibratedPostDropTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
+                    chunk.messageCount >= MIN_PROACTIVE_TAIL_MESSAGE_COUNT);
 
             return {
                 nextStartOrdinal: rawEligibility.offset,
@@ -693,6 +698,19 @@ export function checkCompartmentTrigger(
             sessionLog(
                 sessionId,
                 `historian redundancy skip: summarizer not needed this pass — force band is ${forceMaterializationPercentage}%; queued/automatic drops are projected to reclaim to ${projectedPostDropPercentage.toFixed(1)}% (target ${relativePostDropTarget.toFixed(1)}%) on this pass (${rideLabel})`,
+            );
+            return { shouldFire: false };
+        }
+
+        if (
+            tailInfo.hasProtectedEligibleHead &&
+            !tailInfo.chunkHasMore &&
+            tailInfo.tokenEstimate < MIN_HISTORIAN_FOLD_TOKENS &&
+            usage.percentage < BLOCK_UNTIL_DONE_PERCENTAGE
+        ) {
+            sessionLog(
+                sessionId,
+                `historian micro-fold skip: post-drop chunk ~${tailInfo.tokenEstimate} tokens < ${MIN_HISTORIAN_FOLD_TOKENS} floor at ${usage.percentage.toFixed(1)}% (below emergency ${BLOCK_UNTIL_DONE_PERCENTAGE}%, deferring until more narratable context accumulates)`,
             );
             return { shouldFire: false };
         }
