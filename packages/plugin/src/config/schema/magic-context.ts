@@ -1018,6 +1018,17 @@ export interface MagicContextConfig {
      *  compartments so the agent has a wall-clock sense of the session.
      *  Graduated from `experimental.temporal_awareness`; default: true. */
     temporal_awareness: boolean;
+    /**
+     * Whether the harness may STEER a turn toward `ctx_reduce` when a ceiling of spent tool output is reached.
+     *
+     * Two channels exist: a reminder appended to a tool result (Channel 1) and a delivered message that can OPEN a
+     * turn (Channel 2). A host whose surface opens its own turns - a game loop, a chat turn the player asked for - owns
+     * that budget, and a turn spent answering the harness's housekeeping is a turn taken from the product: measured in
+     * `paired-verify-24`, four Game turns ran `ctx_reduce` and nothing else, each one prompted by a delivered Channel 2
+     * message. `false` leaves the tool mounted and the agent free to call it; it stops the harness from asking.
+     * Default: true (the coding-agent behaviour Magic Context ships).
+     */
+    ceiling_nudge: boolean;
     /** Debug: when true, keep the child sessions Magic Context spawns for its
      *  own subagents (historian, dreamer) instead
      *  of deleting them on success. For short-term inspection/data collection;
@@ -1421,6 +1432,12 @@ export const MagicContextConfigSchema = z
             .default(true)
             .describe(
                 'Inject wall-clock gap markers (<!-- +Xm -->) between user messages where > 5 min elapsed since the previous message, and add compact date ranges to compartment headings. Gives the agent a sense of session pacing and "how long ago" across multi-day sessions. Graduated from experimental.temporal_awareness; default: true (set false to opt out).',
+            ),
+        ceiling_nudge: z
+            .boolean()
+            .default(true)
+            .describe(
+                'Whether the harness may steer a turn toward ctx_reduce when a ceiling of spent tool output is reached: the reminder appended to a tool result (Channel 1) and the delivered message that can open a turn (Channel 2). Set false on a host whose surface opens its own turns - a game loop, a chat turn the player asked for - so a turn is never spent answering the harness. The tool stays mounted either way: this setting stops the harness from ASKING, not the agent from clearing its own desk. Default: true.',
             ),
         keep_subagents: z
             .boolean()

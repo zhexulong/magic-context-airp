@@ -186,6 +186,8 @@ export interface MagicContextDeps {
          *  Zod's .default() guarantees it's present in real loaded configs. */
         system_prompt_injection?: { enabled: boolean; skip_signatures: string[] };
         temporal_awareness?: boolean;
+        /** `ceiling_nudge: false` opts the harness out of steering a turn toward `ctx_reduce`. */
+        ceiling_nudge?: boolean;
         caveman_text_compression?: {
             enabled: boolean;
             min_chars: number;
@@ -455,6 +457,9 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     // boundary and threaded to every phase as a boolean — internal phases
     // never re-read the config path.
     const compactionOff = !isCompactionEnabled(deps.config);
+    // The harness may INFORM a turn the product already opened; it may not open one of its own. Resolved once here, like
+    // `compactionOff`, and threaded to every phase that can arm a delivered nudge.
+    const ceilingNudgeDisabled = deps.config.ceiling_nudge === false;
 
     // Shared context for the recomp orchestrator. The `/ctx-recomp` command path
     // builds this so it runs through the exact same runner as the RPC dialog path
@@ -798,6 +803,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         projectPath,
         historianRunnable,
         compactionOff,
+        ceilingNudgeDisabled,
         experimentalUserMemories: userMemoryCollectionEnabled(dreamerConfig),
         experimentalTemporalAwareness: deps.config.temporal_awareness === true,
         muralEnabled: deps.config.mural?.enabled === true,

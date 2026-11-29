@@ -154,6 +154,8 @@ export const OMITTED_BY_DESIGN: Readonly<Record<string, string>> = {
     "user-only Fusiform overlay path; raw JSONC because it is a filesystem location with a computed default (<dataDir>/fusiform/window-overlay.json), not a value worth a form widget",
   protected_tags:
     "deprecated and ignored by every runtime; retained only so existing files receive a migration warning",
+  ceiling_nudge:
+    "host-surface policy: a surface that opens its own turns sets this false so the harness cannot spend one; raw JSONC",
   smart_drops: "deprecated and ignored; supersession is always on and old configs remain loadable",
   "mural.model":
     "deprecated and ignored; compress-cues uses each harness's dreamer model, set per task in the dreamer task list",

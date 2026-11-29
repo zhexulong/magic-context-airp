@@ -17,6 +17,7 @@ import { parseCacheTtl } from "../../features/magic-context/scheduler";
 import { resolveSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
 import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
+import { armChannel2CeilingNudge } from "./channel2-arm";
 import {
     casChannel2NudgeState,
     clearEmergencyRecovery,
@@ -4574,16 +4575,19 @@ export function createRustModeTransform(
                 // The module only recommends Channel 2 here. Delivery must wait for the
                 // terminal message.updated boundary, where the host's shared claim/CAS
                 // path revalidates the lease and coalesces the synthetic user turn.
-                try {
-                    casChannel2NudgeState(deps.db, sessionId, "", "pending");
-                    deps.channel2DirectiveTextBySession?.set(sessionId, directiveText);
-                } catch (error) {
-                    sessionLog(
+                armChannel2CeilingNudge(
+                    {
+                        db: deps.db,
                         sessionId,
-                        "rust channel2 pending-intent CAS failed (ignored):",
-                        error,
-                    );
-                }
+                        ...(deps.ceilingNudgeDisabled === undefined
+                            ? {}
+                            : { ceilingNudgeDisabled: deps.ceilingNudgeDisabled }),
+                        ...(deps.channel2DirectiveTextBySession === undefined
+                            ? {}
+                            : { directiveTextBySession: deps.channel2DirectiveTextBySession }),
+                    },
+                    directiveText,
+                );
             }
             // Provider overflow proves the prior wire failed, so successful local
             // materialization is not enough to clear recovery. Require either provider

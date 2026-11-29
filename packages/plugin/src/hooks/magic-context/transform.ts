@@ -28,6 +28,7 @@ import {
     getOrCreateSessionMeta,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
+import { armChannel2CeilingNudge } from "./channel2-arm";
 import {
     casChannel2NudgeState,
     clearDetectedContextLimit,
@@ -570,6 +571,16 @@ export interface TransformDeps {
      * delivery.
      */
     compactionOff?: boolean;
+    /**
+     * `ceiling_nudge: false` in the resolved config, as a boolean.
+     *
+     * A host whose surface opens its own turns (a game loop, a chat turn the player asked for) owns that budget, and a
+     * turn spent answering the harness's housekeeping is a turn taken from the product: `paired-verify-24` spent four
+     * Game turns on `ctx_reduce` and nothing else, each one started by a delivered Channel 2 message. Resolved once at
+     * the hook construction boundary like `compactionOff`, so no internal phase re-reads the config. The `ctx_reduce`
+     * TOOL stays mounted either way - this stops the harness from asking, not the agent from clearing its own desk.
+     */
+    ceilingNudgeDisabled?: boolean;
     hostCleanupCompactionMarkers?: Parameters<typeof reconcileCompactionMode>[0]["cleanupMarkers"];
     getNotificationParams?: (
         sessionId: string,
@@ -3376,7 +3387,13 @@ export function createTransform(deps: TransformDeps) {
                     !channelBaseline.reducedSinceRefresh
                 ) {
                     if (channel2Evaluation.shouldTrigger) {
-                        casChannel2NudgeState(db, sessionId, "", "pending");
+                        armChannel2CeilingNudge({
+                            db,
+                            sessionId,
+                            ...(deps.ceilingNudgeDisabled === undefined
+                                ? {}
+                                : { ceilingNudgeDisabled: deps.ceilingNudgeDisabled }),
+                        });
                     } else {
                         casChannel2NudgeState(db, sessionId, "pending", "");
                     }

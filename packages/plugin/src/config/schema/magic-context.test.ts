@@ -186,7 +186,12 @@ describe("MagicContextConfigSchema", () => {
 
             const result = MagicContextConfigSchema.parse(input);
 
-            expect(result).toEqual({ ...input, protected_tools: { todowrite: 1, ctx_reduce: 3 } });
+            expect(result).toEqual({
+                ...input,
+                // The surfaces that own their turns switch the reminder off; a host that says nothing keeps it.
+                ceiling_nudge: true,
+                protected_tools: { todowrite: 1, ctx_reduce: 3 },
+            });
         });
 
         it("accepts a boolean storage permission policy and rejects non-booleans", () => {

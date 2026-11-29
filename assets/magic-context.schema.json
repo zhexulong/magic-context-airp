@@ -2533,6 +2533,11 @@
       "description": "Inject wall-clock gap markers (<!-- +Xm -->) between user messages where > 5 min elapsed since the previous message, and add compact date ranges to compartment headings. Gives the agent a sense of session pacing and \"how long ago\" across multi-day sessions. Graduated from experimental.temporal_awareness; default: true (set false to opt out).",
       "type": "boolean"
     },
+    "ceiling_nudge": {
+      "default": true,
+      "description": "Whether the harness may steer a turn toward ctx_reduce when a ceiling of spent tool output is reached: the reminder appended to a tool result (Channel 1) and the delivered message that can open a turn (Channel 2). Set false on a host whose surface opens its own turns - a game loop, a chat turn the player asked for - so a turn is never spent answering the harness. The tool stays mounted either way: this setting stops the harness from ASKING, not the agent from clearing its own desk. Default: true.",
+      "type": "boolean"
+    },
     "keep_subagents": {
       "default": false,
       "description": "Debug: keep every settled Magic Context child session instead of deleting it after success: historian, all Dreamer tasks, smart-note evaluation and compilation, user-memory review, and memory migration. Kept Dreamer children can contain memory-pool text and user messages from other sessions of the same operator; their full transcript (prompt, tool calls, token usage, output) stays in the host session store. Kept sessions accumulate until manually cleared; leave false for normal use. Requires a restart to take effect. On OpenCode 2, one hidden session holds many runs; it is kept once any of its runs settled, and only a Dreamer session none of whose runs settled is still deleted.",
