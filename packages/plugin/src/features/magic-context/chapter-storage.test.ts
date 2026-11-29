@@ -132,6 +132,29 @@ describe("sealChaptersForCompartments", () => {
         ]);
     });
 
+    test("the first fold's sequence 0 is covered, not mistaken for 'no chapter yet'", () => {
+        // Sequences are 0-based (`appendCompartments` numbers the first compartment 0), so a sentinel that
+        // spells "no chapter sealed" as 0 is indistinguishable from a sealed chapter ending at the first
+        // compartment. Measured in `paired-verify-24`: the day-1 compartment (sequence 0, the covenant
+        // 「东边那棵树先别动」) was the only one with no chapter, and the model's own `ctx_search` could not
+        // reach it afterwards.
+        const first = [
+            compartment(0, "Day 1 morning", 46),
+            compartment(1, "Day 1 afternoon", 58),
+        ];
+        expect(sealChaptersForCompartments(db, "session-01", first, "/test")).toBe(1);
+        const chapters = chaptersList();
+        expect(chapters).toHaveLength(1);
+        expect(chapters[0].spanStartSequence).toBe(0);
+        expect(chapters[0].spanEndSequence).toBe(1);
+        expect(getLastSealedChapterSpanEnd(db, "session-01")).toBe(1);
+    });
+
+    test("a fold of only sequence 0 still seals a chapter", () => {
+        expect(sealChaptersForCompartments(db, "session-01", [compartment(0, "Only 0", 46)], "/test")).toBe(1);
+        expect(chaptersList().map((c) => [c.spanStartSequence, c.spanEndSequence])).toEqual([[0, 0]]);
+    });
+
     test("idempotent: replaying the same fold never duplicates chapters", () => {
         const compartments = Array.from({ length: 28 }, (_, i) =>
             compartment(i + 1, `Title ${i + 1}`),

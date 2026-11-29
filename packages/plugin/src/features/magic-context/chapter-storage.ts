@@ -176,12 +176,20 @@ export function getChapters(db: Database, sessionId: string): Chapter[] {
     return rows.map(toChapter);
 }
 
-/** Highest span_end_sequence any chapter covers for this session (0 when none). */
-export function getLastSealedChapterSpanEnd(db: Database, sessionId: string): number {
+/**
+ * Highest span_end_sequence any chapter covers for this session, or `null` when nothing is sealed yet.
+ *
+ * NULL RATHER THAN 0, because compartment sequences are 0-based (`appendCompartments` numbers the first
+ * compartment 0): a 0 sentinel would be indistinguishable from a sealed chapter that ends at the very first
+ * compartment, and the boundary query `sequence > lastSealed` then drops that compartment for good. Measured in
+ * `paired-verify-24`: sequence 0 held the day-1 covenant, it was the one compartment with no chapter, and it stayed
+ * unreachable for the rest of the campaign.
+ */
+export function getLastSealedChapterSpanEnd(db: Database, sessionId: string): number | null {
     const row = db
         .prepare("SELECT MAX(span_end_sequence) AS max_end FROM chapters WHERE session_id = ?")
         .get(sessionId) as { max_end: number | null } | null;
-    return row?.max_end ?? 0;
+    return row?.max_end ?? null;
 }
 
 const insertChapterStatement = new WeakMap<Database, PreparedStatement>();
@@ -221,11 +229,13 @@ export function sealChaptersForCompartments(
             ? Math.floor(chapterCompartmentCap)
             : DEFAULT_CHAPTER_COMPARTMENT_CAP;
     const lastSealed = getLastSealedChapterSpanEnd(db, sessionId);
-    // Only the interval (lastSealed, max sequence] is new.
+    // Only the interval (lastSealed, max sequence] is new; with nothing sealed yet the whole fold is new, which
+    // includes a compartment at sequence 0.
     const candidateMax = compartments[compartments.length - 1]?.sequence ?? 0;
-    if (candidateMax <= lastSealed) return 0;
+    if (lastSealed !== null && candidateMax <= lastSealed) return 0;
 
-    const all = compartments.filter((c) => c.sequence > lastSealed);
+    const all =
+        lastSealed === null ? [...compartments] : compartments.filter((c) => c.sequence > lastSealed);
     const chapters: Chapter[] = [];
     // Walk to the LAST full cap boundary, then close on the remainder, so the
     // sealed ranges always end exactly at this fold's end (a phase edge) and
