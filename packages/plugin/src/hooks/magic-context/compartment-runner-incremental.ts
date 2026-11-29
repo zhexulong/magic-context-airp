@@ -138,6 +138,30 @@ function logInconsistentProducerWindowOnce(
 /** Suppress repeated historian failure notifications — at most once per 60 seconds per session */
 const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
 
+/**
+ * The `facts_by_category_json` body: what the historian emitted, plus which promotion gate refused the rest.
+ *
+ * <p>
+ * The two halves answer different questions and both are needed. The category tally says what was authored; the
+ * rejection counts say why nothing became a Memory. `paired-verify-26` emitted six facts, promoted none, and its
+ * store could not tell "no facts" from "six refused" - the only trace was one `[promotion]` line in a temp log.
+ * `null` when there is neither, so a run that emitted nothing keeps the shape it had.
+ * </p>
+ */
+export function factsByCategoryWithRejections(
+    tally: Record<string, number> | null,
+    rejected: { category: number; admission: number; exclusion: number },
+): Record<string, number> | null {
+    const refused = rejected.category + rejected.admission + rejected.exclusion;
+    if (refused === 0) return tally;
+    return {
+        ...(tally ?? {}),
+        facts_rejected_category: rejected.category,
+        facts_rejected_admission: rejected.admission,
+        facts_rejected_exclusion: rejected.exclusion,
+    };
+}
+
 export function v2NonNarrativeStoredGapRanges(
     db: HiddenCompartmentRunnerDeps["db"],
     sessionId: string,
@@ -993,6 +1017,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         }
         let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
         let promotedFactCount = 0;
+        // What the promotion gates refused, by gate. Persisted beside the category tally so the store can answer
+        // "six facts, no Memory" without a temp log: `[promotion]` wrote these to a file the run deletes.
+        let rejectedFactCounts: { category: number; admission: number; exclusion: number } = {
+            category: 0,
+            admission: 0,
+            exclusion: 0,
+        };
         let publishedEventCount = 0;
         let persistedIds: number[] = [];
 
@@ -1105,6 +1136,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                     );
                     promotedFactRefs = promotion.newMemoryRefs;
                     promotedFactCount = promotion.factsPromoted;
+                    rejectedFactCounts = promotion.factsRejected;
                 } catch (error) {
                     if (error instanceof ModuleMemoryAuthorityError) {
                         // A project flipped back to the TS transform can still have
@@ -1251,7 +1283,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             telemetry.compartmentIdMin = validIds.length > 0 ? Math.min(...validIds) : null;
             telemetry.compartmentIdMax = validIds.length > 0 ? Math.max(...validIds) : null;
             telemetry.factsEmitted = facts.length;
-            telemetry.factsByCategory = facts.length > 0 ? tallyFactsByCategory(facts) : null;
+            // The rejection counts ride beside the category tally, and only when a gate refused something, so a run
+            // that simply emitted no facts keeps the shape it had.
+            const rejectedTotal =
+                rejectedFactCounts.category + rejectedFactCounts.admission + rejectedFactCounts.exclusion;
+            telemetry.factsByCategory = factsByCategoryWithRejections(
+                facts.length > 0 ? tallyFactsByCategory(facts) : null,
+                rejectedFactCounts,
+            );
             telemetry.factsPromoted = promotedFactCount;
             telemetry.eventsEmitted = (validatedPass.events ?? []).length;
             telemetry.eventsPublished = publishedEventCount;
