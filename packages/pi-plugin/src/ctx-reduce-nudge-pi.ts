@@ -290,7 +290,15 @@ export function maybeDeliverChannel2Pi(
 				currentReclaimHints(db, sessionId, baseline.oldestReclaimableToolTags),
 			),
 			display: false,
-			details: { kind: "channel-2-ceiling-nudge" },
+			// The measurement the trigger was evaluated on ({U, T} and their ratio), so a finished run can be audited
+			// against the band chart instead of inferring the ratio from provider usage afterwards.
+			details: {
+				kind: "channel-2-ceiling-nudge",
+				reclaimableTokens: evaluation.reclaimableTokens,
+				tailTokens: evaluation.tailTokens,
+				severity: evaluation.severity,
+				band: evaluation.band,
+			},
 		};
 		const claim = getChannel2NudgeClaim(db, sessionId);
 		if (claim.state !== "claimed" || claim.claimToken !== claimToken) {

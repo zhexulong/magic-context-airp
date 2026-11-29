@@ -794,6 +794,33 @@ describe("maybeDeliverChannel2Pi", () => {
 		expect(getChannel2NudgeState(db, SESSION)).toBe("delivered");
 	});
 
+	it("records the measurement it fired on, so a run can be audited without inferring it", () => {
+		// WHY THIS IS A GATE AND NOT A CONVENIENCE. The nudge's own text carries U ("~75k tokens") but not T, and nothing
+		// in the transcript carries the ratio - so a reader of a finished run can see that the ceiling fired and cannot see
+		// how far over the line the tail was. paired-verify-24 was diagnosed by inferring U/T from provider usage because
+		// of exactly this gap. The delivery is the one place that already holds the evaluated triple, so it states it.
+		const db = createTestDb();
+		setChannel2NudgeState(db, SESSION, "pending");
+		armStrongBaseline(SESSION);
+		let capturedDetails: unknown;
+		maybeDeliverChannel2Pi(
+			{
+				sendMessage: (message) => {
+					capturedDetails = message.details;
+				},
+			},
+			db,
+			SESSION,
+		);
+		expect(capturedDetails).toEqual({
+			kind: "channel-2-ceiling-nudge",
+			reclaimableTokens: 75_000,
+			tailTokens: 100_000,
+			severity: 0.75,
+			band: "channel2",
+		});
+	});
+
 	it("keeps Pi and OMP steer nudge rows byte-identical across repeated intents", () => {
 		const db = createTestDb();
 		const payloadsByHarness = new Map<string, string[]>();
