@@ -25,7 +25,7 @@
  *   - db.transaction(fn) → wrapped function        ← shimmed for node:sqlite
  *   - db.close()
  *
- * The three backend differences we bridge for node:sqlite:
+ * The four backend differences we bridge for node:sqlite:
  *   1. node:sqlite has no `db.transaction(fn)` helper — we add a savepoint-aware
  *      shim (below) that matches better-sqlite3/bun semantics.
  *   2. node:sqlite's constructor option is `readOnly` (camel-case), not
@@ -35,6 +35,12 @@
  *      and throws `Unknown named parameter '0'`; bun binds it positionally. We
  *      normalize it in the `prepare()` override (below) so the bind surface is
  *      identical (issue #151 / Pi /ctx-dream).
+ *   4. `statement.get()` answers `undefined` when no row matched, where bun answers
+ *      `null`. Ninety-five call sites in this plugin write `... !== null`, which
+ *      reads node:sqlite's "no row" as "a row": measured 2026-11-29, the source
+ *      exclusion gate therefore reported every Memory source as excluded on Pi,
+ *      and no durable fact could ever be promoted on that runtime. The `prepare()`
+ *      override normalises the absence to `null` so the answer is one shape.
  * Everything else (named params with bare keys, ATTACH under defensive mode,
  * `run()` → {changes,lastInsertRowid}) is identical and was verified directly.
  */
@@ -583,7 +589,7 @@ const TrackedDatabase = new Proxy(DatabaseImpl, {
  * Transaction routing is installed for both runtimes by trackSqliteConnection.
  */
 // biome-ignore lint/suspicious/noExplicitAny: node:sqlite has no shipped types here; the public export is cast to the better-sqlite3 shape.
-function buildNodeSqliteDatabaseClass(DatabaseSync: any): typeof BetterSqlite3 {
+export function buildNodeSqliteDatabaseClass(DatabaseSync: any): typeof BetterSqlite3 {
     class NodeSqliteDatabase extends DatabaseSync {
         constructor(filename?: string | Buffer, options?: BetterSqlite3.Options) {
             const translated: Record<string, unknown> = { ...options };
@@ -616,6 +622,10 @@ function buildNodeSqliteDatabaseClass(DatabaseSync: any): typeof BetterSqlite3 {
                         ? original(...args[0])
                         : original(...args);
             }
+            // See difference 4 in the module header: absence is `null` on bun and `undefined` here, and
+            // call sites say `!== null`. Normalising once here keeps that whole class of read honest.
+            const boundGet = stmt.get;
+            stmt.get = (...args: unknown[]): unknown => boundGet(...args) ?? null;
             return stmt;
         }
     }
