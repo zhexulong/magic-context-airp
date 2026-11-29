@@ -797,6 +797,41 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	it("records which gate refused a fact it could not promote, so a zero is explainable", async () => {
+		// A row that only carries `facts_promoted: 0` reads exactly like a historian that had nothing durable to say.
+		// Measured on `paired-verify-26`: six facts emitted, none promoted, and the store could not say why - the Pi
+		// runner mapped `factsByCategory` and `factsPromoted` and dropped the refusal counters entirely.
+		const { db, runner } = await runHistorianWith({
+			outputs: [ongoingInteractionSuccessXml("The weather was pleasant today.")],
+			memoryDomain: "ongoing-interaction",
+			memoryEnabled: true,
+			autoPromote: true,
+		});
+		try {
+			expect(runner.run).toHaveBeenCalledTimes(1);
+			const row = db
+				.prepare(
+					"SELECT facts_emitted, facts_by_category_json FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+				)
+				.get("ses-historian") as { facts_emitted: number; facts_by_category_json: string };
+			const body = JSON.parse(row.facts_by_category_json) as Record<string, number>;
+			expect(row.facts_emitted).toBe(1);
+			expect(body.facts_promoted).toBe(0);
+			expect(body.facts_rejected_admission).toBe(1);
+			// THE ACCOUNTING, asserted rather than eyeballed: every emitted fact is either promoted or refused by name.
+			expect(
+				(body.facts_promoted ?? 0) +
+					(body.facts_rejected_category ?? 0) +
+					(body.facts_rejected_admission ?? 0) +
+					(body.facts_rejected_exclusion ?? 0) +
+					(body.facts_rejected_malformed ?? 0),
+			).toBe(row.facts_emitted);
+			expect(getMemoriesByProject(db, resolveProjectIdentity(process.cwd()))).toHaveLength(0);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("runs the Pi subagent and records facts and events that actually publish", async () => {
 		const { db, runner } = await runHistorianWith({
 			outputs: [
