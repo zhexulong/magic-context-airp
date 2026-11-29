@@ -1585,6 +1585,10 @@ async function startPiMagicContextRuntime(
 		protectedTokens: cfg.protected_tokens,
 		protectedTokenTierOverrides: getProtectedTokensTierOverrides(cfg) ?? {},
 		protectedTags: cfg.protected_tags ?? 20,
+		// A HOST THAT OWNS ITS TURNS CAN STOP THE HARNESS FROM ASKING FOR ONE. OpenCode reads this switch in its
+		// transform; Pi arms Channel 2 in the context handler, so the same config value has to arrive here or the
+		// setting is inert on this runtime (measured 2026-11-29: `ceiling_nudge: false` and three deliveries).
+		ceilingNudgeDisabled: cfg.ceiling_nudge === false,
 		heuristics: {
 			caveman: cfg.caveman_text_compression
 				? {

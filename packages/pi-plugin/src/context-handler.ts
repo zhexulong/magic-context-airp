@@ -1449,6 +1449,11 @@ export type PiPresetSegments = {
 };
 
 export interface PiContextHandlerOptions {
+	/**
+	 * Whether the harness may open a turn of its own to ask for a ctx_reduce (config `ceiling_nudge`).
+	 * When true Channel 2 is never armed, so no nudge can be delivered - the tool itself stays mounted.
+	 */
+	ceilingNudgeDisabled?: boolean;
 	cacheTtlConfig?: import("@magic-context/core/shared/model-cache-ttl").CacheTtlConfig;
 	cacheTtlConfigured?: boolean;
 	db: ContextDatabase;
@@ -5211,6 +5216,7 @@ export function registerPiContextHandler(
 			// One verdict per pass: the pipeline gates its `§N§` prefixes on it, and the
 			// channel accounting below must gate the nudge channels on the same value.
 			const ctxReduceToolActive = isPiCtxReduceToolActive(pi);
+		const ceilingNudgeDisabled = options.ceilingNudgeDisabled === true;
 			// Resolve the history budget ONCE, here: it is both an input to the pipeline and one of the
 			// three fixed terms the authored-context guard compares against. Computing it twice would let
 			// the guard reason about a different number than the one the fold actually spends.
@@ -5809,7 +5815,11 @@ export function registerPiContextHandler(
 					};
 					setPiChannel1Baseline(sessionId, channelState);
 
-					const channel2Evaluation = evaluateChannel2(channelState);
+					// THE ARM POINT, NOT THE DELIVERY POINT: a host that owns its turns sets this, and arming here is what makes
+// the nudge undeliverable (the lease is never written), instead of filtering a message already in the queue.
+const channel2Evaluation = ceilingNudgeDisabled
+					? { ...evaluateChannel2(channelState), evaluable: false, shouldTrigger: false }
+					: evaluateChannel2(channelState);
 					if (channel2Evaluation.evaluable) {
 						try {
 							rearmChannel2AfterMeasuredCollapse({
@@ -7435,6 +7445,11 @@ interface RunPipelineArgs {
 	 * Pi's primary process has the tool.
 	 */
 	ctxReduceToolActive?: boolean;
+	/**
+	 * Whether the harness may open a turn of its own to ask for a ctx_reduce (config `ceiling_nudge`).
+	 * When true Channel 2 is never armed, so no nudge can be delivered - the tool itself stays mounted.
+	 */
+	ceilingNudgeDisabled?: boolean;
 	/** Additive-only transform mode: no tags, drops, history trim, markers, or nudges. */
 	compactionOff?: boolean;
 	/** ceiling = contextLimit × executeThreshold% for the tiered emergency drop. */
