@@ -150,15 +150,16 @@ const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
  */
 export function factsByCategoryWithRejections(
     tally: Record<string, number> | null,
-    rejected: { category: number; admission: number; exclusion: number },
+    rejected: { category: number; admission: number; exclusion: number; malformed: number },
 ): Record<string, number> | null {
-    const refused = rejected.category + rejected.admission + rejected.exclusion;
+    const refused = rejected.category + rejected.admission + rejected.exclusion + rejected.malformed;
     if (refused === 0) return tally;
     return {
         ...(tally ?? {}),
         facts_rejected_category: rejected.category,
         facts_rejected_admission: rejected.admission,
         facts_rejected_exclusion: rejected.exclusion,
+        facts_rejected_malformed: rejected.malformed,
     };
 }
 
@@ -1019,10 +1020,11 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         let promotedFactCount = 0;
         // What the promotion gates refused, by gate. Persisted beside the category tally so the store can answer
         // "six facts, no Memory" without a temp log: `[promotion]` wrote these to a file the run deletes.
-        let rejectedFactCounts: { category: number; admission: number; exclusion: number } = {
+        let rejectedFactCounts: { category: number; admission: number; exclusion: number; malformed: number } = {
             category: 0,
             admission: 0,
             exclusion: 0,
+            malformed: 0,
         };
         let publishedEventCount = 0;
         let persistedIds: number[] = [];

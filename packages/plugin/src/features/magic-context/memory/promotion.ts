@@ -41,7 +41,7 @@ export interface PromoteSessionFactsDurableResult {
      * measured rejection population (`design/architecture/magic-context-airp-adaptation.md`, WP-B), and this is the
      * durable half of it: `historian_runs.facts_by_category_json` carries these three counts beside `facts_promoted`.
      */
-    factsRejected: Readonly<{ category: number; admission: number; exclusion: number }>;
+    factsRejected: Readonly<{ category: number; admission: number; exclusion: number; malformed: number }>;
 }
 
 function isPromotableCategory(
@@ -86,6 +86,10 @@ export function promoteSessionFactsDurable(
     let rejectedCategory = 0;
     let rejectedAdmission = 0;
     let rejectedExclusion = 0;
+    // A fact the historian authored in the wrong shape is still a fact the run emitted, so it has to be counted here
+    // or `promoted + refused == emitted` can never be checked: `paired-verify-27` emitted two and promoted one, and
+    // the missing one fell through this `continue` with no trace at all.
+    let rejectedMalformed = 0;
     for (const fact of facts) {
         if (
             !fact ||
@@ -93,6 +97,7 @@ export function promoteSessionFactsDurable(
             typeof fact.content !== "string" ||
             fact.content.trim().length === 0
         ) {
+            rejectedMalformed += 1;
             continue;
         }
         if (!isPromotableCategory(fact.category, domain)) {
@@ -149,17 +154,22 @@ export function promoteSessionFactsDurable(
         factsPromoted += 1;
     }
 
-    if (rejectedCategory > 0 || rejectedAdmission > 0 || rejectedExclusion > 0) {
+    if (rejectedCategory > 0 || rejectedAdmission > 0 || rejectedExclusion > 0 || rejectedMalformed > 0) {
         sessionLog(
             sessionId,
-            `[promotion] domain=${domain} candidates=${facts.length} promoted=${factsPromoted} rejected_category=${rejectedCategory} rejected_admission=${rejectedAdmission} rejected_exclusion=${rejectedExclusion}`,
+            `[promotion] domain=${domain} candidates=${facts.length} promoted=${factsPromoted} rejected_category=${rejectedCategory} rejected_admission=${rejectedAdmission} rejected_exclusion=${rejectedExclusion} rejected_malformed=${rejectedMalformed}`,
         );
     }
 
     return {
         newMemoryRefs,
         factsPromoted,
-        factsRejected: { category: rejectedCategory, admission: rejectedAdmission, exclusion: rejectedExclusion },
+        factsRejected: {
+            category: rejectedCategory,
+            admission: rejectedAdmission,
+            exclusion: rejectedExclusion,
+            malformed: rejectedMalformed,
+        },
     };
 }
 
