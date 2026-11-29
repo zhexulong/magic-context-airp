@@ -165,3 +165,29 @@ export function tallyFactsByCategory(
     }
     return out;
 }
+
+/**
+ * The facts-by-category body with the gates that refused a fact folded in.
+ *
+ * <p>
+ * A row that only says `facts_promoted: 0` cannot be told apart from a historian that had nothing to say:
+ * `paired-verify-26` emitted six durable-looking facts, promoted none, and the store looked like silence. The
+ * counters are the answer, and they live in the same body so one read explains the run. It sits beside
+ * `tallyFactsByCategory` because BOTH runners need it - the OpenCode one and `pi-historian-runner` - and this is the
+ * module the Pi runner already imports its category tally from.
+ * </p>
+ */
+export function factsByCategoryWithRejections(
+    tally: Record<string, number> | null,
+    rejected: { category: number; admission: number; exclusion: number; malformed: number },
+): Record<string, number> | null {
+    const refused = rejected.category + rejected.admission + rejected.exclusion + rejected.malformed;
+    if (refused === 0) return tally;
+    return {
+        ...(tally ?? {}),
+        facts_rejected_category: rejected.category,
+        facts_rejected_admission: rejected.admission,
+        facts_rejected_exclusion: rejected.exclusion,
+        facts_rejected_malformed: rejected.malformed,
+    };
+}

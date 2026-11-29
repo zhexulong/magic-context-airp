@@ -75,6 +75,7 @@ import {
 	setPendingPiCompactionMarkerState,
 } from "@magic-context/core/features/magic-context/storage";
 import {
+	factsByCategoryWithRejections,
 	type HistorianRunInput,
 	recordHistorianRun,
 	summarizeImportance,
@@ -1488,6 +1489,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				category: number;
 				admission: number;
 				exclusion: number;
+				malformed: number;
 			}> | null = null;
 			let publishedEventCount = 0;
 			let persistedIds: number[] = [];
@@ -1835,8 +1837,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				telemetry.compartmentIdMax =
 					validIds.length > 0 ? Math.max(...validIds) : null;
 				telemetry.factsEmitted = facts.length;
-				telemetry.factsByCategory =
-					facts.length > 0 ? tallyFactsByCategory(facts) : null;
+				// THE GATES THAT REFUSED A FACT, beside the tally: a row carrying only `facts_promoted: 0` reads exactly
+				// like a historian that had nothing to say, and `paired-verify-27` emitted two facts, promoted one, and
+				// could not name where the second went without reading a temp log.
+				telemetry.factsByCategory = factsByCategoryWithRejections(
+					facts.length > 0 ? tallyFactsByCategory(facts) : null,
+					factsRejectedByPromotion ?? { category: 0, admission: 0, exclusion: 0, malformed: 0 },
+				);
 				telemetry.factsPromoted = promotedFactCount;
 				if (factsRejectedByPromotion !== null) telemetry.factsRejected = factsRejectedByPromotion;
 				telemetry.eventsEmitted = (validatedPass.events ?? []).length;

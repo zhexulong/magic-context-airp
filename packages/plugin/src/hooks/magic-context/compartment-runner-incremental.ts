@@ -37,6 +37,7 @@ import {
     setPendingCompactionMarkerState,
 } from "../../features/magic-context/storage";
 import {
+    factsByCategoryWithRejections,
     type HistorianRunInput,
     recordHistorianRun,
     summarizeImportance,
@@ -148,20 +149,6 @@ const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
  * `null` when there is neither, so a run that emitted nothing keeps the shape it had.
  * </p>
  */
-export function factsByCategoryWithRejections(
-    tally: Record<string, number> | null,
-    rejected: { category: number; admission: number; exclusion: number; malformed: number },
-): Record<string, number> | null {
-    const refused = rejected.category + rejected.admission + rejected.exclusion + rejected.malformed;
-    if (refused === 0) return tally;
-    return {
-        ...(tally ?? {}),
-        facts_rejected_category: rejected.category,
-        facts_rejected_admission: rejected.admission,
-        facts_rejected_exclusion: rejected.exclusion,
-        facts_rejected_malformed: rejected.malformed,
-    };
-}
 
 export function v2NonNarrativeStoredGapRanges(
     db: HiddenCompartmentRunnerDeps["db"],

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { factsByCategoryWithRejections } from "./compartment-runner-incremental";
+import { factsByCategoryWithRejections } from "../../features/magic-context/storage-historian-runs";
 
 const none = { category: 0, admission: 0, exclusion: 0, malformed: 0 };
 
