@@ -319,7 +319,11 @@ describe("promotion", () => {
                 computeNormalizedHash("Use createX naming for factories"),
             );
 
-            expect(result).toEqual({ newMemoryRefs: [], factsPromoted: 1 });
+            expect(result).toEqual({
+                newMemoryRefs: [],
+                factsPromoted: 1,
+                factsRejected: { category: 0, admission: 0, exclusion: 0 },
+            });
             expect(memory?.seenCount).toBe(2);
         });
 
@@ -569,9 +573,9 @@ describe("promotion", () => {
             expect(getMemoryCount(db)).toBe(0);
         });
 
-        it("rejects operational receipt text even with an agreement marker", () => {
+        it("rejects operational receipt text even with an agreement marker, and names the gate that refused it", () => {
             db = makeMemoryDatabase();
-            promoteSessionFactsDurable(
+            const result = promoteSessionFactsDurable(
                 db,
                 "ses-1",
                 "/repo/project",
@@ -585,6 +589,10 @@ describe("promotion", () => {
                 "ongoing-interaction",
             );
             expect(getMemoryCount(db)).toBe(0);
+            // THE COUNT IS THE POINT: `paired-verify-24` promoted nothing out of three durable-looking facts and the store
+            // could not say which gate refused them, so `facts_promoted: 0` was indistinguishable from "no fact was ever
+            // a candidate". The durable half of that reading is this rejection census.
+            expect(result.factsRejected).toEqual({ category: 0, admission: 1, exclusion: 0 });
         });
 
         it("rejects hyphenated current-state text even with semantic confirmation", () => {

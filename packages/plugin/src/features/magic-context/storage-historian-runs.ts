@@ -51,6 +51,8 @@ export interface HistorianRunInput {
     factsByCategory?: Record<string, number> | null;
     /** Valid emitted facts persisted as new memories or re-observations. */
     factsPromoted?: number;
+    /** Emitted facts the promotion gates refused, by the gate that refused them. */
+    factsRejected?: Readonly<{ category: number; admission: number; exclusion: number }>;
     /** Events emitted (causal_incident / trajectory_correction). */
     eventsEmitted?: number;
     /** Events successfully inserted into compartment_events. */
@@ -110,6 +112,13 @@ export function recordHistorianRun(db: Database, input: HistorianRunInput): numb
                 JSON.stringify({
                     ...(input.factsByCategory ?? {}),
                     facts_promoted: input.factsPromoted ?? 0,
+                    ...(input.factsRejected === undefined
+                        ? {}
+                        : {
+                              facts_rejected_admission: input.factsRejected.admission,
+                              facts_rejected_category: input.factsRejected.category,
+                              facts_rejected_exclusion: input.factsRejected.exclusion,
+                          }),
                     events_published: input.eventsPublished ?? 0,
                 }),
                 input.eventsEmitted ?? 0,

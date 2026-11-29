@@ -1483,6 +1483,12 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			}
 			let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
 			let promotedFactCount = 0;
+			/** What the promotion gates refused, by gate - null until a promotion ran this pass. */
+			let factsRejectedByPromotion: Readonly<{
+				category: number;
+				admission: number;
+				exclusion: number;
+			}> | null = null;
 			let publishedEventCount = 0;
 			let persistedIds: number[] = [];
 
@@ -1581,6 +1587,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					);
 					promotedFactRefs = promotion.newMemoryRefs;
 					promotedFactCount = promotion.factsPromoted;
+					factsRejectedByPromotion = promotion.factsRejected;
 				}
 
 				if (publishableEvents.length > 0) {
@@ -1831,6 +1838,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				telemetry.factsByCategory =
 					facts.length > 0 ? tallyFactsByCategory(facts) : null;
 				telemetry.factsPromoted = promotedFactCount;
+				if (factsRejectedByPromotion !== null) telemetry.factsRejected = factsRejectedByPromotion;
 				telemetry.eventsEmitted = (validatedPass.events ?? []).length;
 				telemetry.eventsPublished = publishedEventCount;
 				telemetry.importanceMin = imp.min;

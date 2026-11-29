@@ -32,6 +32,16 @@ export interface PromoteSessionFactsDurableResult {
     newMemoryRefs: PromotedMemoryRef[];
     /** Valid promotable facts that inserted a row or updated an existing row. */
     factsPromoted: number;
+    /**
+     * What the gates above refused, by the gate that refused it.
+     *
+     * `paired-verify-24` emitted three durable-looking facts across its historian runs, promoted none, and nothing on the
+     * store could say which gate ate them: the only trace was one `[promotion]` log line, unqueryable after the run, so a
+     * zero could not be told from a refusal. The design's own precondition before any of these patterns is touched is a
+     * measured rejection population (`design/architecture/magic-context-airp-adaptation.md`, WP-B), and this is the
+     * durable half of it: `historian_runs.facts_by_category_json` carries these three counts beside `facts_promoted`.
+     */
+    factsRejected: Readonly<{ category: number; admission: number; exclusion: number }>;
 }
 
 function isPromotableCategory(
@@ -146,7 +156,11 @@ export function promoteSessionFactsDurable(
         );
     }
 
-    return { newMemoryRefs, factsPromoted };
+    return {
+        newMemoryRefs,
+        factsPromoted,
+        factsRejected: { category: rejectedCategory, admission: rejectedAdmission, exclusion: rejectedExclusion },
+    };
 }
 
 /**
