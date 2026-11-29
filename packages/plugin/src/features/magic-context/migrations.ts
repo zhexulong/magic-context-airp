@@ -3312,6 +3312,52 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             }
         },
     },
+    {
+        version: 10_004,
+        description: "CJK bigram FTS5 index for message-history recall",
+        up(db: Database): void {
+            // The message lane's own index is `porter unicode61`, which reads one uninterrupted Han run as ONE
+            // token: `"东边那棵树先别动"` matches and `"说好的"` does not, though both are substrings of the same
+            // sentence. `paired-verify-24` lost a day-1 covenant to exactly that - the model searched
+            // `说好的 约好 答应`, the lane answered nothing, and the only surviving copy was a compartment the chapter
+            // rollup had also skipped. Same shape as `memories_cjk_fts`: overlapping bigrams/trigrams, spaces between.
+            //
+            // ROWIDS ARE SHARED with `message_history_fts` on purpose: one indexed message is one rowid in both
+            // tables, so every delete path that already names a rowid set deletes both sides with the same predicate
+            // and no second identity has to be kept in step.
+            db.exec(`
+                CREATE VIRTUAL TABLE IF NOT EXISTS message_history_cjk_fts USING fts5(
+                    session_id UNINDEXED,
+                    message_ordinal UNINDEXED,
+                    content_tokens,
+                    tokenize='unicode61'
+                );
+            `);
+            if (tableExists(db, "message_history_fts")) {
+                // Idempotent backfill over what the existing lane already indexed. The tokens are derived from the
+                // stored content, so a re-run rewrites the same rows rather than accumulating.
+                const rows = db
+                    .prepare(
+                        "SELECT rowid AS rowId, session_id, message_ordinal, content FROM message_history_fts",
+                    )
+                    .all() as Array<{
+                    rowId: number;
+                    session_id: string;
+                    message_ordinal: string;
+                    content: string;
+                }>;
+                const del = db.prepare("DELETE FROM message_history_cjk_fts WHERE rowid = ?");
+                const ins = db.prepare(
+                    "INSERT INTO message_history_cjk_fts(rowid, session_id, message_ordinal, content_tokens) VALUES (?, ?, ?, ?)",
+                );
+                for (const row of rows) {
+                    const tokens = tokenizeForCjkFts(row.content ?? "");
+                    del.run(row.rowId);
+                    if (tokens.length > 0) ins.run(row.rowId, row.session_id, row.message_ordinal, tokens);
+                }
+            }
+        },
+    },
 ];
 
 /** Everything that applies to this build: upstream's lane, then the fork's. */

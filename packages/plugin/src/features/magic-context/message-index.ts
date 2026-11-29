@@ -16,6 +16,7 @@ import { closeQuietly } from "../../shared/sqlite-helpers";
 import { removeSystemReminders } from "../../shared/system-directive";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { clearCompressionDepth } from "./compression-depth-storage";
+import { hasMessageCjkFtsTable, messageCjkIndexText } from "./message-cjk-fts";
 import {
     deleteUnmappedMessageFtsRows,
     messageFtsOrdinalRangeIsMapped,
@@ -67,15 +68,12 @@ const lastIndexedStatements = new WeakMap<Database, PreparedStatement>();
 const insertMessageStatements = new WeakMap<Database, PreparedStatement>();
 const upsertProgressStatements = new WeakMap<Database, PreparedStatement>();
 const upsertDirtyFloorStatements = new WeakMap<Database, PreparedStatement>();
-const deleteFtsStatements = new WeakMap<Database, PreparedStatement>();
-const deleteFtsRangeStatements = new WeakMap<Database, PreparedStatement>();
 const deleteIndexStatements = new WeakMap<Database, PreparedStatement>();
 const countIndexedMessageStatements = new WeakMap<Database, PreparedStatement>();
 const getMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const upsertMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageSourceRangeStatements = new WeakMap<Database, PreparedStatement>();
-const deleteMessageFtsStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsMapStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsMapRangeStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageFtsMapStatements = new WeakMap<Database, PreparedStatement>();
@@ -110,6 +108,19 @@ export function deleteMessageIndexSkips(db: Database, sessionId: string, message
 
 function normalizeIndexText(text: string): string {
     return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Delete the same rowid population from BOTH message-history indexes.
+ *
+ * The bigram companion index (`message-cjk-fts.ts`) shares rowids with `message_history_fts`, so a delete never has to
+ * name an ordinal or a second identity: whatever rowid set the caller already resolved is the set both tables drop. A
+ * store that predates migration 10_004 simply has no companion index to drop from.
+ */
+function deleteIndexedMessageRows(db: Database, rowidsSql: string, params: readonly string[]): void {
+    db.prepare(`DELETE FROM message_history_fts WHERE rowid IN (${rowidsSql})`).run(...params);
+    if (hasMessageCjkFtsTable(db))
+        db.prepare(`DELETE FROM message_history_cjk_fts WHERE rowid IN (${rowidsSql})`).run(...params);
 }
 
 function getLastIndexedStatement(db: Database): PreparedStatement {
@@ -152,36 +163,6 @@ function getUpsertDirtyFloorStatement(db: Database): PreparedStatement {
             "INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = MAX(message_history_index.last_indexed_ordinal, excluded.last_indexed_ordinal), dirty_floor_ordinal = CASE WHEN message_history_index.dirty_floor_ordinal <= 0 THEN excluded.dirty_floor_ordinal WHEN excluded.dirty_floor_ordinal <= 0 THEN message_history_index.dirty_floor_ordinal ELSE MIN(message_history_index.dirty_floor_ordinal, excluded.dirty_floor_ordinal) END, updated_at = excluded.updated_at",
         );
         upsertDirtyFloorStatements.set(db, stmt);
-    }
-    return stmt;
-}
-
-function getDeleteFtsStatement(db: Database): PreparedStatement {
-    let stmt = deleteFtsStatements.get(db);
-    if (!stmt) {
-        stmt = db.prepare(
-            `DELETE FROM message_history_fts
-             WHERE rowid IN (
-                 SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id = ?
-             )`,
-        );
-        deleteFtsStatements.set(db, stmt);
-    }
-    return stmt;
-}
-
-function getDeleteFtsRangeStatement(db: Database): PreparedStatement {
-    let stmt = deleteFtsRangeStatements.get(db);
-    if (!stmt) {
-        stmt = db.prepare(
-            `DELETE FROM message_history_fts
-             WHERE rowid IN (
-                 SELECT fts_rowid
-                 FROM message_fts_rowid_map
-                 WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?
-             )`,
-        );
-        deleteFtsRangeStatements.set(db, stmt);
     }
     return stmt;
 }
@@ -263,25 +244,6 @@ function getDeleteMessageSourceRangeStatement(db: Database): PreparedStatement {
     return stmt;
 }
 
-function getDeleteMessageFtsStatement(db: Database): PreparedStatement {
-    let stmt = deleteMessageFtsStatements.get(db);
-    if (!stmt) {
-        stmt = db.prepare(
-            `DELETE FROM message_history_fts
-             WHERE rowid IN (
-                 SELECT map.fts_rowid
-                 FROM message_history_source AS source
-                 JOIN message_fts_rowid_map AS map
-                   ON map.session_id = source.session_id
-                  AND map.message_ordinal = source.message_ordinal
-                 WHERE source.session_id = ? AND source.message_id = ?
-             )`,
-        );
-        deleteMessageFtsStatements.set(db, stmt);
-    }
-    return stmt;
-}
-
 function getDeleteFtsMapStatement(db: Database): PreparedStatement {
     let stmt = deleteFtsMapStatements.get(db);
     if (!stmt) {
@@ -342,6 +304,16 @@ function insertMessageFtsRow(
         result.lastInsertRowid,
         messageTimeMs ?? null,
     );
+    // The CJK companion index shares the rowid, so its row is written here, beside the row it indexes, and every delete
+    // path that names a rowid set drops both. `porter unicode61` reads one Han run as one token, which is why a Chinese
+    // phrase the model searched for came back empty in `paired-verify-24`.
+    if (hasMessageCjkFtsTable(db)) {
+        const tokens = messageCjkIndexText(content);
+        if (tokens.length > 0)
+            db.prepare(
+                "INSERT INTO message_history_cjk_fts(rowid, session_id, message_ordinal, content_tokens) VALUES (?, ?, ?, ?)",
+            ).run(result.lastInsertRowid as number, sessionId, messageOrdinal, tokens);
+    }
 }
 
 interface CountRow {
@@ -563,7 +535,11 @@ export function deleteIndexedMessage(db: Database, sessionId: string, messageId:
  */
 export function clearIndexedMessagesInTransaction(db: Database, sessionId: string): void {
     deleteMessageIndexSkips(db, sessionId);
-    getDeleteFtsStatement(db).run(sessionId);
+    deleteIndexedMessageRows(
+        db,
+        "SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id = ?",
+        [sessionId],
+    );
     deleteUnmappedMessageFtsRows(db, [sessionId]);
     getDeleteFtsMapStatement(db).run(sessionId);
     getDeleteMessageSourceStatement(db).run(sessionId);
@@ -629,7 +605,16 @@ function indexSingleMessageInTransaction(
 
         // A covered ordinal is a same-ID edit/redaction. Replace that one FTS
         // document without moving the contiguous watermark.
-        getDeleteMessageFtsStatement(db).run(sessionId, message.id);
+        deleteIndexedMessageRows(
+            db,
+            `SELECT map.fts_rowid
+               FROM message_history_source AS source
+               JOIN message_fts_rowid_map AS map
+                 ON map.session_id = source.session_id
+                AND map.message_ordinal = source.message_ordinal
+              WHERE source.session_id = ? AND source.message_id = ?`,
+            [sessionId, message.id],
+        );
         getDeleteMessageFtsMapStatement(db).run(sessionId, sessionId, message.id);
         const content = writeMessageSource(db, sessionId, source, now);
         if (content.length > 0 && (message.role === "user" || message.role === "assistant")) {
@@ -818,7 +803,13 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
         if (dirtyFloor !== null && dirtyFloor <= finalWatermark) {
             // Rebuild only the portion represented by this source snapshot. A
             // stale snapshot must never delete newer live rows beyond its end.
-            getDeleteFtsRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
+            deleteIndexedMessageRows(
+                db,
+                `SELECT fts_rowid
+                   FROM message_fts_rowid_map
+                  WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?`,
+                [sessionId, String(dirtyFloor), String(finalWatermark)],
+            );
             getDeleteFtsMapRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
             getDeleteMessageSourceRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
         }

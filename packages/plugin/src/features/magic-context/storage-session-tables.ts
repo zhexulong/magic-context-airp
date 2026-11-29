@@ -66,6 +66,7 @@ export const SESSION_SCOPED_TABLES: readonly SessionScopedTableDefinition[] = [
     { table: "synapse_batch_ledger" },
     { table: "embedding_measurement_corpus" },
     { table: "pending_session_cleanup", harnessScoped: true },
+    { table: "message_history_cjk_fts" },
     { table: "message_history_fts" },
     { table: "message_fts_rowid_map" },
     { table: "message_history_source", harnessScoped: true },
@@ -117,6 +118,23 @@ export function deleteSessionScopedRows(
 
     for (const sessionId of deletableSessionIds) deleteChunkEmbedBackoffForSession(db, sessionId);
     for (const definition of SESSION_SCOPED_TABLES) {
+        if (definition.table === "message_history_cjk_fts") {
+            // The bigram companion index shares rowids with `message_history_fts`, so the map names most of its rows
+            // cheaply. The session sweep after it catches the rows the map never learned about (an unmapped legacy
+            // row has no sidecar entry to follow) - the table carries `session_id` itself, so nothing survives.
+            db.prepare(
+                `DELETE FROM message_history_cjk_fts
+                 WHERE rowid IN (
+                     SELECT fts_rowid
+                     FROM message_fts_rowid_map
+                     WHERE session_id IN (${placeholders})
+                 )`,
+            ).run(...deletableSessionIds);
+            db.prepare(
+                `DELETE FROM message_history_cjk_fts WHERE session_id IN (${placeholders})`,
+            ).run(...deletableSessionIds);
+            continue;
+        }
         if (definition.table === "message_history_fts") {
             db.prepare(
                 `DELETE FROM message_history_fts

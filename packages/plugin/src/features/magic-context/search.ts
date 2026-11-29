@@ -20,6 +20,7 @@ import {
 import { cosineSimilarity } from "./memory/cosine-similarity";
 import { embedText, getProjectEmbeddingSnapshot, isEmbeddingEnabled } from "./memory/embedding";
 import { relaxedFtsQuery, sanitizeFtsQuery } from "./memory/storage-memory-fts";
+import { type MessageCjkMatch, searchMessageCjkFts } from "./message-cjk-fts";
 import {
     MESSAGE_FTS_SESSION_FILTER_SQL,
     withMessageFtsSessionFilter,
@@ -1303,8 +1304,59 @@ function searchMessages(args: {
     dateRange: InclusiveDateRange | null;
 }): MessageSearchResult[] {
     return withMessageFtsSessionFilter(args.db, args.sessionId, (sessionFirst) =>
-        searchMessagesInSnapshot(args, sessionFirst),
+        mergeCjkMessageMatches(
+            searchMessagesInSnapshot(args, sessionFirst),
+            searchMessageCjkFts({
+                db: args.db,
+                sessionId: args.sessionId,
+                query: args.query,
+                // The lane's own cutoff: a message above it is the live tail the model can still read directly.
+                maxOrdinal: args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null,
+                limit: args.limit,
+                dateRange: args.dateRange,
+                sessionFirst,
+            }),
+            args.limit,
+        ),
     );
+}
+
+/**
+ * Append the bigram lane's matches that the lexical lane did not already return, then re-rank the merged list.
+ *
+ * <p>
+ * WHY AN APPEND AND NOT A FUSION: the lexical lane's ranking is the ranking when it found anything at all, and the
+ * bigram lane exists to answer the queries it cannot - `paired-verify-24` searched `昨天说好的那件事 约好 答应 明天一起`
+ * and the lexical lane answered nothing because no such token exists in the transcript. Lexical hits keep their order
+ * and their score; the added rows take the places below them and the scores are re-derived from the merged order, so a
+ * caller sees one ranked list rather than two.
+ * </p>
+ */
+function mergeCjkMessageMatches(
+    lexical: readonly MessageSearchResult[],
+    cjk: readonly MessageCjkMatch[],
+    limit: number,
+): MessageSearchResult[] {
+    if (cjk.length === 0) return lexical as MessageSearchResult[];
+    const seen = new Set(lexical.map((result) => result.messageOrdinal));
+    const merged: MessageSearchResult[] = [...lexical];
+    for (const row of cjk) {
+        if (seen.has(row.messageOrdinal)) continue;
+        seen.add(row.messageOrdinal);
+        merged.push({
+            source: "message",
+            content: previewText(row.content),
+            score: 0,
+            messageOrdinal: row.messageOrdinal,
+            messageId: row.messageId,
+            role: row.role,
+        });
+    }
+    const sliced = merged.slice(0, limit);
+    return sliced.map((result, rank) => ({
+        ...result,
+        score: linearDecayScore(rank, sliced.length),
+    }));
 }
 
 function searchMessagesInSnapshot(
