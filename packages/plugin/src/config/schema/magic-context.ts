@@ -1019,13 +1019,18 @@ export interface MagicContextConfig {
      *  Graduated from `experimental.temporal_awareness`; default: true. */
     temporal_awareness: boolean;
     /**
-     * Whether the harness may STEER a turn toward `ctx_reduce` when a ceiling of spent tool output is reached.
+     * Whether the harness may DELIVER a nudge toward `ctx_reduce` - the message that can open a turn of its own.
      *
-     * Two channels exist: a reminder appended to a tool result (Channel 1) and a delivered message that can OPEN a
-     * turn (Channel 2). A host whose surface opens its own turns - a game loop, a chat turn the player asked for - owns
-     * that budget, and a turn spent answering the harness's housekeeping is a turn taken from the product: measured in
-     * `paired-verify-24`, four Game turns ran `ctx_reduce` and nothing else, each one prompted by a delivered Channel 2
-     * message. `false` leaves the tool mounted and the agent free to call it; it stops the harness from asking.
+     * Channel 2 is the only channel that can open a turn (Pi: `ctx-reduce-nudge-pi.ts`, `triggerTurn: true`). A host whose
+     * surface owns its turns - a game loop, a chat turn the player asked for - owns that budget, and a turn spent answering
+     * the harness's housekeeping is a turn taken from the product: measured in `paired-verify-24`, four Game turns ran
+     * `ctx_reduce` and nothing else, each one started by a delivered Channel 2 message.
+     *
+     * `false` gates the ARMING of that message, on both paths that can arm it (the TypeScript evaluator and the rust
+     * module's recommendation). It does NOT gate: the `ctx_reduce` tool itself, which stays mounted so the agent can clear
+     * its own desk when it decides to; nor Channel 1, whose reminder is appended inside a tool result the product's own turn
+     * already produced, and which this setting therefore leaves alone.
+     *
      * Default: true (the coding-agent behaviour Magic Context ships).
      */
     ceiling_nudge: boolean;
@@ -1437,7 +1442,7 @@ export const MagicContextConfigSchema = z
             .boolean()
             .default(true)
             .describe(
-                'Whether the harness may steer a turn toward ctx_reduce when a ceiling of spent tool output is reached: the reminder appended to a tool result (Channel 1) and the delivered message that can open a turn (Channel 2). Set false on a host whose surface opens its own turns - a game loop, a chat turn the player asked for - so a turn is never spent answering the harness. The tool stays mounted either way: this setting stops the harness from ASKING, not the agent from clearing its own desk. Default: true.',
+                'Whether the harness may deliver a ctx_reduce nudge that can OPEN a turn of its own (Channel 2). Set false on a host whose surface owns its turns - a game loop, a chat turn the player asked for - so a turn is never spent answering the harness; measured in paired-verify-24: four Game turns ran ctx_reduce and nothing else because of it. This gates the arm of that message only: the ctx_reduce tool stays mounted (the agent may still clear its own desk), and Channel 1, whose reminder rides inside a tool result the turn already produced, is not affected. Default: true.',
             ),
         keep_subagents: z
             .boolean()
