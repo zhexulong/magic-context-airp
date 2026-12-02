@@ -944,21 +944,15 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // above); using it directly made promotion + embedding silently no-op.
         const promotionDirectory = sessionDirectory || deps.directory;
 
-        // Unanchored promotion (facts/observations/primers) is skipped in two
-        // distinct weak-boundary cases:
-        //  - discard-last: the provisional tail compartment was dropped, and facts
-        //    are unanchored so persisted-range facts cannot be separated from
-        //    discarded-tail facts; a reworded re-emission next run would double up.
-        //  - forced final keep: a wrapup's actual final chunk persists its
-        //    weak-lookahead tail for coverage, but nothing durable is extracted
-        //    from a boundary the discard-last heuristic would have distrusted.
-        // A wrapup caller may request final weak-lookahead preservation, but the
-        // runner is authoritative: a token-capped chunk (`chunk.hasMore`) still has
-        // more raw history after it, so it must use normal discard-last healing and
-        // promotion.
+        // Unanchored promotion (facts/observations/primers) is skipped ONLY for
+        // forced-keep final chunks (`weakLookaheadFinalCompartment`). When
+        // `discardedLast` drops the provisional trailing compartment, earlier
+        // sealed compartments (`1..lastNewEnd`) advance the floor past them and
+        // will never re-read, so promote their facts (deduped via
+        // `<project-memory>` and normalized hashes) instead of dropping them.
         const discardedLast = persistedCompartments.length < emittedCompartments.length;
         const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
-        const skipUnanchoredPromotion = discardedLast || weakLookaheadFinalCompartment;
+        const skipUnanchoredPromotion = weakLookaheadFinalCompartment;
 
         // Issue #44: gate promotion behind both `memory.enabled` and
         // `memory.auto_promote`. Without this, historian unconditionally
@@ -992,11 +986,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
             return true;
         });
-        const unanchoredPromotionSkipReason = discardedLast
-            ? "discarded_last"
-            : weakLookaheadFinalCompartment
-              ? "weak_lookahead_final_compartment"
-              : null;
+        const unanchoredPromotionSkipReason = weakLookaheadFinalCompartment
+            ? "weak_lookahead_final_compartment"
+            : null;
         if (unanchoredPromotionSkipReason) {
             sessionLog(
                 sessionId,

@@ -1432,14 +1432,16 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// skips unanchored promotion.
 			const discardedLast = newCompartments.length < emittedCompartments.length;
 			const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
-			// Neither a discarded provisional tail nor an actual-final weak-lookahead
-			// tail has the durable source boundary required for promotion. The former
-			// will be re-derived; the latter is intentionally retained only so wrapup
-			// can preserve coverage. In both cases, facts/observations/primers must not
-			// become durable memory from an unanchored range.
+			// An actual-final weak-lookahead tail has no durable boundary anchor past
+			// its tail (`weakLookaheadFinalCompartment`), so facts/observations/primers
+			// stay deferred unless the caller explicitly forces anchored preservation.
+			// By contrast, when `discardedLast` drops ONLY the provisional trailing
+			// compartment, the earlier sealed compartments (`1..lastNewEnd`) advance the
+			// boundary floor past them and will NEVER be re-read — promote their pass
+			// facts here (deduped via `<project-memory>` and normalized hashes) so those
+			// facts are not permanently lost.
 			const skipUnanchoredPromotion =
-				discardedLast ||
-				(weakLookaheadFinalCompartment && forceKeepLastCompartment !== true);
+				weakLookaheadFinalCompartment && forceKeepLastCompartment !== true;
 			// `forceKeepLastCompartment` is a test-only terminal probe path. It
 			// explicitly treats the retained final compartment as anchored so the
 			// shared admission/promotion lifecycle can be exercised without
@@ -1471,9 +1473,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					return false;
 				return true;
 			});
-			const unanchoredPromotionSkipReason = discardedLast
-				? "discarded_last"
-				: weakLookaheadFinalCompartment && forceKeepLastCompartment !== true
+			const unanchoredPromotionSkipReason =
+				weakLookaheadFinalCompartment && forceKeepLastCompartment !== true
 					? "weak_lookahead_final_compartment"
 					: null;
 			if (unanchoredPromotionSkipReason) {

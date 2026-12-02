@@ -1434,14 +1434,15 @@ describe("runPiHistorian", () => {
 		try {
 			// The downgrade proof is the HEALING: an un-downgraded forced keep
 			// would persist both compartments. The token-capped chunk instead
-			// drops the provisional tail, and discard-last runs skip unanchored
-			// promotion by long-standing design (the discarded range re-reads
-			// next iteration; reworded facts would double-store).
+			// drops the provisional tail (`endMessage: 2`), while still promoting
+			// the pass's durable facts because sealed messages 1-2 will never re-read.
 			expect(getCompartments(midLoop.db, "ses-historian")).toHaveLength(1);
 			expect(getCompartments(midLoop.db, "ses-historian")[0]?.endMessage).toBe(
 				2,
 			);
-			expect(getMemoriesByProject(midLoop.db, projectPath)).toEqual([]);
+			expect(
+				getMemoriesByProject(midLoop.db, projectPath).map((m) => m.content),
+			).toEqual(["Pi mid-loop wrapup facts must promote."]);
 		} finally {
 			closeQuietly(midLoop.db);
 		}
@@ -1492,6 +1493,63 @@ describe("runPiHistorian", () => {
 		} finally {
 			logSpy.mockRestore();
 			closeQuietly(finalChunk.db);
+		}
+	});
+
+	it("promotes ongoing-interaction facts from sealed compartments when discard-last trims a provisional trailing compartment", async () => {
+		const projectPath = resolveProjectIdentity(process.cwd());
+		const outputWithSealedAndProvisionalCompartment = `<output>
+<compartments>
+<compartment start="1" end="2" title="You asked me to keep the mossy oak untouched" episode_type="interaction" importance="75"><p1>You explicitly told me not to cut the mossy oak by the east fence.</p1></compartment>
+<compartment start="3" end="4" title="Provisional morning chores" episode_type="interaction" importance="30"><p1>Checking the fields together.</p1></compartment>
+</compartments>
+<facts>
+<SEMANTIC_MEMORY>* You explicitly stated a boundary to leave the mossy oak by the east fence untouched.</SEMANTIC_MEMORY>
+<INTERACTION_EPISODE>* The player and agent agreed to resume the named unresolved topic later.</INTERACTION_EPISODE>
+</facts>
+<meta><messages_processed>1-4</messages_processed><unprocessed_from>5</unprocessed_from></meta>
+</output>`;
+		const { db } = await runHistorianWith({
+			outputs: [outputWithSealedAndProvisionalCompartment],
+			providerMessages: rawMessages(5),
+			boundarySnapshot: makeBoundarySnapshot({
+				protectedTailStart: 5,
+				protectedTailStartMessageId: "m5",
+				eligibleEndOrdinal: 5,
+				eligibleEndMessageId: "m4",
+				rawMessageCountAtTrigger: 5,
+				rawLastMessageIdAtTrigger: "m5",
+			}),
+			memoryDomain: "ongoing-interaction",
+			memoryEnabled: true,
+			autoPromote: true,
+		});
+		try {
+			expect(getCompartments(db, "ses-historian").map((c) => c.endMessage)).toEqual([
+				2,
+			]);
+			const row = db
+				.prepare(
+					"SELECT discarded_last, facts_emitted, facts_by_category_json FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+				)
+				.get("ses-historian") as {
+				discarded_last: number;
+				facts_emitted: number;
+				facts_by_category_json: string;
+			};
+			expect(row.discarded_last).toBe(1);
+			expect(row.facts_emitted).toBe(2);
+			expect(JSON.parse(row.facts_by_category_json)).toEqual(
+				expect.objectContaining({ facts_promoted: 2 }),
+			);
+			expect(getMemoriesByProject(db, projectPath).map((m) => m.content)).toEqual(
+				expect.arrayContaining([
+					"You explicitly stated a boundary to leave the mossy oak by the east fence untouched.",
+					"The player and agent agreed to resume the named unresolved topic later.",
+				]),
+			);
+		} finally {
+			closeQuietly(db);
 		}
 	});
 
