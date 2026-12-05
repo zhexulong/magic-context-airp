@@ -1341,13 +1341,14 @@ describe("scene-cue recall", () => {
 	});
 
 	/**
-	 * THE WP-C TURN GATES, REUSED RATHER THAN REINVENTED.
+	 * THE TWO TURN GATES ARE NOT THE SAME QUESTION, AND CONFLATING THEM REFUSED THE WAKE.
 	 *
-	 * A re-stated reading (`本轮无新观察`) and a turn carrying a receipt or a settlement are both refused before the cue line
-	 * is even looked at: the first is a frame the model has already seen, and the second is the mechanical turn WP-C keeps
-	 * every inline recall out of.
+	 * A re-stated reading (`本轮无新观察`) is a frame the model has already seen. A mechanical receipt is an
+	 * `<execution-result>` whose reading is not this turn's - a call's settlement and nothing else. `<world-facts>` is neither:
+	 * it is how the host states world progression, and the day-two `day_started` wake the design exists for arrives there. So
+	 * this case pins BOTH directions - the stale reading and the bare settlement stay refused, and a day starts recall.
 	 */
-	it("recalls nothing on a re-stated reading or on a mechanical receipt turn", async () => {
+	it("recalls nothing on a re-stated reading or on a bare settlement, and a day starting does recall", async () => {
 		const db = createTestDb();
 		const projectPath = `git:scene-cue-${String(Date.now())}-f`;
 		seedScenePool(db, projectPath);
@@ -1366,12 +1367,29 @@ describe("scene-cue recall", () => {
 				sessionId("f2"),
 				projectPath,
 				userMessage(
-					`${sceneFrame(["星辰浆果"])}\n<world-facts>\n- 08:12 machine_load 做成了\n</world-facts>`,
+					`${sceneFrame(["星辰浆果"], "", "世界（revision 1205，本轮无新观察）")}\n<execution-result>stardew_plan_work settled</execution-result>`,
 					1,
 				),
 				"entry-f2",
 			);
 			expect(receipt).not.toContain("<memory-recall>");
+
+			const dayStarted = await deliver(
+				db,
+				sessionId("f3"),
+				projectPath,
+				userMessage(
+					`${sceneFrame(["星辰浆果"])}\n<world-facts>\n- 新的一天：第 2 天\n</world-facts>`,
+					1,
+				),
+				"entry-f3",
+			);
+			expect(dayStarted).toContain("<memory-recall>");
+			process.stdout.write(
+				`scene_cue_turn_gates: stale=${String(stale.includes("<memory-recall>"))}` +
+					` bare_settlement=${String(receipt.includes("<memory-recall>"))}` +
+					` day_started=${String(dayStarted.includes("<memory-recall>"))}\n`,
+			);
 		} finally {
 			closeQuietly(db);
 		}
@@ -1508,8 +1526,10 @@ describe("scene-cue recall: the observation", () => {
 		try {
 			// A6: the reading is not this turn's.
 			await frame(sceneFrame(["星辰浆果"], "", "世界（revision 1205，本轮无新观察）"));
-			// A6: a receipt turn, even with a fresh reading and a changed scene.
-			await frame(`${sceneFrame(["量子发酵罐"])}\n<world-facts>\n- 08:12 machine_load 做成了\n</world-facts>`);
+			// A6: a mechanical receipt - a call's settlement whose reading is not this turn's.
+			await frame(
+				`${sceneFrame(["量子发酵罐"], "", "世界（revision 1205，本轮无新观察）")}\n<execution-result>stardew_plan_work settled</execution-result>`,
+			);
 			// THE HABIT: the first frame whose scene is a decision point.
 			const recalled = await frame(sceneFrame(["星辰浆果"]));
 			// The same scene again.

@@ -10366,7 +10366,7 @@ function applyNoteNudges(args: {
 	// The row snapshot is the change signal for expensive note/smart-note reads.
 	// A false trigger cannot produce a nudge, so avoid entering the shared helper
 	// (which otherwise re-reads session_meta before reaching the same conclusion).
-	const deferredNoteText =
+	const deferredNote =
 		args.postTransformSnapshot?.noteTriggerPending === false
 			? null
 			: peekNoteNudgeText(
@@ -10377,7 +10377,7 @@ function applyNoteNudges(args: {
 					noteReadStillVisible,
 					eligibility,
 				);
-	if (deferredNoteText) {
+	if (deferredNote) {
 		if (entryIds === null) {
 			sessionLog(
 				sessionId,
@@ -10385,7 +10385,7 @@ function applyNoteNudges(args: {
 			);
 			return messages;
 		}
-		const noteInstruction = `\n\n<instruction name="deferred_notes">${deferredNoteText}</instruction>`;
+		const noteInstruction = `\n\n<instruction name="deferred_notes">${deferredNote.text}</instruction>`;
 		const anchoredId = latestUser?.messageId ?? null;
 		if (!anchoredId) {
 			sessionLog(
@@ -10399,6 +10399,7 @@ function applyNoteNudges(args: {
 			sessionId,
 			noteInstruction,
 			anchoredId,
+			deferredNote.raisedNoteIds,
 		);
 		if (latestUser && outcome.ok) {
 			appendReminderToPiUserMessage(

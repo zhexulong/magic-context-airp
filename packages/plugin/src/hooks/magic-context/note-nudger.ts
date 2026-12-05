@@ -27,6 +27,7 @@ import {
     getReadySmartNotes,
     getSessionNotes,
     type Note,
+    voiceDeliveredNotes,
 } from "../../features/magic-context/storage-notes";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
@@ -151,6 +152,9 @@ export function onNoteTrigger(db: Database, sessionId: string, trigger: NoteNudg
  *   visibility into deferred intentions. Caller computes this via
  *   `hasVisibleNoteReadCall(messages)` AFTER drops are materialized.
  */
+/** What one delivered turn's envelope carries: the text to place, and the note ids it raised. */
+export type NoteNudgeEnvelope = Readonly<{ text: string; raisedNoteIds: readonly number[] }>;
+
 export function peekNoteNudgeText(
     db: Database,
     sessionId: string,
@@ -158,7 +162,7 @@ export function peekNoteNudgeText(
     projectIdentity?: string,
     noteReadStillVisible?: boolean,
     eligibility?: NoteNudgeDeliveryEligibility,
-): string | null {
+): NoteNudgeEnvelope | null {
     const state = getPersistedNoteNudge(db, sessionId);
 
     if (!state.triggerPending) return null;
@@ -281,7 +285,10 @@ export function peekNoteNudgeText(
     if (failureNotice) {
         const reason =
             failureNotice.content.split("\nReason: ")[1]?.split("\n")[0] ?? "check unavailable";
-        return `Smart note check unavailable: ${reason}. Read ctx_note #${failureNotice.id} for the condition and repair instructions; this is NOT evidence that the condition is met.`;
+        return {
+            text: `Smart note check unavailable: ${reason}. Read ctx_note #${failureNotice.id} for the condition and repair instructions; this is NOT evidence that the condition is met.`,
+            raisedNoteIds: [],
+        };
     }
 
     const parts: string[] = [];
@@ -294,6 +301,15 @@ export function peekNoteNudgeText(
             `${readySmartNotes.length} ready smart note${readySmartNotes.length === 1 ? "" : "s"}`,
         );
     }
+    const shown =
+        pushCount === 0
+            ? null
+            : pickNudgeNote({
+                  db,
+                  sessionId,
+                  activeNotes: pushedNotes,
+                  readySmartNotes,
+              });
     const push =
         pushCount === 0
             ? null
@@ -301,12 +317,7 @@ export function peekNoteNudgeText(
                   readyCount: readySmartNotes.length,
                   activeCount: pushedNotes.length,
                   oldestActiveTouchedAt: oldestTouchedAt(pushedNotes),
-                  shown: pickNudgeNote({
-                      db,
-                      sessionId,
-                      activeNotes: pushedNotes,
-                      readySmartNotes,
-                  }),
+                  shown,
                   nowMs: Date.now(),
               });
     sessionLog(
@@ -315,9 +326,14 @@ export function peekNoteNudgeText(
             ? `note-nudge: delivering ${voicedOngoing.length} standing constraint(s) only`
             : `note-nudge: delivering nudge for ${parts.join(" and ")}`,
     );
-    return push === null
-        ? standingConstraints
-        : [push, standingConstraints].filter(Boolean).join("\n\n");
+    const text =
+        push === null
+            ? standingConstraints
+            : [push, standingConstraints].filter(Boolean).join("\n\n");
+    if (text.length === 0) return null;
+    // THE IDS THE ENVELOPE ACTUALLY CARRIED, handed to the mark so delivery can be the fact that silences the topic.
+    // A pushed-but-unread note had no fact written for it and was pushed again at every boundary.
+    return { text, raisedNoteIds: shown === null ? [] : [shown.id] };
 }
 
 /**
@@ -389,12 +405,17 @@ function maxNoteActivityTime(notes: Note[]): number {
 /**
  * Mark the note nudge as delivered after successful placement.
  * Only call after appendReminderToLatestUserMessage returns an anchor (or null if no user message exists).
+ *
+ * `raisedNoteIds` is what the envelope carried. Recording it in the SAME transaction as the delivery is what turns the
+ * push into the fact that silences the topic: a note that was placed in front of the model but never read through
+ * `ctx_note` had no event written for it, so it was unvoiced again on the next boundary and pushed every time.
  */
 export function markNoteNudgeDelivered(
     db: Database,
     sessionId: string,
     text: string,
     messageId: string | null,
+    raisedNoteIds: readonly number[] = [],
 ): NoteNudgeDeliveryOutcome {
     if (!messageId) {
         clearNoteNudgeTriggerAndCooldown(db, sessionId);
@@ -426,6 +447,15 @@ export function markNoteNudgeDelivered(
             return delivered;
         })
         .immediate();
+    if (outcome.ok && raisedNoteIds.length > 0) {
+        const voiced = voiceDeliveredNotes(db, raisedNoteIds, sessionId);
+        if (voiced > 0) {
+            sessionLog(
+                sessionId,
+                `note-nudge: ${voiced} delivered note(s) voiced for this session - the topic is a constraint from here`,
+            );
+        }
+    }
     if (outcome.ok) {
         recordNoteNudgeDeliveryTime(sessionId);
     }
@@ -456,11 +486,11 @@ export function getStickyNoteNudge(
  * Kept for tests; prefer peekNoteNudgeText + markNoteNudgeDelivered in production.
  */
 export function getNoteNudgeText(db: Database, sessionId: string): string | null {
-    const text = peekNoteNudgeText(db, sessionId);
-    if (text) {
-        markNoteNudgeDelivered(db, sessionId, text, null);
+    const envelope = peekNoteNudgeText(db, sessionId);
+    if (envelope) {
+        markNoteNudgeDelivered(db, sessionId, envelope.text, null, envelope.raisedNoteIds);
     }
-    return text;
+    return envelope?.text ?? null;
 }
 
 /**

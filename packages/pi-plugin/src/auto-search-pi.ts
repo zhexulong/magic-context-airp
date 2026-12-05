@@ -386,27 +386,37 @@ type SceneCueOutcome =
  * </p>
  *
  * <ul>
- *   <li>a turn that carries `<world-facts>` or `<execution-result>` - every receipt, notice and settlement of hers arrives
- *       in those blocks, so a turn carrying one is a mechanical receipt or the in-flight continuation that waits on it, and
- *       the WP-C rule is to recall nothing there. It is asked first because it is a property of the TURN, true whatever the
- *       reading beside it says;</li>
+ *   <li>a mechanical receipt turn - an `<execution-result>` whose reading is not this turn's - which is a call's settlement
+ *       and nothing else; the WP-C rule keeps every inline recall out of that turn;</li>
  *   <li>no `<world-state>` at all - a steer states no reading, so there is no scene;</li>
  *   <li>a reading that is not this turn's - `刚刚更新` is the producer's own word for `ageTurns === 0`, and a re-stated
  *       reading is the frame the model has already seen;</li>
  *   <li>a fresh reading that names no cue - the gap has drained, which is the state the design wants to end in.</li>
  * </ul>
+ *
+ * <p>
+ * WHY `<world-facts>` IS NOT ONE OF THEM. It is how the host states world progression - `新的一天：第 2 天`, `又过了一个时辰` -
+ * and the day-two wake this whole design exists for arrives there. Refusing every turn that carried one refused the wake
+ * itself: measured 2026-12-06, `day_started` plus a fresh `场景名词：草莓；小桶` was filed as `receipt_turn` and the habit was
+ * never roused. A world fact is the world moving, not the answer to a call, and the two blocks say which is which without
+ * anybody reading their prose.
+ * </p>
  */
 function readSceneCueFrame(rawText: string): SceneCueReading {
-	// THE TURN TYPE FIRST: every receipt, notice and settlement of hers arrives in these blocks, so a turn carrying one is
-	// a mechanical receipt or the in-flight continuation that waits on it - and that is true whatever the reading beside it
-	// says, which is why it is asked before the reading exists.
-	if (rawText.includes("<world-facts>") || rawText.includes("<execution-result>"))
-		return { kind: "skipped", reason: "receipt_turn" };
 	const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText);
+	const lines = block === null ? [] : (block[1] ?? "").split("\n").map((line) => line.trim());
+	// `刚刚更新` is the producer's own word for `ageTurns === 0`: the reading beside this turn was taken for it.
+	const fresh = block !== null && (lines[0] ?? "").includes(SCENE_CUE_FRESH_HEADER);
+	// THE RECEIPT GATE ASKS ABOUT THE ANSWER TO A CALL, NOT ABOUT THE WORLD.
+	//
+	// `<execution-result>` is the host's block for the settlement of one of HER calls, and a settlement whose reading is not
+	// this turn's is that settlement and nothing else - the mechanical turn WP-C keeps every inline recall out of. A settlement
+	// that DOES come with a fresh reading is the frame in which the world moved under her, and on that turn the scene is the
+	// point: harvesting is how the cue exists (the machine publishes a load slot only once she holds something to load), so
+	// refusing the turn after the harvest refused the habit at exactly the moment it became actionable.
+	if (rawText.includes("<execution-result>") && !fresh) return { kind: "skipped", reason: "receipt_turn" };
 	if (block === null) return { kind: "skipped", reason: "no_cues" };
-	const lines = (block[1] ?? "").split("\n").map((line) => line.trim());
-	if (!(lines[0] ?? "").includes(SCENE_CUE_FRESH_HEADER))
-		return { kind: "skipped", reason: "reading_stale" };
+	if (!fresh) return { kind: "skipped", reason: "reading_stale" };
 	const line = lines.find((entry) => entry.startsWith(SCENE_CUE_HEAD));
 	const cues =
 		line === undefined

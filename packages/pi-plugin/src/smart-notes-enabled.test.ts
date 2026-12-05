@@ -10,8 +10,10 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { getOngoingNotes } from "@magic-context/core/features/magic-context/storage-notes";
 import {
+	markNoteNudgeDelivered,
 	onNoteTrigger,
 	peekNoteNudgeText,
+	resetNoteNudgeCooldownOnly,
 } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "@magic-context/core/shared/test-temp-dir";
@@ -155,7 +157,7 @@ test("Pi/OMP registered disabled surface refuses cached conditions, keeps ready/
 		markNoteReady(db, ready.id, "already true");
 		onNoteTrigger(db, "ses-off", "historian_complete");
 		expect(peekNoteNudgeText(db, "ses-off", "u-1", "git:fixture")).toBeNull();
-		expect(peekNoteNudgeText(db, "ses-off", "u-2", "git:fixture")).toContain(
+		expect(peekNoteNudgeText(db, "ses-off", "u-2", "git:fixture")?.text).toContain(
 			"already fired",
 		);
 		const note = createCtxNoteTool({
@@ -285,7 +287,7 @@ function deliverAtBoundary(
 ): string | null {
 	onNoteTrigger(db, sessionId, "historian_complete");
 	expect(peekNoteNudgeText(db, sessionId, triggerTurn, CONTINUITY)).toBeNull();
-	return peekNoteNudgeText(db, sessionId, deliveryTurn, CONTINUITY);
+	return peekNoteNudgeText(db, sessionId, deliveryTurn, CONTINUITY)?.text ?? null;
 }
 
 test("Gate 3.1: a note written in one session is read by a later one, and only inside its continuity", async () => {
@@ -357,6 +359,52 @@ test("Gate 3.2: once voiced, the same session keeps the constraint and stops pus
 		expect(nextSession).toContain("notes ready");
 		expect(nextSession).toContain("Leave the mossy tree");
 		expect(nextSession).not.toContain("not to be raised again");
+	} finally {
+		closeQuietly(db);
+	}
+});
+
+test("Gate 3.4: DELIVERY is the fact that silences the topic - a pushed note nobody opened is not pushed again", async () => {
+	const db = createTestDb();
+	try {
+		const tool = ongoingNoteTool(db);
+		await callNote(tool, SESSION_A, {
+			action: "write",
+			content: "Leave the mossy tree standing until we look at it together",
+		});
+
+		// THE PRODUCTION PAIR, not a peek on its own: the model is never handed a note that no delivery event recorded.
+		// `ctx_note(read)` is NOT called anywhere below, which is the whole point - a companion who read the envelope and
+		// acted on it did not also open it by id, and that used to be the only thing that advanced the state machine.
+		onNoteTrigger(db, SESSION_A, "historian_complete");
+		// Trigger-time deferral: the envelope goes out on the message AFTER the trigger, never into it.
+		expect(peekNoteNudgeText(db, SESSION_A, "user-turn-1", CONTINUITY)).toBeNull();
+		const envelope = peekNoteNudgeText(db, SESSION_A, "user-turn-2", CONTINUITY);
+		expect(envelope?.text).toContain("Leave the mossy tree");
+		expect(envelope?.raisedNoteIds.length).toBe(1);
+		const delivered = markNoteNudgeDelivered(
+			db,
+			SESSION_A,
+			`<instruction name="deferred_notes">${envelope?.text}</instruction>`,
+			"user-turn-3",
+			envelope?.raisedNoteIds,
+		);
+		expect(delivered.ok).toBe(true);
+
+		// The nudger's own 15-minute delivery cooldown is cleared here on purpose: it paces PUSHES and says nothing about the
+		// topic's state, which is what this case is about. Without the reset the next boundary would be silent for a reason
+		// that has no bearing on whether delivery voicing works.
+		resetNoteNudgeCooldownOnly(SESSION_A);
+
+		// The next boundary carries the CONSTRAINT and no push, with no read and no clock involved.
+		const constrained = deliverAtBoundary(db, SESSION_A, "user-turn-4", "user-turn-5");
+		expect(constrained).toContain("Leave the mossy tree");
+		expect(constrained).toContain("not to be raised again");
+		expect(constrained).not.toContain("notes ready");
+
+		// A new session id is the whole reset: delivery in one session says nothing about another.
+		const nextSession = deliverAtBoundary(db, SESSION_B, "user-turn-1", "user-turn-2");
+		expect(nextSession).toContain("notes ready");
 	} finally {
 		closeQuietly(db);
 	}

@@ -475,6 +475,40 @@ export function voiceNote(db: Database, noteId: number, scope: NoteMutationScope
     return isNoteRow(result) ? toNote(result) : null;
 }
 
+/**
+ * The same fact for the notes an envelope ACTUALLY CARRIED, keyed on their own ids.
+ *
+ * <p>
+ * `voiceNote` answers "a reader opened this note", and the nudger's envelope is a different event: the note was placed
+ * in front of the model whether or not it then read the id. Without recording that, a pushed-but-unread note is unvoiced
+ * again on the next boundary and is pushed every time - the repeated speaking §2.3 forbids, arriving by the one path that
+ * had no fact written for it. Measured 2026-12-06: the nudge pushed an ongoing note and nothing in the row changed, so the
+ * constraint half could never replace the push half.
+ * </p>
+ *
+ * <p>
+ * IDS, NOT A PROJECT SCAN: one store holds several continuities' pools (the tests rely on it), so a bulk update by
+ * `project_path` would voice another continuity's notes. A dismissed note is never revived here either - delivery is not
+ * the thing the player settled.
+ * </p>
+ */
+export function voiceDeliveredNotes(
+    db: Database,
+    noteIds: readonly number[],
+    sessionId: string,
+): number {
+    if (noteIds.length === 0) return 0;
+    const now = Date.now();
+    const statement = db.prepare(
+        "UPDATE notes SET voiced_session_id = ?, updated_at = ? WHERE id = ? AND type = 'ongoing' AND status != 'dismissed' AND (voiced_session_id IS NULL OR voiced_session_id != ?)",
+    );
+    let changed = 0;
+    for (const noteId of noteIds) {
+        changed += statement.run(sessionId, now, noteId, sessionId).changes;
+    }
+    return changed;
+}
+
 export function getSmartNotes(db: Database, projectPath: string, status?: NoteStatus): Note[] {
     return getNotes(db, {
         projectPath,
