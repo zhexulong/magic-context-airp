@@ -2,7 +2,13 @@ import { getHarness } from "../../shared/harness";
 import { type Database, isTransientSqliteError } from "../../shared/sqlite";
 import { managedAuthorityNoteRow } from "./migrations";
 
-export type NoteType = "session" | "smart";
+/**
+ * `session` dies with its session, `smart` waits for an outside checker, and
+ * `ongoing` is the cross-session case: a one-off commitment that belongs to a
+ * continuity rather than to one conversation, needs no checker, and leaves the
+ * pool only when it is dismissed.
+ */
+export type NoteType = "session" | "smart" | "ongoing";
 export type NoteStatus = "active" | "pending" | "ready" | "dismissed";
 export type NoteCheckStatus = "uncompiled" | "compiled" | "failing" | "fallback" | "parked";
 export type ConditionCompileStatus = "compiled" | "plain" | "refused";
@@ -44,6 +50,13 @@ export interface Note {
     checkFalseSinceAt: number | null;
     checkLastLivenessAt: number | null;
     policyVersion: number | null;
+    /**
+     * The session in which this note's topic was already handed to the
+     * companion. Equal to the current session id means "constraint still
+     * stands, do not raise it again here"; a different id (a later session)
+     * surfaces it again with no clock involved.
+     */
+    voicedSessionId: string | null;
 }
 
 export interface GetNotesOptions {
@@ -112,10 +125,18 @@ interface NoteRow {
     check_false_since_at?: number | null;
     check_last_liveness_at?: number | null;
     policy_version?: number | null;
+    voiced_session_id?: string | null;
 }
 
 interface SessionNoteInput {
     sessionId: string;
+    content: string;
+    anchorOrdinal?: number | null;
+}
+
+interface OngoingNoteInput {
+    /** The continuity partition the note belongs to; never a session id. */
+    projectPath: string;
     content: string;
     anchorOrdinal?: number | null;
 }
@@ -132,7 +153,7 @@ interface SmartNoteInput {
     compileStatus?: ConditionCompileStatus | null;
 }
 
-const NOTE_TYPES = new Set<NoteType>(["session", "smart"]);
+const NOTE_TYPES = new Set<NoteType>(["session", "smart", "ongoing"]);
 const NOTE_STATUSES = new Set<NoteStatus>(["active", "pending", "ready", "dismissed"]);
 const NOTE_CHECK_STATUSES = new Set<NoteCheckStatus>([
     "uncompiled",
@@ -218,6 +239,7 @@ function toNote(row: NoteRow): Note {
         checkFalseSinceAt: toNullableNumber(row.check_false_since_at),
         checkLastLivenessAt: toNullableNumber(row.check_last_liveness_at),
         policyVersion: toNullableNumber(row.policy_version),
+        voicedSessionId: toNullableString(row.voiced_session_id),
     };
 }
 
@@ -353,10 +375,11 @@ export function getNotes(db: Database, options: GetNotesOptions = {}): Note[] {
 
 export function addNote(db: Database, type: "session", options: SessionNoteInput): Note;
 export function addNote(db: Database, type: "smart", options: SmartNoteInput): Note;
+export function addNote(db: Database, type: "ongoing", options: OngoingNoteInput): Note;
 export function addNote(
     db: Database,
     type: NoteType,
-    options: SessionNoteInput | SmartNoteInput,
+    options: SessionNoteInput | SmartNoteInput | OngoingNoteInput,
 ): Note {
     const now = Date.now();
     const result =
@@ -373,24 +396,37 @@ export function addNote(
                       getHarness(),
                       (options as SessionNoteInput).anchorOrdinal ?? null,
                   )
-            : db
-                  .prepare(
-                      "INSERT INTO notes (type, status, content, session_id, project_path, surface_condition, compiled_provider, compiled_config, compiled_at, compile_status, created_at, updated_at, harness, anchor_ordinal) VALUES ('smart', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-                  )
-                  .get(
-                      options.content,
-                      (options as SmartNoteInput).sessionId ?? null,
-                      (options as SmartNoteInput).projectPath,
-                      (options as SmartNoteInput).surfaceCondition,
-                      (options as SmartNoteInput).compiledProvider ?? null,
-                      (options as SmartNoteInput).compiledConfig ?? null,
-                      (options as SmartNoteInput).compiledAt ?? null,
-                      (options as SmartNoteInput).compileStatus ?? null,
-                      now,
-                      now,
-                      getHarness(),
-                      (options as SmartNoteInput).anchorOrdinal ?? null,
-                  );
+            : type === "ongoing"
+              ? db
+                    .prepare(
+                        "INSERT INTO notes (type, status, content, project_path, created_at, updated_at, harness, anchor_ordinal) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?) RETURNING *",
+                    )
+                    .get(
+                        options.content,
+                        (options as OngoingNoteInput).projectPath,
+                        now,
+                        now,
+                        getHarness(),
+                        (options as OngoingNoteInput).anchorOrdinal ?? null,
+                    )
+              : db
+                    .prepare(
+                        "INSERT INTO notes (type, status, content, session_id, project_path, surface_condition, compiled_provider, compiled_config, compiled_at, compile_status, created_at, updated_at, harness, anchor_ordinal) VALUES ('smart', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                    )
+                    .get(
+                        options.content,
+                        (options as SmartNoteInput).sessionId ?? null,
+                        (options as SmartNoteInput).projectPath,
+                        (options as SmartNoteInput).surfaceCondition,
+                        (options as SmartNoteInput).compiledProvider ?? null,
+                        (options as SmartNoteInput).compiledConfig ?? null,
+                        (options as SmartNoteInput).compiledAt ?? null,
+                        (options as SmartNoteInput).compileStatus ?? null,
+                        now,
+                        now,
+                        getHarness(),
+                        (options as SmartNoteInput).anchorOrdinal ?? null,
+                    );
 
     if (!isNoteRow(result)) {
         throw new Error("[notes] failed to insert note");
@@ -401,6 +437,42 @@ export function addNote(
 
 export function getSessionNotes(db: Database, sessionId: string): Note[] {
     return getNotes(db, { sessionId, type: "session", status: "active" });
+}
+
+/**
+ * The continuity's cross-session notes, newest last. Everything about this pool
+ * comes from `project_path`; a note in it is never addressed by `session_id`,
+ * which is why a later session - a different `piSessionId` - still sees it.
+ */
+export function getOngoingNotes(db: Database, projectPath: string, status?: NoteStatus): Note[] {
+    return getNotes(db, { projectPath, type: "ongoing", status: status ?? "active" });
+}
+
+/**
+ * Record that the current session has taken this topic up, so later turns in the
+ * same session keep the note's constraint without re-raising it. The comparison
+ * is against the caller's own session id, never a boolean: a later session
+ * differs by id, so it surfaces the note again with no clock involved.
+ *
+ * A second call in the same session writes nothing at all - the row already
+ * carries the fact, and an unconditional UPDATE would take the write lock on
+ * every note read (the same reason `healPendingSessionNotes` looks first). A
+ * dismissed note is never revived.
+ */
+export function voiceNote(db: Database, noteId: number, scope: NoteMutationScope): Note | null {
+    const existing = getNoteByIdInScope(db, noteId, scope);
+    if (existing?.type !== "ongoing" || existing.status === "dismissed") {
+        return null;
+    }
+    if (existing.voicedSessionId === scope.sessionId) {
+        return existing;
+    }
+    const result = db
+        .prepare(
+            "UPDATE notes SET voiced_session_id = ?, updated_at = ? WHERE id = ? AND type = 'ongoing' AND status != 'dismissed' RETURNING *",
+        )
+        .get(scope.sessionId, Date.now(), noteId);
+    return isNoteRow(result) ? toNote(result) : null;
 }
 
 export function getSmartNotes(db: Database, projectPath: string, status?: NoteStatus): Note[] {

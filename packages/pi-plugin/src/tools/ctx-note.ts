@@ -2,8 +2,11 @@
  * Pi-side wrapper for the `ctx_note` tool.
  *
  * Action surface mirrors OpenCode's `packages/plugin/src/tools/ctx-note/tools.ts`:
- *   - write: append a session note OR a smart note (when surface_condition is set)
- *   - read: show active session notes + ready smart notes by default; supports `filter`
+ *   - write: append a note of the kind this surface owns — a session note, a
+ *     smart note (when surface_condition is set), or the continuity's
+ *     cross-session note in the ongoing-interaction domain
+ *   - read: show active notes by default; supports `filter`, and opening one
+ *     note by id is what takes it up for this session
  *   - dismiss: dismiss 1–50 notes by note_ids
  *   - update: update one note's content and/or surface_condition (note_ids=[N])
  *
@@ -47,13 +50,18 @@ import {
 	updateNote,
 } from "@magic-context/core/features/magic-context/storage";
 import {
+	getOngoingNotes,
+	voiceNote,
+} from "@magic-context/core/features/magic-context/storage-notes";
+import {
+	adaptCtxNoteDescription,
 	CTX_NOTE_DESCRIPTION,
 	NOTES_FILTER_DESCRIPTION,
 	SMART_NOTES_DISABLED_REPLY,
-	withoutSmartNoteText,
 } from "@magic-context/core/tools/ctx-note/constants";
 import {
 	EMPTY_READ_REPLY,
+	formatTraySuffix,
 	formatWriteReply,
 	noteTouchedAt,
 	renderGlance,
@@ -223,21 +231,17 @@ function parseNoteIds(action: string, value: unknown): number[] | string {
  *  ctx-note tool. */
 const DEFAULT_READ_LIMIT = 25;
 
-/** The tray line appended to a write reply: how many active session notes the
- *  writer now holds and how old the oldest one is. */
-function writeTray(
-	db: ContextDatabase,
-	sessionId: string,
-): {
+/** The tray line appended to a write reply: how many active notes the writer
+ *  now holds and how old the oldest one is. */
+function trayFor(notes: readonly Note[]): {
 	activeCount: number;
 	oldestTouchedAt: number | null;
 } {
-	const active = getSessionNotes(db, sessionId);
-	const oldest = active.reduce<number | null>((min, note) => {
+	const oldest = notes.reduce<number | null>((min, note) => {
 		const touchedAt = noteTouchedAt(note);
 		return min === null || touchedAt < min ? touchedAt : min;
 	}, null);
-	return { activeCount: active.length, oldestTouchedAt: oldest };
+	return { activeCount: notes.length, oldestTouchedAt: oldest };
 }
 
 export interface CtxNoteToolDeps {
@@ -252,6 +256,10 @@ export interface CtxNoteToolDeps {
 	 *  registers tools once, but `/cd` can switch to a project with different
 	 *  smart-note support. */
 	resolveDreamerEnabled?: (ctx: { cwd: string }) => boolean | undefined;
+	/** When false, todowrite is absent so ctx_note owns unfinished multi-turn / deferred intentions. */
+	todowriteEnabled?: boolean;
+	/** Interpretation domain (`coding-project` | `ongoing-interaction`). */
+	memoryDomain?: string;
 	/** Resolve a directory's project identity, allowing home only when user-level configuration enables it. */
 	resolveProjectIdentity?: (directory: string) => string | undefined;
 }
@@ -271,10 +279,11 @@ export function createCtxNoteTool(
 	return {
 		name: "ctx_note",
 		label: "Magic Context: Notes",
-		description:
-			deps.smartNotesEnabled === false
-				? withoutSmartNoteText(CTX_NOTE_DESCRIPTION)
-				: CTX_NOTE_DESCRIPTION,
+		description: adaptCtxNoteDescription(CTX_NOTE_DESCRIPTION, {
+			smartNotesEnabled: deps.smartNotesEnabled,
+			todowriteEnabled: deps.todowriteEnabled,
+			memoryDomain: deps.memoryDomain,
+		}),
 		parameters,
 		async execute(_toolCallId, params: CtxNoteParams, _signal, _onUpdate, ctx) {
 			params = unwrapImitatedReducedArgs(params, ["action", "content"], {
@@ -298,6 +307,13 @@ export function createCtxNoteTool(
 			const sessionId = ctx.sessionManager.getSessionId();
 			const dreamerEnabled =
 				deps.resolveDreamerEnabled?.(ctx) ?? deps.dreamerEnabled;
+			// The interpretation domain decides which KIND of note this surface
+			// writes, once, here: in the ongoing-interaction domain a note is the
+			// continuity's, not this conversation's, so it is partitioned by the
+			// continuity's project path and needs no outside checker. That is why
+			// the session-scoped kind is not offered there at all - a note that
+			// dies with the session cannot carry a standing agreement.
+			const crossSession = deps.memoryDomain === "ongoing-interaction";
 			// Infer write only on NON-EMPTY content. GPT-family models fill every
 			// optional param (content:"" for a read), so a bare `typeof === "string"`
 			// check would mis-infer `write` and then reject the empty content.
@@ -330,7 +346,7 @@ export function createCtxNoteTool(
 							anchorOrdinal,
 						});
 						return ok(
-							`${formatWriteReply(note.id, writeTray(deps.db, sessionId), Date.now())}\nwake plane active — create a scheduled wake instead; stored as a plain note.`,
+							`${formatWriteReply(note.id, trayFor(getSessionNotes(deps.db, sessionId)), Date.now())}\nwake plane active — create a scheduled wake instead; stored as a plain note.`,
 						);
 					}
 					if (dreamerEnabled !== true) {
@@ -360,13 +376,35 @@ export function createCtxNoteTool(
 					);
 				}
 
+				if (crossSession) {
+					const projectIdentity = resolveProject(ctx.cwd);
+					if (!projectIdentity) {
+						return err("Error: Could not resolve project identity for note write.");
+					}
+					const note = addNote(deps.db, "ongoing", {
+						projectPath: projectIdentity,
+						content,
+						anchorOrdinal,
+					});
+					return ok(
+						`Saved note #${note.id} for this continuity.${formatTraySuffix(
+							trayFor(getOngoingNotes(deps.db, projectIdentity)),
+							Date.now(),
+						)}`,
+					);
+				}
+
 				const note = addNote(deps.db, "session", {
 					sessionId,
 					content,
 					anchorOrdinal,
 				});
 				return ok(
-					formatWriteReply(note.id, writeTray(deps.db, sessionId), Date.now()),
+					formatWriteReply(
+						note.id,
+						trayFor(getSessionNotes(deps.db, sessionId)),
+						Date.now(),
+					),
 				);
 			}
 
@@ -491,9 +529,24 @@ export function createCtxNoteTool(
 							cwd: ctx.cwd,
 							resolveProjectIdentity: resolveProject,
 							filter: params.filter,
+							crossSession,
 						}),
 						{ limit, offset, nowMs },
 					);
+
+			// Opening one note by id is how the companion takes it up: the topic
+			// has now been handed over in THIS session, so the pool stops pushing
+			// it here while its constraint keeps applying. Nothing happens for a
+			// glance read (titles only) and nothing happens to a note of another
+			// kind or another continuity.
+			if (crossSession && Array.isArray(noteIds)) {
+				for (const noteId of noteIds) {
+					voiceNote(deps.db, noteId, {
+						projectPath: projectIdentity as string,
+						sessionId,
+					});
+				}
+			}
 
 			// Best-effort watermark write so any future note nudge logic
 			// can suppress reminders when the agent has already seen notes.
@@ -517,13 +570,16 @@ export function createCtxNoteTool(
 }
 
 /**
- * Read both session notes and smart notes for the current project, applying
- * the requested filter. The DEFAULT (filter undefined) matches OpenCode's
- * mixed view: active session notes + every smart note, ready or still parked.
- * This is the "what should I act on now?" view.
+ * Read the notes this surface owns, applying the requested filter.
+ *
+ * In the coding-project domain that is session notes plus smart notes, and the
+ * DEFAULT (filter undefined) mixed view matches OpenCode: active session notes +
+ * every smart note, ready or still parked. In the ongoing-interaction domain the
+ * primary pool is the continuity's cross-session notes instead — there is no
+ * outside checker there, and a session note would die with the conversation.
  *
  * Explicit filter='active' is DIFFERENT — it returns all active notes of
- * BOTH types, including active (not-yet-ready) smart notes. This matches
+ * BOTH kinds, including active (not-yet-ready) smart notes. This matches
  * OpenCode parity (see packages/plugin/src/tools/ctx-note/tools.ts).
  *
  * Returns the notes for the glance renderer to order and page.
@@ -534,24 +590,29 @@ function readGlanceNotes(args: {
 	cwd: string;
 	resolveProjectIdentity: (directory: string) => string | undefined;
 	filter: CtxNoteReadFilter | undefined;
+	crossSession: boolean;
 }): Note[] {
 	const projectIdentity = args.resolveProjectIdentity(args.cwd);
 
 	if (args.filter === undefined) {
-		// Default mixed view: active session notes + every smart note.
-		const sessionNotes = getSessionNotes(args.db, args.sessionId);
+		// Default mixed view: the surface's own active notes + every smart note.
+		const ownNotes = args.crossSession
+			? projectIdentity
+				? getOngoingNotes(args.db, projectIdentity)
+				: []
+			: getSessionNotes(args.db, args.sessionId);
 		const readySmartNotes = projectIdentity
 			? getReadySmartNotes(args.db, projectIdentity)
 			: [];
 		const pendingSmartNotes = projectIdentity
 			? getPendingSmartNotes(args.db, projectIdentity)
 			: [];
-		return [...sessionNotes, ...readySmartNotes, ...pendingSmartNotes];
+		return [...ownNotes, ...readySmartNotes, ...pendingSmartNotes];
 	}
 
-	// Explicit filter: same status applied to both session and smart
-	// notes, exposing all matching state (including pending smart notes
-	// when filter='pending' or active smart notes when filter='active').
+	// Explicit filter: same status applied to both kinds, exposing all
+	// matching state (including pending smart notes when filter='pending'
+	// or active smart notes when filter='active').
 	const statusByFilter: Record<CtxNoteReadFilter, NoteStatus | NoteStatus[]> = {
 		active: "active",
 		all: ["active", "pending", "ready", "dismissed"],
@@ -561,11 +622,19 @@ function readGlanceNotes(args: {
 	};
 	const status = statusByFilter[args.filter];
 
-	const sessionNotes = getNotes(args.db, {
-		sessionId: args.sessionId,
-		type: "session",
-		status,
-	});
+	const ownNotes = args.crossSession
+		? projectIdentity
+			? getNotes(args.db, {
+					projectPath: projectIdentity,
+					type: "ongoing",
+					status,
+				})
+			: []
+		: getNotes(args.db, {
+				sessionId: args.sessionId,
+				type: "session",
+				status,
+			});
 	const smartNotes = projectIdentity
 		? getNotes(args.db, {
 				projectPath: projectIdentity,
@@ -573,5 +642,5 @@ function readGlanceNotes(args: {
 				status,
 			})
 		: [];
-	return [...sessionNotes, ...smartNotes];
+	return [...ownNotes, ...smartNotes];
 }

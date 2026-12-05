@@ -5811,6 +5811,7 @@ export function registerPiContextHandler(
 						}),
 						reducedSinceRefresh: false,
 						agentDropsAppliedThisPass: result.agentDropsAppliedThisPass,
+						notesForOpenWork: options.todowriteEnabled === false,
 						oldestReclaimableToolTags,
 					};
 					setPiChannel1Baseline(sessionId, channelState);

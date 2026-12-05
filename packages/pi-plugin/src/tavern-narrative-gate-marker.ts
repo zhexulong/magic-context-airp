@@ -6,6 +6,11 @@ export const GAME_OPERATIONAL_GATE_MARKER_SCHEMA =
 	"gamebuddy-game-operational-gate-marker/v1" as const;
 export const TAVERN_PROVIDER_START_OBSERVATION_SCHEMA =
 	"gamebuddy-tavern-provider-start-observation/v1" as const;
+export const MEMORY_RECALL_OBSERVATION_SCHEMA =
+	"gamebuddy-memory-recall-observation/v1" as const;
+const MEMORY_RECALL_OBSERVER_SLOT = Symbol.for(
+	"magic-context.pi.memory-recall-observers",
+);
 const SHA256 = /^[a-f0-9]{64}$/;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,256}$/;
 
@@ -39,6 +44,45 @@ export type TavernProviderStartObservation = Readonly<{
 	statusClass: "success" | "error";
 	observedAtMs: number;
 }>;
+
+export type MemoryRecallEntry = Readonly<{
+	id: number;
+	category: string;
+	preview: string;
+}>;
+
+export type MemoryRecallObservation = Readonly<{
+	schema: typeof MEMORY_RECALL_OBSERVATION_SCHEMA;
+	sessionId: string;
+	messageId: string;
+	mode: "ongoing_fts5" | "unified_hint" | "scene_cues";
+	memoryIds: readonly number[];
+	categories: readonly string[];
+	fragments: number;
+	chars: number;
+	entries: readonly MemoryRecallEntry[];
+	/**
+	 * The gate that stopped this turn's recall, when nothing was injected.
+	 *
+	 * A branch that reports only its successes makes "there is no such habit" and "a gate refused" one reading - a
+	 * measured run's trace held no recall span at all and nothing said why. A successful injection carries no reason; its
+	 * own `entries` are the whole statement.
+	 */
+	skipReason?: string;
+	observedAtMs: number;
+}>;
+
+type MemoryRecallObserverFn = (observation: MemoryRecallObservation) => void;
+
+function memoryRecallObserverMap(): Map<string, Set<MemoryRecallObserverFn>> {
+	const g = globalThis as typeof globalThis & {
+		[MEMORY_RECALL_OBSERVER_SLOT]?: Map<string, Set<MemoryRecallObserverFn>>;
+	};
+	if (!g[MEMORY_RECALL_OBSERVER_SLOT]) {
+		g[MEMORY_RECALL_OBSERVER_SLOT] = new Map();
+	}
+	return g[MEMORY_RECALL_OBSERVER_SLOT];
+}
 
 type TavernProviderStartObserverBinding = Readonly<{
 	sessionId: string;
@@ -192,6 +236,100 @@ export function clearTavernNarrativeGateMarker(sessionId: string): void {
 	bindings.delete(sessionId);
 	materializations.delete(sessionId);
 	providerStartObservers.delete(sessionId);
+	memoryRecallObserverMap().delete(sessionId);
+}
+
+/**
+ * Registers a per-session listener for `<memory-recall>` / `<ctx-search-hint>`
+ * injections produced by `auto-search-pi`. Backed by a `Symbol.for` slot so
+ * Host ESM consumers and jiti-loaded extension bundles share the same map.
+ */
+export function registerMemoryRecallObserver(
+	sessionId: string,
+	onRecall: (observation: MemoryRecallObservation) => void,
+): () => void {
+	if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) {
+		throw new Error("invalid_memory_recall_observer_session");
+	}
+	if (typeof onRecall !== "function") {
+		throw new Error("invalid_memory_recall_observer_callback");
+	}
+	const map = memoryRecallObserverMap();
+	let set = map.get(sessionId);
+	if (!set) {
+		set = new Set();
+		map.set(sessionId, set);
+	}
+	set.add(onRecall);
+	return () => {
+		const current = map.get(sessionId);
+		if (!current) return;
+		current.delete(onRecall);
+		if (current.size === 0) map.delete(sessionId);
+	};
+}
+
+export function emitMemoryRecallObservation(
+	sessionId: string,
+	input: Readonly<{
+		messageId: string;
+		mode: "ongoing_fts5" | "unified_hint" | "scene_cues";
+		text: string;
+		skipReason?: string;
+	}>,
+): void {
+	const set = memoryRecallObserverMap().get(sessionId);
+	if (!set || set.size === 0) return;
+	const entries: MemoryRecallEntry[] = [];
+	const seenIds = new Set<number>();
+	for (const match of input.text.matchAll(
+		/^- #(\d+) \(([^)]+)\): (.+)$/gmu,
+	)) {
+		const id = Number.parseInt(match[1], 10);
+		if (!Number.isSafeInteger(id) || seenIds.has(id)) continue;
+		seenIds.add(id);
+		entries.push(
+			Object.freeze({
+				id,
+				category: match[2].trim(),
+				preview: match[3].trim().slice(0, 80),
+			}),
+		);
+	}
+	if (entries.length === 0) {
+		for (const match of input.text.matchAll(/#(\d+)/gu)) {
+			const id = Number.parseInt(match[1], 10);
+			if (!Number.isSafeInteger(id) || seenIds.has(id)) continue;
+			seenIds.add(id);
+			entries.push(
+				Object.freeze({
+					id,
+					category: "HINT",
+					preview: "",
+				}),
+			);
+		}
+	}
+	const observation: MemoryRecallObservation = Object.freeze({
+		schema: MEMORY_RECALL_OBSERVATION_SCHEMA,
+		sessionId,
+		messageId: input.messageId,
+		mode: input.mode,
+		memoryIds: Object.freeze(entries.map((entry) => entry.id)),
+		categories: Object.freeze([...new Set(entries.map((entry) => entry.category))]),
+		fragments: entries.length,
+		chars: input.text.trim().length,
+		entries: Object.freeze(entries),
+		...(input.skipReason === undefined ? {} : { skipReason: input.skipReason }),
+		observedAtMs: Date.now(),
+	});
+	for (const listener of [...set]) {
+		try {
+			listener(observation);
+		} catch {
+			// An observer failure never interrupts context assembly.
+		}
+	}
 }
 
 /**

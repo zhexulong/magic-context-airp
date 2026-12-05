@@ -39,6 +39,7 @@ import {
 	CHANNEL1_SENTINEL,
 	decideChannel1,
 	evaluateChannel2,
+	reclaimableNonToolTokens,
 	reclaimableToolOutputCount,
 	type Channel1State as SharedChannel1State,
 } from "@magic-context/core/hooks/magic-context/ctx-reduce-nudge";
@@ -188,6 +189,10 @@ export function maybeChannel1ReminderForToolResult(args: {
 			reclaimableToolOutputCount(state.baselineParts),
 			currentReclaimHints(db, sessionId, state.oldestReclaimableToolTags),
 			decision.sticky,
+			{
+				nonToolTokens: reclaimableNonToolTokens(state.baselineParts),
+				notesForOpenWork: state.notesForOpenWork,
+			},
 		),
 	};
 	setChannel1NudgeState(db, sessionId, {

@@ -3,10 +3,10 @@ import { extractTiersFromInner } from "../../hooks/magic-context/compartment-par
 import { log } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import { tokenizeForCjkFts } from "./memory/storage-memory-fts";
 import { splitLkgSlotPrefixes, splitReplayDecisions } from "./migration-v94-write-split";
 import { installV95PerfSchema } from "./migration-v95-perf-indexes";
 import { repairOpenCode2HarnessLabels } from "./opencode2-relabel";
-import { tokenizeForCjkFts } from "./memory/storage-memory-fts";
 import { installCompartmentHistoryVersions } from "./storage-compartment-history-version";
 import { ensureColumn, healAllNullColumns } from "./storage-schema-helpers";
 import { bumpEpochsForWorkspaceMemberSet } from "./workspaces";
@@ -3353,9 +3353,27 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
                 for (const row of rows) {
                     const tokens = tokenizeForCjkFts(row.content ?? "");
                     del.run(row.rowId);
-                    if (tokens.length > 0) ins.run(row.rowId, row.session_id, row.message_ordinal, tokens);
+                    if (tokens.length > 0)
+                        ins.run(row.rowId, row.session_id, row.message_ordinal, tokens);
                 }
             }
+        },
+    },
+    {
+        version: 10_005,
+        description: "cross-session ongoing-interaction notes: voiced-session marker",
+        up(db: Database): void {
+            // `notes.type` gained a third member for the ongoing-interaction domain: a note scoped by
+            // `project_path` (the continuity partition) instead of by one `session_id`, so a one-off commitment
+            // survives the session that wrote it. v1 declared `type` as free TEXT with a default, so adding the
+            // member needs no DDL - only this column, which records the one session in which the topic was
+            // already handed to the companion.
+            //
+            // It is deliberately ONE column and no duration: "voiced in session S" is the whole fact. A later
+            // session differs by id, so it surfaces again with no clock involved, and the constraint half of
+            // the note needs no state at all (the row is still active either way). `ensureColumn` rather than a
+            // bare ALTER because the runner supports replay: 10005 re-executing must be a no-op.
+            ensureColumn(db, "notes", "voiced_session_id", "TEXT");
         },
     },
 ];

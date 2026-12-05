@@ -20,6 +20,8 @@ export interface Channel1State extends TailHygieneBaseline {
     reducedSinceRefresh: boolean;
     /** Do not trigger a reduction nudge on the pass that applied queued agent drops. */
     agentDropsAppliedThisPass?: boolean;
+    /** True when todowrite is disabled so ctx_note holds open cross-turn intentions. */
+    notesForOpenWork?: boolean;
     oldestReclaimableToolTags: ToolReclaimHint[];
 }
 
@@ -434,8 +436,33 @@ export function reclaimableToolOutputCount(parts: readonly TailHygienePartMeasur
     return parts.filter((part) => part.kind === "toolOutput" && part.uTokens > 0).length;
 }
 
-function formatReclaimableOutputSummary(count: number, tokens: number): string {
+export function reclaimableNonToolTokens(parts: readonly TailHygienePartMeasurement[]): number {
+    let tokens = 0;
+    for (const part of parts) {
+        if (part.kind !== "toolOutput" && part.kind !== "excluded" && part.uTokens > 0) {
+            tokens += part.uTokens;
+        }
+    }
+    return tokens;
+}
+
+function formatReclaimableOutputSummary(
+    count: number,
+    tokens: number,
+    nonToolTokens?: number,
+): string {
     const outputCount = Math.max(0, Math.floor(count));
+    const hasSignificantNonToolMass =
+        nonToolTokens !== undefined &&
+        nonToolTokens >= 5_000 &&
+        (outputCount === 0 || tokens - nonToolTokens < tokens * 0.5);
+    if (hasSignificantNonToolMass) {
+        const subject =
+            outputCount === 0
+                ? "older messages"
+                : `${outputCount} spent tool output${outputCount === 1 ? "" : "s"} and older messages`;
+        return `${subject} (~${approxThousands(tokens)} tokens)`;
+    }
     const outputs =
         outputCount === 0
             ? "spent tool outputs"
@@ -470,17 +497,30 @@ export function shouldUseStickyChannel1Reminder(input: {
     return input.lastLevel === input.level;
 }
 
+export interface BuildChannel1ReminderOptions {
+    nonToolTokens?: number;
+    notesForOpenWork?: boolean;
+}
+
 export function buildChannel1Reminder(
     level: Channel1Level,
     undroppedTokens: number,
     reclaimableToolOutputs: number,
     hint?: readonly ToolReclaimHint[],
     sticky = false,
+    options?: BuildChannel1ReminderOptions,
 ): string {
-    const summary = formatReclaimableOutputSummary(reclaimableToolOutputs, undroppedTokens);
+    const summary = formatReclaimableOutputSummary(
+        reclaimableToolOutputs,
+        undroppedTokens,
+        options?.nonToolTokens,
+    );
     const hintText = formatOldestReclaimableHint(hint);
+    const notesGuard = options?.notesForOpenWork
+        ? " Keep user directives and unfinished plans; save any open multi-step goal or deferred follow-up with ctx_note before stamping."
+        : "";
     if (sticky) {
-        return `\n\n<system-reminder>\nStill unstamped: ${summary}. Stamp the ones you've used with ctx_reduce now.${hintText}\n</system-reminder>`;
+        return `\n\n<system-reminder>\nStill unstamped: ${summary}. Stamp the ones you've used with ctx_reduce now.${notesGuard}${hintText}\n</system-reminder>`;
     }
 
     let body: string;
@@ -495,5 +535,5 @@ export function buildChannel1Reminder(
             body = `${summary} are still unstamped. Call ctx_reduce now, before your next tool call, on every output you've already used.`;
             break;
     }
-    return `\n\n<system-reminder>\n${body}${hintText}\n</system-reminder>`;
+    return `\n\n<system-reminder>\n${body}${notesGuard}${hintText}\n</system-reminder>`;
 }

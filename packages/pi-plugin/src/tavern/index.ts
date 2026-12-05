@@ -42,7 +42,11 @@ export {
 export {
 	clearTavernNarrativeGateMarker,
 	GAME_OPERATIONAL_GATE_MARKER_SCHEMA,
+	MEMORY_RECALL_OBSERVATION_SCHEMA,
+	type MemoryRecallEntry,
+	type MemoryRecallObservation,
 	registerGameOperationalGateMarker,
+	registerMemoryRecallObserver,
 	registerTavernNarrativeGateMarker,
 	registerTavernNarrativeGateMarkerHook,
 	registerTavernProviderStartObserver,

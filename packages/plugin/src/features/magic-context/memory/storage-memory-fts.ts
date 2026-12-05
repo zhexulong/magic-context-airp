@@ -303,6 +303,197 @@ export function searchMemoriesFTS(
     return ftsMemories;
 }
 
+/**
+ * ONE SCENE CUE'S OWN READING OF THE POOL: the strict match, and the pool statistics that decide whether the cue is a
+ * scene's noun or background noise.
+ *
+ * <p>
+ * THE STATISTICS BELONG HERE, beside the two searches that read the same pool, because a caller that counted documents
+ * itself would be a second authority for the pool's own size. `documentRatio` is what replaces a hand-kept stop-word list
+ * (`design/architecture/tacit-cooperation-and-scene-memory-recall.md` §2.2): a word that most of the pool already says
+ * cannot distinguish one scene from another, whatever language it is in, and no table has to know that `工作台` is
+ * generic while `星辰浆果` is not.
+ * </p>
+ *
+ * <p>
+ * WHAT `rank` AND `idf` ARE, AND WHY BOTH. `rank` is `-bm25()` of this memory for the cue's own term, so larger is a better
+ * match (FTS5's function is negative and ordered ascending). `idf` is the weight of ONE term in this pool, in FTS5's own
+ * formula - `ln((N - df + 0.5) / (df + 0.5))`, floored at the `1e-6` FTS5 substitutes for a non-positive weight - because a
+ * caller comparing `rank` to a constant would be comparing it to a number the corpus size decides, while
+ * `rank / termCount / idf` is BM25's own saturation factor: `1` for a document of average length that says the term once,
+ * higher for a repetition and lower for a mention inside a long text.
+ * </p>
+ */
+export interface MemoryCueRecall {
+    /** The cue that found this memory, verbatim from the scene line. */
+    cue: string;
+    memory: Memory;
+    /** `-bm25(<index>)` of this memory for the cue's own term: larger is a better match. */
+    rank: number;
+    /** `ln((N - df + 0.5) / (df + 0.5))`: the pool's weight for one term that `df` of `N` documents hold. */
+    idf: number;
+    /** How many terms one cue is: a Han noun is its bigrams, an ASCII word is itself. */
+    termCount: number;
+    /** `df / N`: the share of the pool's documents that hold the cue's term. */
+    documentRatio: number;
+    /** `N`: the admitted memories the statistics were taken over. */
+    documentCount: number;
+    /** `df`: how many of those `N` hold the cue's term. */
+    documentFrequency: number;
+}
+
+/** The index a cue's term is matched against: the bigram companion when the cue carries Han script, else the base lane. */
+type CueTermIndex = "memories_fts" | "memories_cjk_fts";
+
+/** FTS5's own floor for a BM25 term weight that would otherwise be zero or negative (`fts5_aux.c`). */
+const FTS5_MIN_IDF = 1e-6;
+
+const CUE_HAN_RUN = /\p{Script=Han}+/gu;
+const CUE_ASCII_WORD = /[A-Za-z0-9_]{2,}/gu;
+
+/**
+ * The strict MATCH expression for one cue, and the index that can hold it.
+ *
+ * <p>
+ * NO RELAXATION AND NO `OR`. `relaxedFtsQuery` widens a query until something matches, which is right for a hint about a
+ * natural-language question and wrong for a noun: a cue that matched a memory holding half of its characters is a scene
+ * that says she has a strawberry when she has a starfruit. Every token below is quoted, and the tokens of one cue are
+ * CONJOINED - FTS5's default operator - so the document must hold all of them.
+ * </p>
+ *
+ * <p>
+ * WHY A HAN CUE IS ITS OWN BIGRAMS. `memories_cjk_fts` indexes `tokenizeForCjkFts`'s overlapping bigrams/trigrams because
+ * `porter unicode61` reads an uninterrupted Han run as ONE token (§3 of the same design, migration 10_003), so a cue of
+ * four characters is not a token that index can hold. Its bigrams are: `星辰浆果` is the conjunction `星辰` `辰浆` `浆果`, which
+ * is what "this memory says this noun" means on an index built that way. The ASCII half is lowercased because the porter
+ * tokenizer lowercases what it indexes.
+ * </p>
+ */
+function cueTermMatch(db: Database, cue: string): { index: CueTermIndex; match: string; termCount: number } | null {
+    if (CJK_CHAR_REGEX.test(cue) && hasMemoryCjkFtsTable(db)) {
+        const tokens: string[] = [];
+        for (const run of cue.match(CUE_HAN_RUN) ?? []) {
+            if (run.length === 1) {
+                tokens.push(run);
+                continue;
+            }
+            for (let at = 0; at <= run.length - 2; at += 1) tokens.push(run.slice(at, at + 2));
+        }
+        for (const ascii of cue.match(CUE_ASCII_WORD) ?? []) tokens.push(ascii.toLowerCase());
+        const unique = [...new Set(tokens)];
+        if (unique.length === 0) return null;
+        return {
+            index: "memories_cjk_fts",
+            match: unique.map((token) => `"${token.replace(/"/g, '""')}"`).join(" "),
+            termCount: unique.length,
+        };
+    }
+    const match = sanitizeFtsQuery(cue);
+    if (match.length === 0) return null;
+    return { index: "memories_fts", match, termCount: match.split(" ").length };
+}
+
+/** The pool's size: the same admitted rows both searches read, so `df / N` is a share of one population. */
+function poolDocumentCount(db: Database, projectPath: string): number {
+    const row = db
+        .prepare(
+            "SELECT COUNT(*) AS total FROM memories WHERE project_path = ? AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .get(projectPath, Date.now()) as { total?: unknown } | undefined;
+    const total = row?.total;
+    if (typeof total === "number") return total;
+    return typeof total === "bigint" ? Number(total) : 0;
+}
+
+/** How many of the pool's documents hold one cue's term. */
+function poolDocumentFrequency(
+    db: Database,
+    projectPath: string,
+    term: { index: CueTermIndex; match: string },
+): number {    const row = db
+        .prepare(
+            `SELECT COUNT(*) AS total FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND ${term.index} MATCH ?`,
+        )
+        .get(projectPath, Date.now(), term.match) as { total?: unknown } | undefined;
+    const total = row?.total;
+    if (typeof total === "number") return total;
+    return typeof total === "bigint" ? Number(total) : 0;
+}
+
+/**
+ * The memories one cue's strict term matches, best first.
+ *
+ * `LIMIT` is per cue rather than per call: one cue naming a noun a hundred memories mention must not spend the caller's
+ * whole budget, and the caller decides which cues survive the statistics.
+ */
+function poolCueHits(
+    db: Database,
+    projectPath: string,
+    term: { index: CueTermIndex; match: string },
+    limit: number,
+): Array<{ memory: Memory; rank: number }> {
+    const rows = db
+        .prepare(
+            `SELECT ${getMemorySelectColumns(db)}, bm25(${term.index}) AS cueRank FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND ${term.index} MATCH ? ORDER BY bm25(${term.index}), memories.updated_at DESC, memories.id ASC LIMIT ?`,
+        )
+        .all(projectPath, Date.now(), term.match, limit) as Array<Memory & { cueRank?: unknown }>;
+    const hits: Array<{ memory: Memory; rank: number }> = [];
+    for (const row of rows) {
+        if (!isMemoryRow(row)) continue;
+        hits.push({ memory: toMemory(row), rank: typeof row.cueRank === "number" ? -row.cueRank : 0 });
+    }
+    return hits;
+}
+
+/**
+ * Every memory one scene's cues strictly match, with the pool statistics that let a caller refuse a generic word.
+ *
+ * <p>
+ * THE ORDER IS THE SCENE LINE'S OWN: cues in the order the block published them, and within one cue the pool's own BM25
+ * order. A caller therefore renders the first rows it keeps in the order the scene states them, and two frames of one
+ * scene produce the same list.
+ * </p>
+ *
+ * <p>
+ * NOTHING IS FILTERED HERE. Which of these the caller may use is that caller's policy - the thresholds are a statement
+ * about a scene line, not about this pool - so this function answers with the numbers and the rows a threshold needs.
+ * </p>
+ */
+export function recallMemoriesForSceneCues(
+    db: Database,
+    projectPath: string,
+    cues: readonly string[],
+    limitPerCue = 3,
+): readonly MemoryCueRecall[] {
+    if (cues.length === 0 || limitPerCue <= 0) return [];
+    const documentCount = poolDocumentCount(db, projectPath);
+    if (documentCount === 0) return [];
+    const recalls: MemoryCueRecall[] = [];
+    for (const cue of cues) {
+        const term = cueTermMatch(db, cue);
+        if (term === null) continue;
+        const documentFrequency = poolDocumentFrequency(db, projectPath, term);
+        if (documentFrequency === 0) continue;
+        const raw = Math.log((documentCount - documentFrequency + 0.5) / (documentFrequency + 0.5));
+        // FTS5 substitutes this floor for a weight that would be zero or negative, which is what a term held by at least
+        // half the pool would produce.
+        const idf = raw > 0 ? raw : FTS5_MIN_IDF;
+        for (const hit of poolCueHits(db, projectPath, term, limitPerCue)) {
+            recalls.push({
+                cue,
+                memory: hit.memory,
+                rank: hit.rank,
+                idf,
+                termCount: term.termCount,
+                documentRatio: documentFrequency / documentCount,
+                documentCount,
+                documentFrequency,
+            });
+        }
+    }
+    return recalls;
+}
+
 export function searchMemoriesFTSUnion(
     db: Database,
     projectPaths: readonly string[],

@@ -38,6 +38,7 @@ import {
     type Channel1State,
     decideChannel1,
     formatChannel1Evaluation,
+    reclaimableNonToolTokens,
     reclaimableToolOutputCount,
     toolOutputTokens,
 } from "./ctx-reduce-nudge";
@@ -591,6 +592,10 @@ function maybeInjectChannel1Nudge(
         reclaimableToolOutputCount(state.baselineParts),
         state.oldestReclaimableToolTags,
         decision.sticky,
+        {
+            nonToolTokens: reclaimableNonToolTokens(state.baselineParts),
+            notesForOpenWork: state.notesForOpenWork,
+        },
     );
     setChannel1NudgeState(args.db, sessionId, {
         ...nextNudgeState,

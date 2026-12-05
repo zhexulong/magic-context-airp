@@ -1,15 +1,20 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildDreamTaskRuntimeConfigs } from "@magic-context/core/features/magic-context/dreamer/task-config";
 import {
 	addNote,
 	getNotes,
 	markNoteReady,
 } from "@magic-context/core/features/magic-context/storage";
+import { getOngoingNotes } from "@magic-context/core/features/magic-context/storage-notes";
 import {
 	onNoteTrigger,
 	peekNoteNudgeText,
 } from "@magic-context/core/hooks/magic-context/note-nudger";
+import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { cleanupTestTempDir, createTestTempDirFromPath } from "@magic-context/core/shared/test-temp-dir";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "@magic-context/core/tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "@magic-context/core/tools/parameter-descriptions";
 import golden from "../../plugin/src/agents/smart-notes-on.golden.json";
@@ -183,5 +188,216 @@ test("Pi/OMP registered disabled surface refuses cached conditions, keeps ready/
 			).not.toContain("evaluate-smart-notes");
 	} finally {
 		db.close();
+	}
+});
+
+test("Pi/OMP ctx_note adapts unfinished-work guidance when todowrite is disabled and memoryDomain is ongoing-interaction", () => {
+	const db = createTestDb();
+	try {
+		for (const preset of ["full", "light"] as const) {
+			const tools = new Map<string, ReturnType<typeof createCtxNoteTool>>();
+			registerMagicContextTools(
+				{
+					registerTool: (definition: ReturnType<typeof createCtxNoteTool>) =>
+						tools.set(definition.name, definition),
+					registerCommand: () => {},
+				} as never,
+				{
+					db,
+					smartNotesEnabled: false,
+					todowriteEnabled: false,
+					memoryDomain: "ongoing-interaction",
+					promptSurface: { default: preset },
+					resolveProjectIdentity: () => "git:fixture",
+				},
+			);
+			const note = tools.get("ctx_note");
+			if (!note) throw new Error("ctx_note was not registered");
+			expect(note.description).not.toContain("Use todos for active work");
+			expect(note.description).not.toContain("record the path");
+			expect(note.description).not.toContain("Durable project facts");
+			expect(note.description).toMatch(/unfinished|remaining|deferred/i);
+			// The read bullet carries the state machine's one instruction: opening a
+			// note by id is what takes it up, so a coding-project note (which has no
+			// such state) must never be told this.
+			expect(note.description).toContain("stops being raised again this session");
+		}
+	} finally {
+		db.close();
+	}
+});
+
+/**
+ * Gate 3 - the cross-session note kind, driven end to end through the registered
+ * tool and the turn's own delivery channel.
+ *
+ * The three assertions below are deliberately not satisfiable by construction:
+ * each one has a negative half in the same test (a different continuity must not
+ * see the note; a session note must not survive; a pushed note must not already
+ * be marked as raised; a settled note must not come back after a restart), so a
+ * pool that ignored its scope, or a state machine that never advanced, fails.
+ */
+const CONTINUITY = "gamebuddy:companion:continuity:alpha";
+const OTHER_CONTINUITY = "gamebuddy:companion:continuity:beta";
+const SESSION_A = "pi-session-a";
+const SESSION_B = "pi-session-b";
+
+/** The tool exactly as the companion surface registers it: cross-session notes,
+ *  no smart notes, no todos. */
+function ongoingNoteTool(db: ReturnType<typeof createTestDb>, continuity = CONTINUITY) {
+	return createCtxNoteTool({
+		db,
+		smartNotesEnabled: false,
+		dreamerEnabled: false,
+		memoryDomain: "ongoing-interaction",
+		todowriteEnabled: false,
+		resolveProjectIdentity: () => continuity,
+	});
+}
+
+async function callNote(
+	tool: ReturnType<typeof ongoingNoteTool>,
+	sessionId: string,
+	params: Record<string, unknown>,
+): Promise<string> {
+	const result = await tool.execute(
+		"test",
+		params,
+		new AbortController().signal,
+		undefined,
+		fakeContext(sessionId, process.cwd()) as never,
+	);
+	return (result.content[0] as { text: string }).text;
+}
+
+/**
+ * One work boundary and the two peeks it takes to deliver through it.
+ * Magic Context never injects into the message a trigger arrived on - that would
+ * bust the cached prefix - so the first peek after a trigger only pins the
+ * trigger-time message and the NEXT user message carries the envelope. Returns
+ * the delivered text.
+ */
+function deliverAtBoundary(
+	db: ReturnType<typeof createTestDb>,
+	sessionId: string,
+	triggerTurn: string,
+	deliveryTurn: string,
+): string | null {
+	onNoteTrigger(db, sessionId, "historian_complete");
+	expect(peekNoteNudgeText(db, sessionId, triggerTurn, CONTINUITY)).toBeNull();
+	return peekNoteNudgeText(db, sessionId, deliveryTurn, CONTINUITY);
+}
+
+test("Gate 3.1: a note written in one session is read by a later one, and only inside its continuity", async () => {
+	const db = createTestDb();
+	try {
+		const tool = ongoingNoteTool(db);
+		const written = await callNote(tool, SESSION_A, {
+			action: "write",
+			content: "Leave the mossy tree standing until we look at it together",
+		});
+		const noteId = Number(/Saved note #(\d+)/.exec(written)?.[1]);
+		expect(noteId).toBeGreaterThan(0);
+		// The negative half of the scope: a note written for another continuity.
+		const otherTool = ongoingNoteTool(db, OTHER_CONTINUITY);
+		await callNote(otherTool, SESSION_A, { action: "write", content: "Beta only: prune the greenhouse" });
+		// ...and a session-scoped note, which must NOT be the thing that made this work.
+		const codingTool = createCtxNoteTool({
+			db,
+			smartNotesEnabled: false,
+			resolveProjectIdentity: () => CONTINUITY,
+		});
+		await callNote(codingTool, SESSION_A, { action: "write", content: "Session only: check the ledger" });
+
+		// The same store, a NEW piSessionId.
+		const laterRead = await callNote(tool, SESSION_B, { action: "read" });
+		expect(laterRead).toContain("Leave the mossy tree standing");
+		expect(laterRead).toContain(`#${noteId} `);
+		expect(laterRead).not.toContain("Beta only: prune the greenhouse");
+		expect(laterRead).not.toContain("Session only: check the ledger");
+		expect(getOngoingNotes(db, CONTINUITY).map((note) => note.id)).toEqual([noteId]);
+	} finally {
+		closeQuietly(db);
+	}
+});
+
+test("Gate 3.2: once voiced, the same session keeps the constraint and stops pushing, and a new session pushes again", async () => {
+	const db = createTestDb();
+	try {
+		const tool = ongoingNoteTool(db);
+		await callNote(tool, SESSION_A, {
+			action: "write",
+			content: "Leave the mossy tree standing until we look at it together",
+		});
+
+		// Turn 1: the note is PUSHED, and it cannot already read as raised.
+		const pushed = deliverAtBoundary(db, SESSION_A, "user-turn-1", "user-turn-2");
+		expect(pushed).toContain("Leave the mossy tree");
+		expect(pushed).toContain("notes ready");
+		expect(pushed).not.toContain("not to be raised again");
+
+		// The companion takes the topic up in this session.
+		const [note] = getOngoingNotes(db, CONTINUITY);
+		expect(note).toBeDefined();
+		await callNote(tool, SESSION_A, { action: "read", note_ids: [note!.id] });
+
+		// Later turns, same session: the constraint survives, the topic does not.
+		const constrained = deliverAtBoundary(db, SESSION_A, "user-turn-3", "user-turn-4");
+		expect(constrained).toContain("Leave the mossy tree");
+		expect(constrained).toContain("not to be raised again");
+		expect(constrained).not.toContain("notes ready");
+
+		// A third boundary proves it is a state rather than a one-turn effect.
+		const stillConstrained = deliverAtBoundary(db, SESSION_A, "user-turn-5", "user-turn-6");
+		expect(stillConstrained).not.toContain("notes ready");
+		expect(stillConstrained).toContain("Leave the mossy tree");
+
+		// A different session id is the whole reset: it surfaces again with no clock.
+		const nextSession = deliverAtBoundary(db, SESSION_B, "user-turn-1", "user-turn-2");
+		expect(nextSession).toContain("notes ready");
+		expect(nextSession).toContain("Leave the mossy tree");
+		expect(nextSession).not.toContain("not to be raised again");
+	} finally {
+		closeQuietly(db);
+	}
+});
+
+test("Gate 3.3: a settled note never returns - not to a later session, not after a restart or a rebuild", async () => {
+	const root = createTestTempDirFromPath(join(tmpdir(), "gate3-settled-"));
+	const path = join(root, "context.db");
+	try {
+		const db = createTestDb(path);
+		const tool = ongoingNoteTool(db);
+		await callNote(tool, SESSION_A, { action: "write", content: "Ask Clint what the axe needs" });
+		const [note] = getOngoingNotes(db, CONTINUITY);
+		expect(note).toBeDefined();
+		const dismissed = await callNote(tool, SESSION_A, { action: "dismiss", note_ids: [note!.id] });
+		expect(dismissed).toContain("dismissed");
+
+		// Same store, later session, anything at all.
+		expect(await callNote(tool, SESSION_B, { action: "read" })).not.toContain("Ask Clint");
+		expect(await callNote(tool, SESSION_B, { action: "read", filter: "active" })).not.toContain("Ask Clint");
+		// The settled row is still the record of what was agreed; what it can never do
+		// again is stand in the pool that gets pushed or acted on.
+		expect(await callNote(tool, SESSION_B, { action: "read", filter: "dismissed" })).toContain("· dismissed");
+		expect(deliverAtBoundary(db, SESSION_B, "user-turn-1", "user-turn-2")).toBeNull();
+		expect(getOngoingNotes(db, CONTINUITY)).toEqual([]);
+		closeQuietly(db);
+
+		// A restart: the same file, a fresh connection, migrations replayed.
+		const reopened = createTestDb(path);
+		try {
+			const reopenedTool = ongoingNoteTool(reopened);
+			expect(await callNote(reopenedTool, SESSION_B, { action: "read" })).not.toContain("Ask Clint");
+			expect(await callNote(reopenedTool, SESSION_B, { action: "read", filter: "dismissed" })).toContain(
+				"· dismissed",
+			);
+			expect(getOngoingNotes(reopened, CONTINUITY)).toEqual([]);
+			expect(deliverAtBoundary(reopened, "pi-session-c", "user-turn-1", "user-turn-2")).toBeNull();
+		} finally {
+			closeQuietly(reopened);
+		}
+	} finally {
+		cleanupTestTempDir(root);
 	}
 });

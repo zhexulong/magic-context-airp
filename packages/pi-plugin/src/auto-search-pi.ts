@@ -52,7 +52,8 @@ import {
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
-import { searchMemoriesFTS } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
+import { searchMemoriesFTS, recallMemoriesForSceneCues, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
+import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type {
 	UnifiedSearchOptions,
@@ -82,6 +83,7 @@ import type { CavemanWordRules } from "@magic-context/core/hooks/magic-context/c
 import { hasMeaningfulUserText } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { log, sessionLog } from "@magic-context/core/shared/logger";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import { emitMemoryRecallObservation } from "./tavern-narrative-gate-marker";
 
 /**
  * Pi's full AgentMessage union, sourced from the live SDK ContextEvent
@@ -128,8 +130,70 @@ function extractOngoingInteractionIntentText(rawPartsText: string): string {
 		.replace(/<instruction[^>]*>[\s\S]*?<\/instruction>/gi, "")
 		.replace(/<\/?[a-zA-Z][^<>]*>/g, "")
 		.replace(/§\d+§\s*/g, "")
+		.replace(/(?:^|\s)玩家「[^」\n]{1,40}」(?:在游戏聊天里)?对你说[:：]\s*/gu, " ")
+		.replace(/（你的话只有写在游戏聊天里，对方才听得到）/gu, "")
 		.replace(/\s+/g, " ")
 		.trim();
+}
+
+function searchPriorOngoingChatHistory(
+	db: Database,
+	projectPath: string,
+	currentSessionId: string,
+	intentText: string,
+	limit: number,
+): Array<{ id: number; category: string; content: string }> {
+	if (limit <= 0) return [];
+	let sessionRows: Array<{ session_id?: string }> = [];
+	try {
+		sessionRows = db
+			.prepare(
+				`SELECT DISTINCT sp.session_id
+				   FROM session_projects sp
+				  WHERE sp.project_path = ?
+				    AND sp.session_id != ?
+				    AND EXISTS (
+				        SELECT 1
+				          FROM message_history_cjk_fts cjk
+				         WHERE cjk.session_id = sp.session_id
+				    )
+				  ORDER BY sp.updated_at DESC
+				  LIMIT 6`,
+			)
+			.all(projectPath, currentSessionId) as Array<{ session_id?: string }>;
+	} catch {
+		return [];
+	}
+	const results: Array<{ id: number; category: string; content: string }> = [];
+	const seen = new Set<string>();
+	for (const row of sessionRows) {
+		const priorSid = typeof row.session_id === "string" ? row.session_id : "";
+		if (!priorSid) continue;
+		const matches = searchMessageCjkFts({
+			db,
+			sessionId: priorSid,
+			query: intentText,
+			maxOrdinal: null,
+			limit: limit * 2,
+			dateRange: null,
+			sessionFirst: false,
+		});
+		for (const hit of matches) {
+			if (hit.role !== "user" && hit.role !== "assistant") continue;
+			const cleaned = extractOngoingInteractionIntentText(hit.content);
+			if (cleaned.length < 6 || cleaned === intentText || seen.has(cleaned)) {
+				continue;
+			}
+			seen.add(cleaned);
+			results.push({
+				id: 100000 + Number(hit.messageOrdinal ?? 0),
+				category: "PAST_CHAT",
+				content: cleaned,
+			});
+			if (results.length >= limit) return results;
+		}
+	}
+	return results;
 }
 
 function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: number): boolean {
@@ -156,6 +220,292 @@ function buildOngoingInlineRecallBlock(
 	if (lines.length === 0) return "";
 	return `<memory-recall>\n${lines.join("\n")}\n</memory-recall>`;
 }
+
+// --- scene cues -------------------------------------------------------------------------------------------------
+
+/**
+ * THE HOST'S MACHINE LINE INSIDE `<world-state>`, AND THE ONE THING THIS FILE READS OUT OF IT.
+ *
+ * <p>
+ * The producer is `host/src/fact-brief.ts` (`SCENE_CUE_HEAD`), which renders the scene's nouns as the block's LAST line:
+ * `场景名词：草莓；空小桶`. This file never reads the prose above that line - a scene's nouns are a list a machine may index,
+ * and the paragraph beside it is a report written for the model.
+ * </p>
+ *
+ * <p>
+ * THE SPELLING IS COPIED BECAUSE THE BOUNDARY IS A PROCESS BOUNDARY. The vendored plugin cannot import the Host's constant,
+ * so the two spellings are pinned by a suite on each side: the Host's `scene_cues` test asserts this file's declaration
+ * still matches `SCENE_CUE_HEAD`, and `auto-search-pi.test.ts` asserts that this section contains no game noun at all.
+ * </p>
+ */
+const SCENE_CUE_HEAD = "场景名词：";
+const SCENE_CUE_SEPARATOR = "；";
+/** `worldStateHeader`'s own word for `ageTurns === 0`. A re-stated reading says `本轮无新观察` and recalls nothing. */
+const SCENE_CUE_FRESH_HEADER = "刚刚更新";
+const SCENE_CUE_MAX_MEMORIES = 2;
+/** The whole rendered block, tags included. */
+const SCENE_CUE_MAX_CHARS = 400;
+const SCENE_CUE_RECALL_OPEN = "<memory-recall>\n";
+const SCENE_CUE_RECALL_CLOSE = "\n</memory-recall>";
+/**
+ * A cue the pool answers this often names no scene: half the pool already says it, so it cannot tell one scene from another.
+ *
+ * <p>
+ * THE THRESHOLD IS A SHARE AND NOT A WORD. `design/architecture/tacit-cooperation-and-scene-memory-recall.md` §2.2 refuses a
+ * per-game noun list here, so what makes `工作台` and `地面` background is the pool's own answer to "how much of what I
+ * remember says this", measured by `recallMemoriesForSceneCues`.
+ * </p>
+ *
+ * <p>
+ * WHAT A TINY POOL DOES, SAID OUT LOUD. One or two memories have no background to measure: a noun they hold is in all of
+ * them, so its ratio is `1` and this gate refuses it, and the lane stays silent until the pool is large enough for the
+ * question to mean anything. That is the honest reading of statistics over two rows, and it is where a refusal is the right
+ * answer - a wrong recall is the failure this lane exists to prevent.
+ * </p>
+ */
+const SCENE_CUE_GENERIC_DOCUMENT_RATIO = 0.5;
+/**
+ * And a surviving cue's memory must actually be ABOUT it: `rank / termCount >= idf * saturation` is FTS5's own term weight.
+ *
+ * <p>
+ * BM25 sums over the query's terms and multiplies each one's IDF by a saturation factor in `(0, k1 + 1]` that falls as the
+ * field grows, so dividing by the cue's term count and by IDF leaves that factor alone - `1` for a document of average
+ * length that says the noun once. The bar makes the score comparable between stores instead of to a constant that a corpus
+ * size decides, and it is what refuses the memory that mentions the noun once inside a wall of other text: a scene is
+ * something a memory is about, not a word it contains.
+ * </p>
+ */
+const SCENE_CUE_MIN_BM25_SATURATION = 0.5;
+/** One recalled memory's category, as this lane reads it: the declared population is the only thing it may be. */
+type SceneCueMemoryCategory = MemoryCueRecall["memory"]["category"];
+/**
+ * THE ONE MEMORY CATEGORY A SCENE MAY ROUSE: an execution habit, and nothing else.
+ *
+ * <p>
+ * A DECLARED POPULATION RATHER THAN AN INLINE COMPARISON, so a category the pool grows later does not silently join the
+ * scene-recall population - it has to be named here, with the reading it is rendered as.
+ * </p>
+ *
+ * <p>
+ * WHY ONLY THIS ONE. §2.3 splits memories by what wakes them, and the scene is only ever the trigger for category A. A
+ * measured run's pool (`multiplayer-loop-b0df17fa`, three rows) holds two `INTERACTION_EPISODE` one-time agreements - "the
+ * mossy tree stays where it is until we look at it together", "ask at the smithy on your way past". Walking past that tree
+ * would rouse the anecdote every time, which is the over-speaking §2.3 forbids: an open thread belongs to `notes` with its
+ * `voiced_in_session` state, and a background fact is only recalled by the player's own words.
+ * </p>
+ */
+const SCENE_CUE_RECALL_CATEGORIES: ReadonlySet<SceneCueMemoryCategory> =
+	new Set<SceneCueMemoryCategory>(["SEMANTIC_MEMORY"]);
+/**
+ * WHAT AN EXECUTION-HABIT MEMORY IS READ AS.
+ *
+ * <p>
+ * A preference the player stated once - "草莓留着进小桶，别直接卖" - is a standing arrangement, not a task: the whole point
+ * of §2.1 is that she does not spend the next morning asking whether it still holds. The `SEMANTIC_MEMORY` population above
+ * is the only thing this breed renders, so the direction is not conditional on the category - one gate decides both.
+ * </p>
+ */
+const SCENE_CUE_BEHAVIOUR_DIRECTION =
+	"（默契喜好：现场正好允许时安静照做，不必每次把这条规矩说出来，也不必先问要不要做）";
+
+/**
+ * EVERY REASON THE SCENE-CUE LANE CAN DECIDE NOT TO INJECT: the union a trace reads instead of silence.
+ *
+ * <p>
+ * A branch that only reports its successes makes "the habit does not exist" and "the gate stopped it" the same reading. A
+ * measured run's trace had no recall span at all and nothing said why, so the names below are the gates, in the order they
+ * run: the frame, then the delta, then the pool.
+ * </p>
+ */
+type SceneCueSkipReason =
+	| "no_cues"
+	| "reading_stale"
+	| "receipt_turn"
+	| "cues_unchanged"
+	| "no_hit"
+	| "not_a_habit"
+	| "generic_cue"
+	| "below_threshold"
+	| "already_visible";
+
+/**
+ * Which refusal a trace should hear about when several apply: the strongest statement about the pool first.
+ *
+ * "The scene's word is background" outranks "the memory is not about the noun", which outranks "the memory has something
+ * and it is not a habit", which outranks "she already has it in front of her". One reason is named per turn rather than a
+ * set, so a reader can group by it. A generic word is what §2.2 asks to be refused first, and it is refused for every row
+ * the cue matched, habit or not.
+ */
+const SCENE_CUE_REFUSAL_PRIORITY: readonly SceneCueSkipReason[] = Object.freeze([
+	"generic_cue",
+	"below_threshold",
+	"not_a_habit",
+	"already_visible",
+]);
+
+/**
+ * The no-hint reason the persisted decision records for each skip.
+ *
+ * A NARROWER UNION WE DO NOT OWN (`AutoSearchHintNoHintReason`), so each skip is filed under the member that says the same
+ * thing about the TURN: a reading that is stale or a receipt turn had no recall text to search, and every other skip
+ * searched and found nothing to inject. Declared as an exhaustive record so a reason added above is a compile error here.
+ */
+const SCENE_CUE_NO_HINT_REASONS: Readonly<Record<SceneCueSkipReason, AutoSearchHintNoHintReason>> = Object.freeze({
+	no_cues: "empty",
+	reading_stale: "too-short",
+	receipt_turn: "too-short",
+	cues_unchanged: "empty",
+	no_hit: "empty",
+	not_a_habit: "empty",
+	generic_cue: "empty",
+	below_threshold: "empty",
+	already_visible: "empty",
+});
+
+/** The last scene line each session was served or refused, so a frame that changed nothing recalls nothing. */
+const sceneCueFrames = new Map<string, string>();
+
+/** One delivered frame's scene cues: the parsed nouns, and the set identity the per-session delta is keyed on. */
+type SceneCueFrame = Readonly<{ cues: readonly string[]; key: string }>;
+
+/** What one delivered turn's `<world-state>` said about the scene, or which gate refused it. */
+type SceneCueReading =
+	| Readonly<{ kind: "frame"; frame: SceneCueFrame }>
+	| Readonly<{ kind: "skipped"; reason: SceneCueSkipReason }>;
+
+/** What the scene-cue lane decided: the payload to append, or the named reason it has none. */
+type SceneCueOutcome =
+	| Readonly<{ kind: "skipped"; reason: SceneCueSkipReason }>
+	| Readonly<{ kind: "recall"; payload: string; memories: number }>;
+
+/**
+ * The cues one delivered user message carries, or the gate that refused this turn as a scene-cue frame.
+ *
+ * <p>
+ * FOUR STRUCTURAL REFUSALS, IN THE ORDER THEY ARE ASKED, AND NO TIMER (§2.2's "帧间增量与轮次门控"):
+ * </p>
+ *
+ * <ul>
+ *   <li>a turn that carries `<world-facts>` or `<execution-result>` - every receipt, notice and settlement of hers arrives
+ *       in those blocks, so a turn carrying one is a mechanical receipt or the in-flight continuation that waits on it, and
+ *       the WP-C rule is to recall nothing there. It is asked first because it is a property of the TURN, true whatever the
+ *       reading beside it says;</li>
+ *   <li>no `<world-state>` at all - a steer states no reading, so there is no scene;</li>
+ *   <li>a reading that is not this turn's - `刚刚更新` is the producer's own word for `ageTurns === 0`, and a re-stated
+ *       reading is the frame the model has already seen;</li>
+ *   <li>a fresh reading that names no cue - the gap has drained, which is the state the design wants to end in.</li>
+ * </ul>
+ */
+function readSceneCueFrame(rawText: string): SceneCueReading {
+	// THE TURN TYPE FIRST: every receipt, notice and settlement of hers arrives in these blocks, so a turn carrying one is
+	// a mechanical receipt or the in-flight continuation that waits on it - and that is true whatever the reading beside it
+	// says, which is why it is asked before the reading exists.
+	if (rawText.includes("<world-facts>") || rawText.includes("<execution-result>"))
+		return { kind: "skipped", reason: "receipt_turn" };
+	const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText);
+	if (block === null) return { kind: "skipped", reason: "no_cues" };
+	const lines = (block[1] ?? "").split("\n").map((line) => line.trim());
+	if (!(lines[0] ?? "").includes(SCENE_CUE_FRESH_HEADER))
+		return { kind: "skipped", reason: "reading_stale" };
+	const line = lines.find((entry) => entry.startsWith(SCENE_CUE_HEAD));
+	const cues =
+		line === undefined
+			? []
+			: line
+					.slice(SCENE_CUE_HEAD.length)
+					.split(SCENE_CUE_SEPARATOR)
+					.map((cue) => cue.trim())
+					.filter((cue) => cue.length > 0);
+	return { kind: "frame", frame: Object.freeze({ cues, key: cues.join(SCENE_CUE_SEPARATOR) }) };
+}
+
+/** The scene-cue lane's whole decision: one frame in, the payload or the named gate out. */
+function composeSceneCueRecall(
+	args: Readonly<{
+		db: Database;
+		sessionId: string;
+		projectPath: string;
+		rawText: string;
+		visibleMemoryIds?: Set<number> | null;
+	}>,
+): SceneCueOutcome {
+	const reading = readSceneCueFrame(args.rawText);
+	if (reading.kind === "skipped") return reading;
+	const { frame } = reading;
+	const changed = sceneCueFrames.get(args.sessionId) !== frame.key;
+	// The frame is recorded BEFORE the search: a scene that found nothing this turn is still the scene the next frame is
+	// compared against, which is what makes the delta a delta rather than a cache of hits.
+	sceneCueFrames.set(args.sessionId, frame.key);
+	if (frame.cues.length === 0) return { kind: "skipped", reason: "no_cues" };
+	if (!changed) return { kind: "skipped", reason: "cues_unchanged" };
+	const kept: MemoryCueRecall[] = [];
+	const keptIds = new Set<number>();
+	const refusals = new Set<SceneCueSkipReason>();
+	let matched = 0;
+	for (const hit of recallMemoriesForSceneCues(
+		args.db,
+		args.projectPath,
+		frame.cues,
+		SCENE_CUE_MAX_MEMORIES,
+	)) {
+		if (kept.length >= SCENE_CUE_MAX_MEMORIES) break;
+		matched += 1;
+		// EVERY GATE IS ASKED, AND EVERY REFUSAL IS RECORDED, so the reason a turn reports is the strongest true one
+		// rather than the first one the loop happened to test. The category is asked first as a MATTER OF MEANING (a
+		// scene rouses an execution habit and nothing else), not as a way of skipping the statistics.
+		const isHabit = SCENE_CUE_RECALL_CATEGORIES.has(hit.memory.category);
+		const isGeneric = hit.documentRatio >= SCENE_CUE_GENERIC_DOCUMENT_RATIO;
+		const isWeak = hit.rank / hit.termCount < SCENE_CUE_MIN_BM25_SATURATION * hit.idf;
+		const isVisible = args.visibleMemoryIds?.has(hit.memory.id) === true;
+		if (!isHabit) refusals.add("not_a_habit");
+		if (isGeneric) refusals.add("generic_cue");
+		if (isWeak) refusals.add("below_threshold");
+		if (isVisible) refusals.add("already_visible");
+		if (!isHabit || isGeneric || isWeak || isVisible) continue;
+		if (keptIds.has(hit.memory.id)) continue;
+		keptIds.add(hit.memory.id);
+		kept.push(hit);
+	}
+	if (matched === 0) return { kind: "skipped", reason: "no_hit" };
+	const block = buildSceneCueRecallBlock(kept);
+	if (block === "")
+		return {
+			kind: "skipped",
+			reason: SCENE_CUE_REFUSAL_PRIORITY.find((reason) => refusals.has(reason)) ?? "no_hit",
+		};
+	return { kind: "recall", payload: `\n\n${block}`, memories: kept.length };
+}
+
+/**
+ * The transient block: at most `SCENE_CUE_MAX_MEMORIES` lines inside `SCENE_CUE_MAX_CHARS`, tags included.
+ *
+ * <p>
+ * A LINE IS `- #<id> (<category>): <content>`, the same shape `buildOngoingInlineRecallBlock` renders, so the Host's
+ * observation parser reads both, and the behaviour direction is appended INSIDE the line. It is not conditional on the
+ * category: `SCENE_CUE_RECALL_CATEGORIES` is the only population a caller may hand this function, and it renders one
+ * reading. A memory whose text would spend the rest of the budget is cut with an ellipsis rather than dropped: the id and
+ * the category are what an audit greps, and a memory that is named is one the model can go and read with `ctx_search`.
+ * </p>
+ */
+function buildSceneCueRecallBlock(hits: readonly MemoryCueRecall[]): string {
+	const budget = SCENE_CUE_MAX_CHARS - SCENE_CUE_RECALL_OPEN.length - SCENE_CUE_RECALL_CLOSE.length;
+	const lines: string[] = [];
+	let chars = 0;
+	for (const hit of hits) {
+		if (lines.length >= SCENE_CUE_MAX_MEMORIES) break;
+		const head = `- #${hit.memory.id} (${hit.memory.category}): `;
+		const room = budget - chars - head.length - SCENE_CUE_BEHAVIOUR_DIRECTION.length;
+		if (room <= 0) break;
+		const content = hit.memory.content.replace(/\s+/gu, " ").trim();
+		const text = content.length <= room ? content : `${content.slice(0, room - 1)}…`;
+		lines.push(`${head}${text}${SCENE_CUE_BEHAVIOUR_DIRECTION}`);
+		chars += head.length + text.length + SCENE_CUE_BEHAVIOUR_DIRECTION.length + 1;
+	}
+	if (lines.length === 0) return "";
+	return `${SCENE_CUE_RECALL_OPEN}${lines.join("\n")}${SCENE_CUE_RECALL_CLOSE}`;
+}
+
+// --- end scene cues ---------------------------------------------------------------------------------------------
 
 function appendPayloadAtUserMessageTail(message: UserMessage, payload: string): boolean {
 	if (payload.length === 0) return false;
@@ -493,10 +843,62 @@ export async function runAutoSearchHintForPi(args: {
 						options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
 					const intentText = extractOngoingInteractionIntentText(rawPartsText);
 					if (!hasOngoingInteractionRecallIntent(intentText, minPromptChars)) {
-						await writeNoHintAndReconcile("too-short");
+						// THE PLAYER'S OWN TEXT CARRIES NO RECALL INTENT, so ownership passes to the scene (§2.1): the world she is
+						// standing in may still hold an affordance a standing preference is about, and that is the whole case the
+						// tacit-cooperation design exists for - a day-2 `day_started` wake, or a two-character greeting.
+						const scene = composeSceneCueRecall({
+							db,
+							sessionId,
+							projectPath: options.projectPath,
+							rawText: rawPartsText,
+							visibleMemoryIds: options.visibleMemoryIds,
+						});
+						if (scene.kind === "skipped") {
+							// THE GATE IS OBSERVABLE TOO: one emission per evaluated turn, with `fragments: 0` and the reason the
+							// lane stopped. A trace that only records successes cannot tell a habit that does not exist from a gate
+							// that stopped a wake.
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								mode: "scene_cues",
+								text: "",
+								skipReason: scene.reason,
+							});
+							await writeNoHintAndReconcile(SCENE_CUE_NO_HINT_REASONS[scene.reason]);
+							return messages;
+						}
+						args.passGuard?.assert();
+						const outcome = persistAutoSearchDecision(
+							db,
+							sessionId,
+							{
+								messageId: userMsgId,
+								decision: "hint",
+								text: scene.payload,
+							},
+							startedAt,
+						);
+						args.passGuard?.assert();
+						if (outcome === null) {
+							void persistAutoSearchSkip(db, sessionId, userMsgId);
+							return messages;
+						}
+						if (!outcome.ok) return messages;
+						if (outcome.decision.decision === "hint") {
+							if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+								emitMemoryRecallObservation(sessionId, {
+									messageId: userMsgId,
+									mode: "scene_cues",
+									text: outcome.decision.text,
+								});
+							}
+						}
+						sessionLog(
+							sessionId,
+							`auto-search: attached scene-cue recall to ${userMsgId} (${scene.memories} memories)`,
+						);
 						return messages;
 					}
-					const ftsHits = searchMemoriesFTS(
+					const memoryHits = searchMemoriesFTS(
 						db,
 						options.projectPath,
 						intentText,
@@ -507,6 +909,17 @@ export async function runAutoSearchHintForPi(args: {
 								memory.category === "INTERACTION_EPISODE") &&
 							!options.visibleMemoryIds?.has(memory.id),
 					);
+					const historyHits =
+						memoryHits.length < ONGOING_INLINE_MAX_MEMORIES
+							? searchPriorOngoingChatHistory(
+									db,
+									options.projectPath,
+									sessionId,
+									intentText,
+									ONGOING_INLINE_MAX_MEMORIES - memoryHits.length,
+								)
+							: [];
+					const ftsHits = [...memoryHits, ...historyHits];
 					const recallBlock = buildOngoingInlineRecallBlock(ftsHits);
 					if (!recallBlock) {
 						await writeNoHintAndReconcile("empty");
@@ -531,7 +944,13 @@ export async function runAutoSearchHintForPi(args: {
 					}
 					if (!outcome.ok) return messages;
 					if (outcome.decision.decision === "hint") {
-						appendPayloadAtUserMessageTail(userMsg, outcome.decision.text);
+						if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								mode: "ongoing_fts5",
+								text: outcome.decision.text,
+							});
+						}
 					}
 					sessionLog(
 						sessionId,
@@ -666,7 +1085,13 @@ export async function runAutoSearchHintForPi(args: {
 					}
 					if (!outcome.ok) return messages;
 					if (outcome.decision.decision === "hint") {
-						appendHintToUserMessage(userMsg, outcome.decision.text);
+						if (appendHintToUserMessage(userMsg, outcome.decision.text)) {
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								mode: "unified_hint",
+								text: outcome.decision.text,
+							});
+						}
 					}
 					sessionLog(
 						sessionId,
@@ -694,9 +1119,25 @@ export async function runAutoSearchHintForPi(args: {
 				);
 				if (decision?.decision === "hint") {
 					if (decision.text.includes("<memory-recall>")) {
-						appendPayloadAtUserMessageTail(userMsg, decision.text);
-					} else {
-						appendHintToUserMessage(userMsg, decision.text);
+						if (appendPayloadAtUserMessageTail(userMsg, decision.text)) {
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								// THE PAYLOAD NAMES ITS OWN LANE: a joining pass replays a persisted decision whose
+								// text is all it holds, and a scene cue is the only one of the two that carries the
+								// direction sentence. Labelling every `<memory-recall>` here `ongoing_fts5` would make a
+								// scene recall indistinguishable in the trace from a spoken one.
+								mode: decision.text.includes(SCENE_CUE_BEHAVIOUR_DIRECTION)
+									? "scene_cues"
+									: "ongoing_fts5",
+								text: decision.text,
+							});
+						}
+					} else if (appendHintToUserMessage(userMsg, decision.text)) {
+						emitMemoryRecallObservation(sessionId, {
+							messageId: userMsgId,
+							mode: "unified_hint",
+							text: decision.text,
+						});
 					}
 				}
 			},
@@ -711,5 +1152,6 @@ export async function runAutoSearchHintForPi(args: {
  */
 export function clearAutoSearchForPiSession(sessionId: string): void {
 	clearAutoSearchTimeoutForSession(sessionId);
+	sceneCueFrames.delete(sessionId);
 	// Auto-search decisions live in session_meta and are cleared by clearSession().
 }

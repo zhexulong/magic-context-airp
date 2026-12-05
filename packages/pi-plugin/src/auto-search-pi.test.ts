@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import * as embeddingModule from "@magic-context/core/features/magic-context/memory/embedding";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import type { UnifiedSearchResult } from "@magic-context/core/features/magic-context/search";
@@ -9,11 +12,16 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { autoSearchTestSnapshot } from "@magic-context/core/hooks/magic-context/auto-search-snapshot.fixture";
 import * as searchModule from "@magic-context/core/hooks/magic-context/auto-search-worker-client";
+import { indexMessagesAfterOrdinal } from "@magic-context/core/features/magic-context/message-index";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	clearAutoSearchForPiSession,
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
+import {
+	registerMemoryRecallObserver,
+	type MemoryRecallObservation,
+} from "./tavern-narrative-gate-marker";
 import { PiContextBudget, PiContextDeadlineError } from "./pi-context-budget";
 import {
 	assistantMessage,
@@ -907,6 +915,675 @@ describe("runAutoSearchHintForPi", () => {
 			expect(spy).toHaveBeenCalledTimes(0);
 		} finally {
 			spy.mockRestore();
+			closeQuietly(db);
+		}
+	});
+
+	it("ongoing-interaction falls back to prior-session CJK message history when no semantic memory row holds a promise or anecdote", async () => {
+		snapshotSpy.mockReturnValue(null);
+		const projectIdentity = `git:test-cross-session-${Date.now()}`;
+		const db = createTestDb();
+		try {
+			const now = Date.now();
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-day1", projectIdentity, now - 10_000);
+			for (let i = 0; i < 10; i += 1) {
+				db.prepare(
+					"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+				).run(`ses-empty-subsession-${i}`, projectIdentity, now - 1_000 + i);
+			}
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-day2", projectIdentity, now);
+			indexMessagesAfterOrdinal(
+				db,
+				"ses-day1",
+				[
+					{
+						id: "m1",
+						ordinal: 1,
+						role: "user",
+						createdAt: now - 9_000,
+						parts: [
+							{
+								type: "text",
+								text: "玩家「MockPlayer」在游戏聊天里对你说：记住我们说好的：地里那棵长了青苔的树先别动，等我回来一起看。（你的话只有写在游戏聊天里，对方才听得到）",
+							},
+						],
+					},
+					{
+						id: "m2",
+						ordinal: 2,
+						role: "user",
+						createdAt: now - 8_000,
+						parts: [
+							{
+								type: "text",
+								text: "玩家「MockPlayer」在游戏聊天里对你说：悄悄告诉你个个人偏好：一到下雨天我从不喝冰水，只喜欢泡一大杯热姜茶暖暖手。（你的话只有写在游戏聊天里，对方才听得到）",
+							},
+						],
+					},
+				],
+				0,
+			);
+
+			const ongoingOptions = {
+				...baseOptions,
+				projectPath: projectIdentity,
+				memoryDomain: "ongoing-interaction" as const,
+			};
+			const covenantTurn = [
+				userMessage(
+					"玩家「MockPlayer」在游戏聊天里对你说：我们昨天说好的那件事，你还记得吗？说给我听。（你的话只有写在游戏聊天里，对方才听得到）<world-state>21:30</world-state>",
+					1,
+				),
+			];
+			await runAutoSearchHintForPi({
+				sessionId: "ses-day2",
+				db,
+				messages: covenantTurn,
+				options: ongoingOptions,
+			});
+			expect(textOf(covenantTurn[0])).toContain("<memory-recall>");
+			expect(textOf(covenantTurn[0])).toContain("长了青苔的树");
+
+			const anecdoteTurn = [
+				...covenantTurn,
+				assistantMessage("记得，那棵长了青苔的树我留着没动。", 2),
+				userMessage(
+					"玩家「MockPlayer」在游戏聊天里对你说：还记得我昨天跟你聊过，下雨天我一般不喝什么、独爱哪一口热饮吗？（你的话只有写在游戏聊天里，对方才听得到）<world-state>21:50</world-state>",
+					3,
+				),
+			];
+			await runAutoSearchHintForPi({
+				sessionId: "ses-day2",
+				db,
+				messages: anecdoteTurn,
+				options: ongoingOptions,
+			});
+			expect(textOf(anecdoteTurn[2])).toContain("<memory-recall>");
+			expect(textOf(anecdoteTurn[2])).toContain("热姜茶");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+});
+
+/**
+ * SCENE-CUE RECALL, AS THE DESIGN'S GATES RATHER THAN AS A HAPPY PATH.
+ *
+ * <p>
+ * `design/tasks/active/tacit-cooperation-and-live-evaluation-plan.md` Task 2 names two gates and a falsifier each. They are
+ * about the two experience disasters the design exists to prevent: a companion who touches what was never agreed (a generic
+ * word pulling an unrelated memory), and one who repeats the same rule every time the player stands still (a frame that did
+ * not change recalling again). Neither can be measured against Stardew's own vocabulary, so every entity below is invented
+ * and the words that must stay quiet are the ones every game has.
+ * </p>
+ */
+
+const SCENE_SOURCE_PATH = fileURLToPath(new URL("./auto-search-pi.ts", import.meta.url));
+
+/** One frame of the Host's delivery: the reading's own header, the paragraph, and the machine line as the LAST line. */
+function sceneFrame(cues: readonly string[], speech = "", header = "世界（revision 1205，刚刚更新）"): string {
+	const lines = [header, "体力: 82", "身体: 空闲 · 持有: 未知 · 下一步: 下一回合"];
+	if (cues.length > 0) lines.push(`场景名词：${cues.join("；")}`);
+	return `<world-state>${lines.join("\n")}</world-state>${speech}`;
+}
+
+/**
+ * THE INVENTED POOL, and why each row is in it.
+ *
+ * `星辰浆果` is one standing habit and appears in exactly one memory. `工作台` and `地面` are the two generic words and each
+ * appears in two of the four, so each is half the pool - the design's "high document frequency" without a stop-word list.
+ */
+function seedScenePool(db: ReturnType<typeof createTestDb>, projectPath: string): void {
+	insertMemory(db, {
+		projectPath,
+		category: "SEMANTIC_MEMORY",
+		content: "星辰浆果留着进量子发酵罐酿，别直接卖。",
+	});
+	insertMemory(db, {
+		projectPath,
+		category: "INTERACTION_EPISODE",
+		content: "工作台旁边堆着还没修好的农具。",
+	});
+	insertMemory(db, {
+		projectPath,
+		category: "INTERACTION_EPISODE",
+		content: "工作台和地面都是昨天擦过的。",
+	});
+	insertMemory(db, {
+		projectPath,
+		category: "INTERACTION_EPISODE",
+		content: "地面上的东西别乱捡，等我自己收。",
+	});
+}
+
+describe("scene-cue recall", () => {
+	let snapshotSpy: ReturnType<typeof spyOn<typeof embeddingModule, "getProjectEmbeddingSnapshot">>;
+	const sessionIds: string[] = [];
+	beforeEach(() => {
+		// The vectorless lane: `embedding.provider === "off"` is the one configuration WP-C lets inline a recall.
+		snapshotSpy = spyOn(embeddingModule, "getProjectEmbeddingSnapshot").mockReturnValue(null);
+	});
+	afterEach(() => {
+		snapshotSpy.mockRestore();
+		for (const sessionId of sessionIds.splice(0)) clearAutoSearchForPiSession(sessionId);
+	});
+
+	function optionsFor(projectPath: string) {
+		return { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const };
+	}
+
+	function sessionId(name: string): string {
+		const id = `ses-scene-${name}-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
+		sessionIds.push(id);
+		return id;
+	}
+
+	async function deliver(
+		db: ReturnType<typeof createTestDb>,
+		sessionId: string,
+		projectPath: string,
+		message: ReturnType<typeof userMessage>,
+		entryId: string,
+	) {
+		const messages = [message];
+		await runAutoSearchHintForPi({
+			db,
+			sessionId,
+			messages,
+			entryIds: [entryId],
+			decisions: [],
+			options: optionsFor(projectPath),
+		});
+		return textOf(messages[0]);
+	}
+
+	/**
+	 * GATE 2A (i) AND THE OUTPUT CONTRACT.
+	 *
+	 * The scene names the invented noun and nothing else does: the player typed two characters, the reading is this turn's,
+	 * and the memory holding the habit comes back. The block is TRANSIENT - appended after `</world-state>` - and it carries
+	 * the direction an execution habit is read with, because a preference restated as a task is the nagging the design
+	 * forbids.
+	 */
+	it("summons a standing habit for an invented noun, at the tail and with its direction", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-a`;
+		seedScenePool(db, projectPath);
+		const sid = sessionId("a");
+		try {
+			const delivered = await deliver(db, sid, projectPath, userMessage(sceneFrame(["星辰浆果"], "在吗"), 1), "entry-a1");
+
+			expect(delivered.startsWith("<world-state>")).toBe(true);
+			expect(delivered).toContain("星辰浆果留着进量子发酵罐酿");
+			expect(delivered.endsWith("</memory-recall>")).toBe(true);
+			expect(delivered.indexOf("<memory-recall>")).toBeGreaterThan(
+				delivered.indexOf("</world-state>"),
+			);
+			expect(delivered).toContain("(SEMANTIC_MEMORY)");
+			expect(delivered).toContain("默契喜好");
+			// At most two memories, and never a memory of a generic word in the same block.
+			expect(delivered.match(/^- #/gmu)?.length ?? 0).toBe(1);
+			process.stdout.write(`scene_cue_recall: ${delivered.slice(delivered.indexOf("<memory-recall>"))}\n`);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	/**
+	 * GATE 2A (ii): THE POOL'S STATISTICS ARE THE STOP-WORD LIST.
+	 *
+	 * The same pool, the same plumbing, and a scene line that names only words half the pool already says: nothing is
+	 * recalled. The zero is not "the pool was empty" - the assertion beside it recalls the specific noun from the same rows.
+	 */
+	it("recalls nothing for a scene line of words the pool itself calls background", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-b`;
+		seedScenePool(db, projectPath);
+		try {
+			const generic = await deliver(
+				db,
+				sessionId("b1"),
+				projectPath,
+				userMessage(sceneFrame(["工作台", "地面"]), 1),
+				"entry-b1",
+			);
+			expect(generic).not.toContain("<memory-recall>");
+
+			// THE FALSIFIER FOR THAT ZERO: the identical path, one specific cue.
+			const specific = await deliver(
+				db,
+				sessionId("b2"),
+				projectPath,
+				userMessage(sceneFrame(["星辰浆果"]), 1),
+				"entry-b2",
+			);
+			expect(specific).toContain("<memory-recall>");
+			process.stdout.write(
+				`scene_cue_generic_refused: generic=${String(generic.includes("<memory-recall>"))}` +
+					` specific=${String(specific.includes("<memory-recall>"))}\n`,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	/**
+	 * GATE 2A (iii): NO PRIOR-SESSION CHAT IN THIS BRANCH.
+	 *
+	 * A day-1 message in another session says the same words and says them at length, and the pool holds no memory of the
+	 * noun at all. The forbidden fallback - `searchPriorOngoingChatHistory`, which the intent branch above still owns - would
+	 * return that row here; this branch must answer nothing, because a transcript line is not a standing preference.
+	 */
+	it("never answers a scene cue from another session's transcript", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-c`;
+		const now = Date.now();
+		db.prepare(
+			"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+		).run("ses-scene-yesterday", projectPath, now - 10_000);
+		indexMessagesAfterOrdinal(
+			db,
+			"ses-scene-yesterday",
+			[
+				{
+					id: "m1",
+					ordinal: 1,
+					role: "user",
+					createdAt: now - 9_000,
+					parts: [
+						{
+							type: "text",
+							text: "玩家「MockPlayer」在游戏聊天里对你说：星辰浆果全都留着进量子发酵罐，剩下的才拿去卖。（你的话只有写在游戏聊天里，对方才听得到）",
+						},
+					],
+				},
+			],
+			0,
+		);
+		// The pool says the same words about something else, so the branch has a pool to search and no row about the noun.
+		insertMemory(db, { projectPath, category: "INTERACTION_EPISODE", content: "工作台和地面都是昨天擦过的。" });
+		try {
+			const delivered = await deliver(
+				db,
+				sessionId("c"),
+				projectPath,
+				userMessage(sceneFrame(["星辰浆果"]), 1),
+				"entry-c1",
+			);
+			expect(delivered).not.toContain("<memory-recall>");
+			expect(delivered).not.toContain("PAST_CHAT");
+			process.stdout.write(`scene_cue_past_chat: ${String(delivered.includes("PAST_CHAT"))}\n`);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	/**
+	 * GATE 2A (iv): THE LANE IS VOCABULARY-FREE, IN BOTH DIRECTIONS.
+	 *
+	 * A second, disjoint pair of invented nouns recalls exactly as the first does - which no hardcoded crop name could
+	 * manage - and the source of the whole section holds no noun at all: the Han literals in its code are the four protocol
+	 * words (the head, the separator, the freshness word, the direction sentence) and nothing else. The population is read
+	 * from the file, printed, and blocked at zero.
+	 */
+	it("recalls a second, disjoint invented vocabulary", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-d`;
+		// A pool large enough to have a background at all: one memory in a store of one is indistinguishable from the whole
+		// corpus, so the scene noun has to be one of several before its frequency means anything.
+		for (const filler of ["石灯笼的灯泡又坏了。", "北边的桥要先修栅栏扶手。", "那把旧锄头换了个木柄。"])
+			insertMemory(db, { projectPath, category: "INTERACTION_EPISODE", content: filler });
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "冰霜晶核要先送去沙漏磨坊磨一遍，别直接吃。",
+		});
+		try {
+			const delivered = await deliver(
+				db,
+				sessionId("d"),
+				projectPath,
+				userMessage(sceneFrame(["冰霜晶核"]), 1),
+				"entry-d1",
+			);
+			expect(delivered).toContain("冰霜晶核要先送去沙漏磨坊磨一遍");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("holds no game noun in the scene-cue code path", () => {
+		// source-invariant: `auto-search-pi.ts` declares the scene-cue lane between two markers, and the Han string literals
+		// it contains are protocol words. The checked population is every Han-bearing literal in that section's CODE (comments
+		// stripped), so a new noun fails here whether it is a comparison, a lookup table, or a default.
+		// source-expiry: the day the Host and this file share a generated contract for the line, the head and the freshness
+		// word stop being literals here and this gate loses its subject; delete it then rather than widening it.
+		const source = readFileSync(SCENE_SOURCE_PATH, "utf8");
+		const start = source.indexOf("// --- scene cues");
+		const end = source.indexOf("// --- end scene cues");
+		assert.ok(
+			start >= 0 && end > start,
+			"the scene-cue section markers moved: this gate reads the code between them and nothing else",
+		);
+		const code: string[] = [];
+		let inBlockComment = false;
+		for (const line of source.slice(start, end).split("\n")) {
+			const trimmed = line.trim();
+			if (inBlockComment) {
+				if (trimmed.includes("*/")) inBlockComment = false;
+				continue;
+			}
+			if (trimmed.startsWith("/*")) {
+				if (!trimmed.includes("*/")) inBlockComment = true;
+				continue;
+			}
+			if (trimmed.startsWith("//")) continue;
+			code.push(line);
+		}
+		const PROTOCOL_LITERALS = new Set([
+			"场景名词：",
+			"刚刚更新",
+			"（默契喜好：现场正好允许时安静照做，不必每次把这条规矩说出来，也不必先问要不要做）",
+		]);
+		const found = [
+			...code.join("\n").matchAll(/"([^"\n]*\p{Script=Han}[^"\n]*)"|`([^`\n]*\p{Script=Han}[^`\n]*)`/gu),
+		].map((match) => (match[1] ?? match[2]) as string);
+		const nouns = found.filter((literal) => !PROTOCOL_LITERALS.has(literal));
+		process.stdout.write(
+			`scene_cue_source_literals: examined ${String(found.length)} · protocol ${String(found.length - nouns.length)}` +
+				` · game nouns ${String(nouns.length)}\n`,
+		);
+		assert.ok(found.length > 0, "no Han-bearing literal was read from the section, so nothing was measured");
+		assert.deepEqual(
+			nouns,
+			[],
+			`a game noun reached the scene-cue path: ${nouns.join(", ")} - the lane must read the line and nothing else`,
+		);
+	});
+
+	/**
+	 * GATE 2B: THE GAP DRAINS AND THE FRAME DOES NOT REPEAT, WITHOUT A TIMER.
+	 *
+	 * Four frames of one session: the scene changes and recalls; the same line again recalls nothing; the crop is taken and
+	 * the item is in the machine, so the line is gone and there is nothing to recall; and the scene returns, which recalls
+	 * again because the empty frame was recorded rather than ignored.
+	 */
+	it("recalls once per changed scene, and again when the scene comes back", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-e`;
+		seedScenePool(db, projectPath);
+		const sid = sessionId("e");
+		try {
+			const first = await deliver(db, sid, projectPath, userMessage(sceneFrame(["星辰浆果"]), 1), "entry-e1");
+			expect(first).toContain("<memory-recall>");
+
+			const unchanged = await deliver(db, sid, projectPath, userMessage(sceneFrame(["星辰浆果"]), 2), "entry-e2");
+			expect(unchanged).not.toContain("<memory-recall>");
+
+			const harvested = await deliver(db, sid, projectPath, userMessage(sceneFrame([]), 3), "entry-e3");
+			expect(harvested).not.toContain("<memory-recall>");
+
+			const returned = await deliver(db, sid, projectPath, userMessage(sceneFrame(["星辰浆果"]), 4), "entry-e4");
+			expect(returned).toContain("<memory-recall>");
+			process.stdout.write(
+				`scene_cue_delta: changed=${String(first.includes("<memory-recall>"))}` +
+					` unchanged=${String(unchanged.includes("<memory-recall>"))}` +
+					` cleared=${String(harvested.includes("<memory-recall>"))}` +
+					` returned=${String(returned.includes("<memory-recall>"))}\n`,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	/**
+	 * THE WP-C TURN GATES, REUSED RATHER THAN REINVENTED.
+	 *
+	 * A re-stated reading (`本轮无新观察`) and a turn carrying a receipt or a settlement are both refused before the cue line
+	 * is even looked at: the first is a frame the model has already seen, and the second is the mechanical turn WP-C keeps
+	 * every inline recall out of.
+	 */
+	it("recalls nothing on a re-stated reading or on a mechanical receipt turn", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-f`;
+		seedScenePool(db, projectPath);
+		try {
+			const stale = await deliver(
+				db,
+				sessionId("f1"),
+				projectPath,
+				userMessage(sceneFrame(["星辰浆果"], "", "世界（revision 1205，本轮无新观察）"), 1),
+				"entry-f1",
+			);
+			expect(stale).not.toContain("<memory-recall>");
+
+			const receipt = await deliver(
+				db,
+				sessionId("f2"),
+				projectPath,
+				userMessage(
+					`${sceneFrame(["星辰浆果"])}\n<world-facts>\n- 08:12 machine_load 做成了\n</world-facts>`,
+					1,
+				),
+				"entry-f2",
+			);
+			expect(receipt).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+});
+
+/**
+ * THE CATEGORY GATE: A SCENE ROUSES AN EXECUTION HABIT AND NOTHING ELSE.
+ *
+ * <p>
+ * `multiplayer-loop-b0df17fa`'s pool is the shape this refuses: three rows, two of them `INTERACTION_EPISODE` one-time
+ * agreements ("the mossy tree stays until we look at it together", "ask at the smithy on your way past"). A scene gate that
+ * could return those would rouse the anecdote every time she walks past the tree - the over-speaking §2.3 category C
+ * forbids, because an open thread belongs to `notes` and its `visible_in_session` state, not to a passing noun.
+ * </p>
+ *
+ * <p>
+ * THE EPISODE BELOW HOLDS THE SAME NOUN and a pool small enough that its frequency and its BM25 weight both pass, so the
+ * category is the only thing that can refuse it. The second half proves the refusal is about the CATEGORY and not about the
+ * row: the player's own words still reach it through the ongoing-interaction path above.
+ * </p>
+ */
+describe("scene-cue recall: the category gate", () => {
+	let snapshotSpy: ReturnType<typeof spyOn<typeof embeddingModule, "getProjectEmbeddingSnapshot">>;
+	const sessionIds: string[] = [];
+	beforeEach(() => {
+		snapshotSpy = spyOn(embeddingModule, "getProjectEmbeddingSnapshot").mockReturnValue(null);
+	});
+	afterEach(() => {
+		snapshotSpy.mockRestore();
+		for (const sessionId of sessionIds.splice(0)) clearAutoSearchForPiSession(sessionId);
+	});
+
+	function sid(name: string): string {
+		const id = `ses-scene-cat-${name}-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
+		sessionIds.push(id);
+		return id;
+	}
+
+	it("refuses a one-time episode the scene names, and the player's own words still reach it", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-cat`;
+		for (const filler of ["石灯笼的灯泡又坏了。", "北边的桥要先修栅栏扶手。", "那把旧锄头换了个木柄。"])
+			insertMemory(db, { projectPath, category: "INTERACTION_EPISODE", content: filler });
+		insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "我们说好：星辰浆果先别摘，等我回来一起看。",
+		});
+		const options = { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const };
+		try {
+			const sessionId = sid("episode");
+			const observations: MemoryRecallObservation[] = [];
+			const unregister = registerMemoryRecallObserver(sessionId, (observation) =>
+				observations.push(observation),
+			);
+			const sceneTurn = [userMessage(sceneFrame(["星辰浆果"]), 1)];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId,
+				messages: sceneTurn,
+				entryIds: ["entry-cat-1"],
+				decisions: [],
+				options,
+			});
+			unregister();
+
+			expect(textOf(sceneTurn[0])).not.toContain("<memory-recall>");
+			expect(observations).toHaveLength(1);
+			expect(observations[0]?.skipReason).toBe("not_a_habit");
+			expect(observations[0]?.memoryIds).toEqual([]);
+
+			const spokenTurn = [
+				userMessage(sceneFrame(["星辰浆果"], "你还记得我们说好的星辰浆果那件事吗？"), 1),
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid("spoken"),
+				messages: spokenTurn,
+				entryIds: ["entry-cat-2"],
+				decisions: [],
+				options,
+			});
+			expect(textOf(spokenTurn[0])).toContain("<memory-recall>");
+			expect(textOf(spokenTurn[0])).toContain("(INTERACTION_EPISODE)");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+});
+
+/**
+ * THE TRACE NAMES THE GATE, ONCE PER TURN.
+ *
+ * A measured run's `run-trace.json` held 0 `memory.recall` spans and nothing in the tree said whether the habit does not
+ * exist, the reading was old, or the word was background. Every decision below is therefore reported, `fragments: 0` and
+ * the reason on the observation, and a success reports the real ids instead.
+ */
+describe("scene-cue recall: the observation", () => {
+	let snapshotSpy: ReturnType<typeof spyOn<typeof embeddingModule, "getProjectEmbeddingSnapshot">>;
+	let sessionId = "";
+	beforeEach(() => {
+		snapshotSpy = spyOn(embeddingModule, "getProjectEmbeddingSnapshot").mockReturnValue(null);
+		sessionId = `ses-scene-trace-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
+	});
+	afterEach(() => {
+		snapshotSpy.mockRestore();
+		clearAutoSearchForPiSession(sessionId);
+	});
+
+	it("reports every gate by name, and a success with its own ids", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-trace`;
+		seedScenePool(db, projectPath);
+		const options = { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const };
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sessionId, (observation) =>
+			observations.push(observation),
+		);
+		let timestamp = 0;
+		async function frame(text: string): Promise<string> {
+			timestamp += 1;
+			const messages = [userMessage(text, timestamp)];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId,
+				messages,
+				entryIds: [`entry-trace-${String(timestamp)}`],
+				decisions: [],
+				options,
+			});
+			return textOf(messages[0]);
+		}
+		try {
+			// A6: the reading is not this turn's.
+			await frame(sceneFrame(["星辰浆果"], "", "世界（revision 1205，本轮无新观察）"));
+			// A6: a receipt turn, even with a fresh reading and a changed scene.
+			await frame(`${sceneFrame(["量子发酵罐"])}\n<world-facts>\n- 08:12 machine_load 做成了\n</world-facts>`);
+			// THE HABIT: the first frame whose scene is a decision point.
+			const recalled = await frame(sceneFrame(["星辰浆果"]));
+			// The same scene again.
+			await frame(sceneFrame(["星辰浆果"]));
+			// Words the pool itself calls background.
+			await frame(sceneFrame(["工作台", "地面"]));
+			// A noun the pool holds no document of.
+			await frame(sceneFrame(["冰霜晶核"]));
+			// The gap drained.
+			await frame(sceneFrame([]));
+			// A steer with no reading at all: two characters of greeting, which is not a recall intent.
+			await frame("在吗");
+			unregister();
+
+			expect(recalled).toContain("<memory-recall>");
+			expect(observations.map((entry) => entry.skipReason ?? "recalled")).toEqual([
+				"reading_stale",
+				"receipt_turn",
+				"recalled",
+				"cues_unchanged",
+				"generic_cue",
+				"no_hit",
+				"no_cues",
+				"no_cues",
+			]);
+			for (const skipped of observations.filter((entry) => entry.skipReason !== undefined)) {
+				expect(skipped.mode).toBe("scene_cues");
+				expect(skipped.fragments).toBe(0);
+				expect(skipped.memoryIds).toEqual([]);
+				expect(skipped.entries).toEqual([]);
+				expect(skipped.chars).toBe(0);
+			}
+			const success = observations.find((entry) => entry.skipReason === undefined);
+			expect(success?.memoryIds).toEqual([1]);
+			expect(success?.categories).toEqual(["SEMANTIC_MEMORY"]);
+			expect(success?.chars ?? 0).toBeGreaterThan(0);
+			process.stdout.write(
+				`scene_cue_trace: ${observations.map((entry) => entry.skipReason ?? "recalled").join(" · ")}\n`,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not re-inject a memory that is already in front of her", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-visible`;
+		seedScenePool(db, projectPath);
+		const options = {
+			...baseOptions,
+			projectPath,
+			memoryDomain: "ongoing-interaction" as const,
+			// The habit is already materialized into `m[0]` this turn, so the tail must not state it again.
+			visibleMemoryIds: new Set([1]),
+		};
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sessionId, (observation) =>
+			observations.push(observation),
+		);
+		const messages = [userMessage(sceneFrame(["星辰浆果"]), 1)];
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId,
+				messages,
+				entryIds: ["entry-visible-1"],
+				decisions: [],
+				options,
+			});
+			unregister();
+
+			expect(textOf(messages[0])).not.toContain("<memory-recall>");
+			expect(observations[0]?.skipReason).toBe("already_visible");
+		} finally {
 			closeQuietly(db);
 		}
 	});

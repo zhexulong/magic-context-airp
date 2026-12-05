@@ -23,6 +23,7 @@ import {
     setPersistedNoteNudgeTriggerMessageId,
 } from "../../features/magic-context/storage-meta-persisted";
 import {
+    getOngoingNotes,
     getReadySmartNotes,
     getSessionNotes,
     type Note,
@@ -33,6 +34,15 @@ import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { formatNoteNudge, noteNudgePickIndex, noteTouchedAt } from "../../tools/ctx-note/render";
 
 export type NoteNudgeTrigger = "historian_complete" | "commit_detected" | "todos_complete";
+
+/**
+ * The line that opens the constraint half of the envelope. It states the two
+ * things that changed when the note left the push pool - the rule still stands,
+ * the topic is spent for this session - and nothing about timing, because the
+ * state is a session identity rather than a cooldown.
+ */
+const STANDING_CONSTRAINT_OPENING =
+    "Already brought up in this session — the rule below still stands, and it is not to be raised again:";
 
 export interface NoteNudgeDeliveryEligibility {
     isFirstServe: boolean;
@@ -205,8 +215,17 @@ export function peekNoteNudgeText(
     // Check if there are actually notes to remind about
     const notes = getSessionNotes(db, sessionId);
     const readySmartNotes = projectIdentity ? getReadySmartNotes(db, projectIdentity) : [];
-    const totalCount = notes.length + readySmartNotes.length;
-    if (totalCount === 0) {
+    // A continuity's cross-session notes split the envelope in two. Unvoiced
+    // ones are still PUSHED (the reason to speak first); ones already voiced in
+    // THIS session are only CONSTRAINTS - the third row of the domain's state
+    // machine, and the reason a resumed session stops bringing a topic up while
+    // still not doing the forbidden thing.
+    const ongoingNotes = projectIdentity ? getOngoingNotes(db, projectIdentity) : [];
+    const unvoicedOngoing = ongoingNotes.filter((note) => note.voicedSessionId !== sessionId);
+    const voicedOngoing = ongoingNotes.filter((note) => note.voicedSessionId === sessionId);
+    const standingConstraints = renderStandingConstraints(voicedOngoing);
+    const pushCount = notes.length + readySmartNotes.length + unvoicedOngoing.length;
+    if (pushCount === 0 && standingConstraints === "") {
         sessionLog(sessionId, "note-nudge: triggerPending but no notes found, skipping");
         clearNoteNudgeTriggerOnly(db, sessionId);
         return null;
@@ -233,7 +252,11 @@ export function peekNoteNudgeText(
     // of the agent.
     const lastReadAt = getNoteLastReadAt(db, sessionId);
     if (lastReadAt > 0 && noteReadStillVisible) {
-        const mostRecentNoteActivity = maxNoteActivityTime([...notes, ...readySmartNotes]);
+        const mostRecentNoteActivity = maxNoteActivityTime([
+            ...notes,
+            ...readySmartNotes,
+            ...ongoingNotes,
+        ]);
         // Strict > so same-millisecond races favor the newer note. If a note
         // write and a ctx_note(read) land in the same ms, we can't tell which
         // happened first; err on the side of surfacing the note once more
@@ -262,22 +285,50 @@ export function peekNoteNudgeText(
     }
 
     const parts: string[] = [];
-    if (notes.length > 0) {
-        parts.push(`${notes.length} deferred note${notes.length === 1 ? "" : "s"}`);
+    const pushedNotes = [...notes, ...unvoicedOngoing];
+    if (pushedNotes.length > 0) {
+        parts.push(`${pushedNotes.length} deferred note${pushedNotes.length === 1 ? "" : "s"}`);
     }
     if (readySmartNotes.length > 0) {
         parts.push(
             `${readySmartNotes.length} ready smart note${readySmartNotes.length === 1 ? "" : "s"}`,
         );
     }
-    sessionLog(sessionId, `note-nudge: delivering nudge for ${parts.join(" and ")}`);
-    return formatNoteNudge({
-        readyCount: readySmartNotes.length,
-        activeCount: notes.length,
-        oldestActiveTouchedAt: oldestTouchedAt(notes),
-        shown: pickNudgeNote({ db, sessionId, activeNotes: notes, readySmartNotes }),
-        nowMs: Date.now(),
-    });
+    const push =
+        pushCount === 0
+            ? null
+            : formatNoteNudge({
+                  readyCount: readySmartNotes.length,
+                  activeCount: pushedNotes.length,
+                  oldestActiveTouchedAt: oldestTouchedAt(pushedNotes),
+                  shown: pickNudgeNote({
+                      db,
+                      sessionId,
+                      activeNotes: pushedNotes,
+                      readySmartNotes,
+                  }),
+                  nowMs: Date.now(),
+              });
+    sessionLog(
+        sessionId,
+        push === null
+            ? `note-nudge: delivering ${voicedOngoing.length} standing constraint(s) only`
+            : `note-nudge: delivering nudge for ${parts.join(" and ")}`,
+    );
+    return push === null
+        ? standingConstraints
+        : [push, standingConstraints].filter(Boolean).join("\n\n");
+}
+
+/**
+ * The half of a voiced note that survives its own suppression: the behaviour,
+ * not the topic. Empty when nothing has been voiced in this session, which is
+ * why an ordinary note queue produces exactly the bytes it produced before.
+ */
+function renderStandingConstraints(notes: readonly Note[]): string {
+    if (notes.length === 0) return "";
+    const lines = notes.map((note) => `- #${note.id} ${note.content.trim().replace(/\s+/gu, " ")}`);
+    return `${STANDING_CONSTRAINT_OPENING}\n${lines.join("\n")}`;
 }
 
 /** The oldest `updated_at` (or `created_at` when never updated) across a batch

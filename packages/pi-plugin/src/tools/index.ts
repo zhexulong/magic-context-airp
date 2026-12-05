@@ -22,7 +22,7 @@ import { log } from "@magic-context/core/shared/logger";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "@magic-context/core/shared/prompt-surface-runtime";
 import { createPromptSurfaceRuntime } from "@magic-context/core/shared/prompt-surface-runtime";
-import { withoutSmartNoteText } from "@magic-context/core/tools/ctx-note/constants";
+import { adaptCtxNoteDescription } from "@magic-context/core/tools/ctx-note/constants";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "@magic-context/core/tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "@magic-context/core/tools/parameter-descriptions";
 import { createCtxExpandTool } from "./ctx-expand";
@@ -125,6 +125,9 @@ export function registerMagicContextTools(
 	const registration = promptSurfaceRuntime.resolveRegistration(
 		opts.promptSurface,
 	);
+	const hasExplicitCtxNoteOverride =
+		typeof opts.promptSurface?.tool_descriptions?.ctx_note === "string" &&
+		opts.promptSurface.tool_descriptions.ctx_note.trim().length > 0;
 	const surfaceTool = <T extends ToolDefinition>(definition: T): T => {
 		const parameters = structuredClone(definition.parameters);
 		applyJsonSchemaParameterDescriptions(
@@ -133,20 +136,26 @@ export function registerMagicContextTools(
 			registration.preset,
 			opts.smartNotesEnabled,
 		);
+		const registeredDescription = registration.descriptionFor(
+			definition.name,
+			definition.description,
+		);
 		return throwReturnedToolErrors({
 			...definition,
 			parameters,
 			description:
-				definition.name === "ctx_note" && opts.smartNotesEnabled === false
-					? withoutSmartNoteText(
+				definition.name === "ctx_note" && !hasExplicitCtxNoteOverride
+					? adaptCtxNoteDescription(
 							registration.preset === "light"
 								? CTX_NOTE_LIGHT_DESCRIPTION
-								: definition.description,
+								: registeredDescription,
+							{
+								smartNotesEnabled: opts.smartNotesEnabled,
+								todowriteEnabled: opts.todowriteEnabled,
+								memoryDomain: opts.memoryDomain,
+							},
 						)
-					: registration.descriptionFor(
-							definition.name,
-							definition.description,
-						),
+					: registeredDescription,
 		});
 	};
 
@@ -195,6 +204,8 @@ export function registerMagicContextTools(
 					dreamerEnabled: opts.dreamerEnabled ?? false,
 					smartNotesEnabled: opts.smartNotesEnabled,
 					resolveDreamerEnabled: opts.resolveDreamerEnabled,
+					todowriteEnabled: opts.todowriteEnabled,
+					memoryDomain: opts.memoryDomain,
 					resolveProjectIdentity,
 				}),
 			),

@@ -1159,3 +1159,60 @@ for (const channel of [1, 2]) {
 		}
 	});
 }
+
+describe("Channel 1 non-tool mass summary and ctx_note guard", () => {
+	const SESSION = "ses-ch1-non-tool-notes";
+
+	it("does not attribute ~42k tokens of older text messages solely to 1 spent tool output and reminds to keep/note open work when todowrite is off", () => {
+		const db = createTestDb();
+		try {
+			setPiChannel1Baseline(SESSION, {
+				...channel2BaselineFields(41_800, 68_000),
+				usableWindow: 180_000,
+				realUserTurnCount: 10,
+				reducedSinceRefresh: false,
+				notesForOpenWork: true,
+				baselineParts: [
+					{
+						key: "call-86\0toolOutput",
+						contentHash: "h1",
+						kind: "toolOutput",
+						tokens: 1_200,
+						uTokens: 1_200,
+						tagNumber: 86,
+						tagStatus: "active",
+						protected: false,
+						queuedForDrop: false,
+					},
+					{
+						key: "msg-59\0text",
+						contentHash: "h2",
+						kind: "text",
+						tokens: 40_600,
+						uTokens: 40_600,
+						tagNumber: 59,
+						tagStatus: "active",
+						protected: false,
+						queuedForDrop: false,
+					},
+				],
+				oldestReclaimableToolTags: [
+					{ tagNumber: 86, toolName: "stardew_plan_work" },
+				],
+			});
+			const block = maybeChannel1ReminderForToolResult({
+				db,
+				sessionId: SESSION,
+				toolName: "stardew_plan_work",
+				content: [{ type: "text", text: "settled" }],
+			});
+			expect(block).not.toBeNull();
+			expect(block?.text).not.toContain("1 spent tool output (~42k tokens)");
+			expect(block?.text).toContain("older messages (~42k tokens)");
+			expect(block?.text).toContain("ctx_note");
+		} finally {
+			clearPiChannel1State(SESSION);
+			db.close();
+		}
+	});
+});
