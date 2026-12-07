@@ -12,6 +12,7 @@ import type { ModelInput } from "../../../shared/model-resolution";
 import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import type { MemoryDomain } from "../memory/domain";
+import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import { recordChildInvocation } from "../subagent-token-capture";
 import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import { type LeaseAcquisition, runLeaseGuardedWrite, startLeaseHeartbeat } from "./lease";
@@ -38,6 +39,87 @@ export const REFLECT_WINDOW_LIMIT = 40;
 
 /** The child session title; also the dreamer telemetry task key. */
 const REFLECT_TITLE = "magic-context-dream-reflect";
+
+const CLOSED_MECHANICAL_BLOCK_PATTERN =
+    /<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder|instruction)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const TRAILING_MECHANICAL_BLOCK_PATTERN =
+    /<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder|instruction)\b[\s\S]*$/i;
+
+function stripMechanicalDialogueBlocks(text: string): string {
+    return text
+        .replace(CLOSED_MECHANICAL_BLOCK_PATTERN, "")
+        .replace(TRAILING_MECHANICAL_BLOCK_PATTERN, "")
+        .trim();
+}
+
+function hasMeaningfulUserDialogue(
+    rows: ReadonlyArray<{ role: string | null; content: string | null }>,
+): boolean {
+    return rows.some((row) => {
+        if (row.role !== "user" || typeof row.content !== "string") return false;
+        return stripMechanicalDialogueBlocks(row.content).length >= 4;
+    });
+}
+
+function entryFingerprintRole(entryFingerprint: unknown): string | null {
+    if (typeof entryFingerprint !== "string" || entryFingerprint.length === 0) return null;
+    try {
+        const parsed = JSON.parse(entryFingerprint) as unknown;
+        return Array.isArray(parsed) && typeof parsed[2] === "string" ? parsed[2] : null;
+    } catch {
+        return null;
+    }
+}
+
+function hasTable(db: Database, name: string): boolean {
+    const row = db
+        .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+        .get(name) as { present?: number } | undefined;
+    return row?.present === 1;
+}
+
+function toReflectDialogueMemories(
+    rows: ReadonlyArray<{ role: string | null; content: string | null }>,
+    limit: number = REFLECT_WINDOW_LIMIT,
+): ReflectPromptMemory[] {
+    const cleaned = rows
+        .map((row) => ({
+            role: row.role,
+            content:
+                typeof row.content === "string" ? stripMechanicalDialogueBlocks(row.content) : "",
+        }))
+        .filter((row) => row.content.length > 0)
+        .slice(0, limit);
+    return cleaned.reverse().map((row) => ({
+        category: "INTERACTION_EPISODE",
+        kind: "session_dialogue" as const,
+        content: `${row.role === "assistant" ? "I" : "you"}: ${row.content.slice(0, 600)}`,
+    }));
+}
+
+function readTagSourceDialogueRows(
+    db: Database,
+    since: number,
+    limit: number,
+): Array<{ role: string | null; content: string | null }> {
+    if (!(hasTable(db, "tags") && hasTable(db, "source_contents"))) return [];
+    const rows = db
+        .prepare(
+            `SELECT t.entry_fingerprint AS entryFingerprint, sc.content AS content
+               FROM tags AS t
+               JOIN source_contents AS sc ON sc.session_id = t.session_id AND sc.tag_id = t.id
+               JOIN session_meta AS s ON s.session_id = t.session_id
+              WHERE t.type = 'message'
+                AND t.status = 'active'
+                AND COALESCE(s.last_response_time, sc.created_at, 0) > ?
+              ORDER BY COALESCE(s.last_response_time, sc.created_at, 0) DESC, t.tag_number DESC
+              LIMIT ?`,
+        )
+        .all(since, limit) as Array<{ entryFingerprint: string | null; content: string | null }>;
+    return rows
+        .map((row) => ({ role: entryFingerprintRole(row.entryFingerprint), content: row.content }))
+        .filter((row) => row.role === "user" || row.role === "assistant");
+}
 
 /**
  * The memory rows a reflection reads: created or changed since its last run,
@@ -70,34 +152,26 @@ export function readReflectWindow(
     }
 
     // Short sessions / early overnight sleep transitions can finish before Historian
-    // reaches execute_threshold. When compartments is still empty, inspect indexed
-    // dialogue messages directly — still requiring meaningful user utterances outside
-    // mechanical XML blocks so silent work sessions remain clean no-ops.
-    const rawRows = db
-        .prepare(
-            `SELECT m.role AS role, m.content AS content
-               FROM message_history_fts AS m
-               JOIN session_meta AS s ON s.session_id = m.session_id
-              WHERE m.role IN ('user', 'assistant')
-                AND COALESCE(s.last_response_time, 0) > ?
-              ORDER BY CAST(m.message_ordinal AS INTEGER) DESC
-              LIMIT ?`,
-        )
-        .all(since, limit) as Array<{ role: string | null; content: string | null }>;
-    const meaningfulUser = rawRows.some((row) => {
-        if (row.role !== "user" || typeof row.content !== "string") return false;
-        const stripped = row.content
-            .replace(/<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder)>[\s\S]*?<\/\1>/gi, "")
-            .trim();
-        return stripped.length >= 4;
-    });
-    if (!meaningfulUser) return [];
-    return rawRows
-        .filter((row) => typeof row.content === "string" && row.content.trim().length > 0)
-        .map((row) => ({
-            category: "INTERACTION_EPISODE",
-            content: `${row.role ?? "message"}: ${(row.content ?? "").trim().slice(0, 600)}`,
-        }));
+    // reaches execute_threshold and before async message_history_fts catches up.
+    // Check indexed FTS rows first, then fall back to authoritative tags + source_contents.
+    const rawLimit = limit * 4;
+    const ftsRows = hasTable(db, "message_history_fts")
+        ? (db
+              .prepare(
+                  `SELECT m.role AS role, m.content AS content
+                     FROM message_history_fts AS m
+                     JOIN session_meta AS s ON s.session_id = m.session_id
+                    WHERE m.role IN ('user', 'assistant')
+                      AND COALESCE(s.last_response_time, 0) > ?
+                    ORDER BY CAST(m.message_ordinal AS INTEGER) DESC
+                    LIMIT ?`,
+              )
+              .all(since, rawLimit) as Array<{ role: string | null; content: string | null }>)
+        : [];
+    if (hasMeaningfulUserDialogue(ftsRows)) return toReflectDialogueMemories(ftsRows, limit);
+    const sourceRows = readTagSourceDialogueRows(db, since, rawLimit);
+    if (hasMeaningfulUserDialogue(sourceRows)) return toReflectDialogueMemories(sourceRows, limit);
+    return [];
 }
 
 /**
@@ -290,13 +364,20 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
 
         result.learnings = learnings.length;
         const sourceSessionId = "reflect";
+        let rejectedReasons: string[] = [];
         if (args.moduleRoute) {
             // Module-managed project: the module owns these rows, so the reflection
             // must never also write them with the TypeScript store.
             const writable = learnings.filter((learning) => {
-                const reason = validateRetrospectiveLearningText(learning.content);
+                const textReason = validateRetrospectiveLearningText(learning.content);
+                const reason =
+                    textReason ??
+                    (refusesCrossStoryWorldviewTakeover(learning.content)
+                        ? "cross_story_takeover"
+                        : null);
                 if (reason || !learning.category) {
                     result.rejected += 1;
+                    rejectedReasons.push(reason ?? "missing_category");
                     return false;
                 }
                 return true;
@@ -325,13 +406,17 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                         // this task's output and parseReflectLearnings already dropped it.
                         userMemoryCollectionEnabled: false,
                         source: "reflect",
+                        memoryDomain: args.memoryDomain,
                     }),
             );
             result.memoryWritten = applied.memoryWritten;
             result.rejected += applied.rejected.length;
+            rejectedReasons = applied.rejected.map((entry) => entry.reason);
         }
+        const rejectedSuffix =
+            rejectedReasons.length > 0 ? ` rejectedReasons=${rejectedReasons.join(",")}` : "";
         log(
-            `[dreamer] reflect: learnings=${result.learnings} memory=${result.memoryWritten} rejected=${result.rejected}`,
+            `[dreamer] reflect: learnings=${result.learnings} memory=${result.memoryWritten} rejected=${result.rejected}${rejectedSuffix}`,
         );
         return result;
     } catch (error) {

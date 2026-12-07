@@ -112,9 +112,9 @@ import {
     buildDreamTaskPrompt,
     buildFrictionGatePrompt,
     buildRetrospectivePrompt,
-    CURATE_SYSTEM_PROMPT,
     type CuratePromptMemory,
     chunkCurateMemories,
+    curateSystemPromptForDomain,
     FRICTION_GATE_SYSTEM_PROMPT,
     MAINTAIN_DOCS_SYSTEM_PROMPT,
     RETROSPECTIVE_SYSTEM_PROMPT,
@@ -523,6 +523,10 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         ctx: TaskExecutorContext,
     ): Promise<TaskExecOutcome> => {
         const { db, projectIdentity, holderId, leaseKey } = ctx;
+        // ONE DOMAIN READING FOR THE WHOLE RUN: the rotation pool, the curator's taxonomy, the
+        // classifier's importance scale, the retrospective's category menu and the backlog all ask
+        // the same question, so they are answered from one value and not re-derived per task.
+        const memoryDomain: MemoryDomain = deps.memoryDomain ?? "coding-project";
         (
             deps.client as unknown as
                 | { resetDreamTokenBudget?: (task: DreamTaskName) => void }
@@ -536,7 +540,9 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 throw new Error("Dream lease unavailable during executor setup");
             })();
         const deadline = startedAt + config.timeoutMinutes * 60 * 1000;
-        const backlogAtStart = getDreamTaskBacklog(db, projectIdentity, config.task);
+        const backlogAtStart = getDreamTaskBacklog(db, projectIdentity, config.task, {
+            memoryDomain,
+        });
         const reportProgress = (processed: number, refused?: number): void => {
             deps.onProgress?.({
                 task: config.task,
@@ -672,6 +678,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                                                           db,
                                                           projectIdentity,
                                                           config.task,
+                                                          { memoryDomain },
                                                       )
                                                   ).pending,
                                               ),
@@ -681,7 +688,9 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                             backlog: (() => {
                                 const end =
                                     extra?.backlogAfter ??
-                                    getDreamTaskBacklog(db, projectIdentity, config.task);
+                                    getDreamTaskBacklog(db, projectIdentity, config.task, {
+                                        memoryDomain,
+                                    });
                                 const processed = processedDreamTaskItems(
                                     backlogAtStart.pending,
                                     end.pending,
@@ -997,6 +1006,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     leaseKey,
                     deadline,
                     leaseAcquisition,
+                    memoryDomain,
                     model: config.model,
                     fallbackModels: config.fallbackModels,
                     language: config.language ?? deps.language,
@@ -1692,7 +1702,12 @@ async function runRetrospectiveTask(
                     retrospective: true,
                 },
             ),
-            buildRetrospectivePrompt({ projectPath: projectIdentity, frictionWindow, events }),
+            buildRetrospectivePrompt({
+                projectPath: projectIdentity,
+                frictionWindow,
+                events,
+                memoryDomain: helpers.deps.memoryDomain ?? "coding-project",
+            }),
         );
         if (leaseLost) throw new Error("Dream lease lost during retrospective");
 
@@ -1745,6 +1760,7 @@ async function runRetrospectiveTask(
                     sourceSessionId,
                     learnings: hostLearnings,
                     userMemoryCollectionEnabled: deps.userMemoryCollectionEnabled === true,
+                    memoryDomain: helpers.deps.memoryDomain ?? "coding-project",
                     // Source user lines for the near-transcription reject: a learning
                     // that echoes a long verbatim run of the user's words is a
                     // transcription.
@@ -1861,6 +1877,7 @@ async function runAgenticTask(
     const { db, projectIdentity, holderId, leaseKey } = ctx;
     const { deps, deadline, parent, onBudgetUpdate } = helpers;
     const task = config.task as DreamingTask;
+    const memoryDomain: MemoryDomain = deps.memoryDomain ?? "coding-project";
     const docsDir = deps.sessionDirectory;
     const invocationStartedAt = Date.now();
     const memoryBefore = getMemoryCountsByStatus(db, projectIdentity);
@@ -1922,6 +1939,7 @@ async function runAgenticTask(
                 db,
                 projectIdentity,
                 loadActiveMemoryPromptMemories(db, projectIdentity),
+                memoryDomain,
             );
             curateMemories = scope?.memories ?? [];
             curateCategory = scope?.category;
@@ -1990,6 +2008,7 @@ async function runAgenticTask(
         for (const batch of batches) {
             const taskPrompt = buildDreamTaskPrompt(task, {
                 projectPath: projectIdentity,
+                memoryDomain,
                 lastDreamAt: lastRunAt ? String(lastRunAt) : null,
                 existingDocs,
                 docsChangeSet: changes?.text,
@@ -2026,7 +2045,7 @@ async function runAgenticTask(
                     system:
                         task === "maintain-docs"
                             ? MAINTAIN_DOCS_SYSTEM_PROMPT
-                            : CURATE_SYSTEM_PROMPT,
+                            : curateSystemPromptForDomain(memoryDomain),
                     prompt: taskPrompt,
                     title: `magic-context-dream-${task}`,
                     callContext: `dreamer:${task}`,
@@ -2092,7 +2111,7 @@ async function runAgenticTask(
                                 task === "maintain-docs"
                                     ? MAINTAIN_DOCS_SYSTEM_PROMPT
                                     : withContentLanguageDirective(
-                                          CURATE_SYSTEM_PROMPT,
+                                          curateSystemPromptForDomain(memoryDomain),
                                           config.language ?? deps.language,
                                       ),
                             ...modelBodyField(config.model),
@@ -2245,7 +2264,8 @@ async function runAgenticTask(
             task === "curate" && curateCategory
                 ? loadActiveMemoryPromptMemories(db, projectIdentity).filter(
                       (memory) =>
-                          curateCategoryForMemoryCategory(memory.category) === curateCategory,
+                          curateCategoryForMemoryCategory(memory.category, memoryDomain) ===
+                          curateCategory,
                   ).length
                 : undefined;
         const curateBacklog =
@@ -2272,6 +2292,7 @@ async function runAgenticTask(
                               db,
                               projectIdentity,
                               curateCategory,
+                              memoryDomain,
                           ),
                       },
                   }

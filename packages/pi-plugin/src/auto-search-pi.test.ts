@@ -16,6 +16,7 @@ import { indexMessagesAfterOrdinal } from "@magic-context/core/features/magic-co
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	clearAutoSearchForPiSession,
+	isReunionGreeting,
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
 import {
@@ -1133,6 +1134,27 @@ describe("scene-cue recall", () => {
 		}
 	});
 
+	it("recognizes 刚刚更新 freshness when Host places a newline right after <world-state>", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-multiline`;
+		seedScenePool(db, projectPath);
+		const sid = sessionId("multiline");
+		const multilineFrame = [
+			"<world-state>",
+			"世界（revision 30，刚刚更新）",
+			"12:10（中午）；位置: 农场",
+			"场景名词：星辰浆果",
+			"</world-state>",
+		].join("\n");
+		try {
+			const delivered = await deliver(db, sid, projectPath, userMessage(multilineFrame, 1), "entry-ml1");
+			expect(delivered).toContain("<memory-recall>");
+			expect(delivered).toContain("星辰浆果留着进量子发酵罐酿");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	/**
 	 * GATE 2A (ii): THE POOL'S STATISTICS ARE THE STOP-WORD LIST.
 	 *
@@ -1603,6 +1625,328 @@ describe("scene-cue recall: the observation", () => {
 
 			expect(textOf(messages[0])).not.toContain("<memory-recall>");
 			expect(observations[0]?.skipReason).toBe("already_visible");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+});
+
+/**
+ * GATE 3 — the reunion lane: one line, once, only when the meeting is the message.
+ *
+ * <p>
+ * A companion whose memory only answers questions is never the one who remembers; but a lane that
+ * speaks every morning is the nagging §2.3 forbids. These tests pin both edges: the first greeting
+ * of a new session brings out ONE high-importance standing fact, and nothing after it does — not a
+ * later turn, not a second pass in the same session, not a memory already in front of her.
+ * </p>
+ */
+describe("reunion-greeting recall", () => {
+	let snapshotSpy: ReturnType<typeof spyOn<typeof embeddingModule, "getProjectEmbeddingSnapshot">>;
+	const sessionIds: string[] = [];
+	beforeEach(() => {
+		snapshotSpy = spyOn(embeddingModule, "getProjectEmbeddingSnapshot").mockReturnValue(null);
+	});
+	afterEach(() => {
+		snapshotSpy.mockRestore();
+		for (const sessionId of sessionIds.splice(0)) clearAutoSearchForPiSession(sessionId);
+	});
+
+	const ANCHOR = "你给我起的小名叫阿星，只有下雨天这么叫。";
+	const TRIVIA = "今天下午修好了三把锄头。";
+	const EPISODE = "我们约好雨停了就去矿洞。";
+	const DIRECTION = "（轻声提起：";
+
+	function optionsFor(projectPath: string) {
+		return { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const };
+	}
+
+	function sessionId(name: string): string {
+		const id = `ses-reunion-${name}-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
+		sessionIds.push(id);
+		return id;
+	}
+
+	function seedReunionPool(db: ReturnType<typeof createTestDb>, projectPath: string): void {
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: ANCHOR,
+			importance: 88,
+		});
+		// Below the protect band: ordinary conversation, never volunteered.
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: TRIVIA,
+			importance: 30,
+		});
+		// Above the band but the wrong category: a one-time thread is not a reunion line.
+		insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: EPISODE,
+			importance: 95,
+		});
+	}
+
+	async function deliver(
+		db: ReturnType<typeof createTestDb>,
+		sessionId: string,
+		projectPath: string,
+		messages: ReturnType<typeof userMessage>[],
+		entryIds: string[],
+		extraOptions: Record<string, unknown> = {},
+	) {
+		await runAutoSearchHintForPi({
+			db,
+			sessionId,
+			messages,
+			entryIds,
+			decisions: [],
+			options: { ...optionsFor(projectPath), ...extraOptions },
+		});
+	}
+
+	it("speaks one anchor on a first greeting, and never again in the same session", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-once`;
+		const sid = sessionId("once");
+		seedReunionPool(db, projectPath);
+		try {
+			const first = [userMessage("早安", 1)];
+			await deliver(db, sid, projectPath, first, ["entry-reunion-1"]);
+			const firstText = textOf(first[0]);
+			expect(firstText).toContain(ANCHOR);
+			expect(firstText).toContain(DIRECTION);
+			// Exactly one line, and only the anchor: neither the trivia below the band nor the
+			// one-time thread may ride along.
+			expect(firstText.match(/<memory-recall>/gu)?.length ?? 0).toBe(1);
+			expect(firstText).not.toContain(TRIVIA);
+			expect(firstText).not.toContain(EPISODE);
+			// The payload is a TAIL on the player's own message, never a rewrite of it.
+			expect(firstText.startsWith("早安")).toBe(true);
+
+			// A second greeting in the same continuous session says nothing (and is a later turn).
+			const second = [
+				...first,
+				assistantMessage("早安，今天想先做点什么？", 2),
+				userMessage("早安", 3),
+			];
+			await deliver(db, sid, projectPath, second, [
+				"entry-reunion-1",
+				"entry-reunion-2",
+				"entry-reunion-3",
+			]);
+			expect(textOf(second[2])).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("stays silent for the rest of the session even when a fresh pass sees only one user turn", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-voiced`;
+		const sid = sessionId("voiced");
+		seedReunionPool(db, projectPath);
+		try {
+			await deliver(db, sid, projectPath, [userMessage("早安", 1)], ["entry-voiced-1"]);
+			// A restart of the context array: the first turn's decision is durable, so the lane
+			// reads "already spoken this session" instead of repeating it.
+			const again = [userMessage("早上好", 2)];
+			await deliver(db, sid, projectPath, again, ["entry-voiced-2"]);
+			expect(textOf(again[0])).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("reads a topic, a later turn and a below-band pool as no reunion at all", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-silence`;
+		const sid = sessionId("silence");
+		seedReunionPool(db, projectPath);
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sid, (observation) =>
+			observations.push(observation),
+		);
+		try {
+			// A topic in the player's own words is answered by that lane, never by a reunion.
+			const chatter = [userMessage("我把篱笆修了一下", 1)];
+			await deliver(db, sid, projectPath, chatter, ["entry-reunion-chatter"]);
+			expect(textOf(chatter[0])).not.toContain(DIRECTION);
+			unregister();
+
+			// A fresh session over a pool with nothing above the protect band: the lane ran and its
+			// gate is named, so "she had nothing to bring up" is distinguishable from "it never ran".
+			const barePath = `git:reunion-${String(Date.now())}-bare`;
+			insertMemory(db, {
+				projectPath: barePath,
+				category: "SEMANTIC_MEMORY",
+				content: TRIVIA,
+				importance: 20,
+			});
+			const bareSid = sessionId("bare");
+			const bareObservations: MemoryRecallObservation[] = [];
+			const unregisterBare = registerMemoryRecallObserver(bareSid, (observation) =>
+				bareObservations.push(observation),
+			);
+			const greeting = [userMessage("早安", 1)];
+			await deliver(db, bareSid, barePath, greeting, ["entry-reunion-bare"]);
+			unregisterBare();
+			expect(textOf(greeting[0])).not.toContain("<memory-recall>");
+			expect(
+				bareObservations.find((entry) => entry.mode === "reunion_greeting")?.skipReason,
+			).toBe("no_anchor");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+
+	it("reads the greeting this product actually sends, and still refuses an errand behind one", async () => {
+		// MEASURED `multiplayer-loop-67c8dbb2` (2026-12-07): the Day-2 line is "早啊，昨晚睡得还行吗？" and the lane
+		// required a bare greeting, so the one turn the path exists for skipped as `not_a_greeting` on a real
+		// two-day run. These assertions are the shape that fixes it, both directions.
+		expect(isReunionGreeting("早啊，昨晚睡得还行吗？")).toBe(true);
+		expect(isReunionGreeting("早安")).toBe(true);
+		expect(isReunionGreeting("早上好呀！")).toBe(true);
+		expect(isReunionGreeting("good morning! how did you sleep?")).toBe(true);
+		// A task behind a greeting carries a topic and belongs to the player's own words lane.
+		expect(isReunionGreeting("早啊，把草莓收了吧")).toBe(false);
+		expect(isReunionGreeting("早安，我们先把篱笆修一下")).toBe(false);
+		// A paragraph is a conversation, not a reunion.
+		expect(
+			isReunionGreeting(
+				"早啊，昨晚睡得还行吗？我今天想先把东边那块地翻了，然后去镇上买点种子，你要一起来吗？",
+			),
+		).toBe(false);
+		// Nothing to do with the two of them.
+		expect(isReunionGreeting("我把篱笆修了一下")).toBe(false);
+
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-day-two`;
+		const sid = sessionId("day-two");
+		seedReunionPool(db, projectPath);
+		try {
+			// The real line, through the real lane: it brings the anchor out exactly once.
+			const greeting = [userMessage("早啊，昨晚睡得还行吗？", 1)];
+			await deliver(db, sid, projectPath, greeting, ["entry-day-two-1"]);
+			const text = textOf(greeting[0]);
+			expect(text).toContain(ANCHOR);
+			expect(text).toContain(DIRECTION);
+			expect(text.startsWith("早啊，昨晚睡得还行吗？")).toBe(true);
+
+			// The same session's next greeting stays silent even when the pass sees only one user turn.
+			const next = [userMessage("早安", 2)];
+			await deliver(db, sid, projectPath, next, ["entry-day-two-2"]);
+			expect(textOf(next[0])).not.toContain(DIRECTION);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+
+	it("speaks a standing fact the producer promoted into the protect band, and refuses a classified low one", async () => {
+		// MEASURED multiplayer-loop-02b13d3b (2026-12-07): the lane reached the Day-2 greeting and answered no_anchor,
+		// because the historian's row had been stored with the unspecified default of 50. The fix is at the producer
+		// (promotion writes 75 for a companion SEMANTIC_MEMORY), so this case pins the lane's half of that contract:
+		// a row at the band speaks, a row the classify pass placed below it stays silent even when it is the only row.
+		const db = createTestDb();
+		try {
+			const bandedPath = `git:reunion-${String(Date.now())}-banded`;
+			insertMemory(db, {
+				projectPath: bandedPath,
+				category: "SEMANTIC_MEMORY",
+				content: ANCHOR,
+				importance: 75,
+			});
+			const sid = sessionId("banded");
+			const greeting = [userMessage("早啊，昨晚睡得还行吗？", 1)];
+			await deliver(db, sid, bandedPath, greeting, ["entry-banded-1"]);
+			expect(textOf(greeting[0])).toContain(ANCHOR);
+			expect(textOf(greeting[0])).toContain(DIRECTION);
+
+			const lowPath = `git:reunion-${String(Date.now())}-classified-low`;
+			insertMemory(db, {
+				projectPath: lowPath,
+				category: "SEMANTIC_MEMORY",
+				content: TRIVIA,
+				importance: 30,
+			});
+			const lowSid = sessionId("classified-low");
+			const observations: MemoryRecallObservation[] = [];
+			const unregister = registerMemoryRecallObserver(lowSid, (observation) =>
+				observations.push(observation),
+			);
+			const lowGreeting = [userMessage("早安", 1)];
+			await deliver(db, lowSid, lowPath, lowGreeting, ["entry-classified-low-1"]);
+			unregister();
+			expect(textOf(lowGreeting[0])).not.toContain("<memory-recall>");
+			expect(observations.find((entry) => entry.mode === "reunion_greeting")?.skipReason).toBe(
+				"no_anchor",
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not repeat an anchor already in front of her", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-visible`;
+		const sid = sessionId("visible");
+		seedReunionPool(db, projectPath);
+		const anchorId = (
+			db
+				.prepare(
+					"SELECT id FROM memories WHERE project_path = ? AND category = 'SEMANTIC_MEMORY' ORDER BY importance DESC LIMIT 1",
+				)
+				.get(projectPath) as { id: number }
+		).id;
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sid, (observation) =>
+			observations.push(observation),
+		);
+		const greeting = [userMessage("早安", 1)];
+		try {
+			await deliver(db, sid, projectPath, greeting, ["entry-reunion-visible"], {
+				visibleMemoryIds: new Set([anchorId]),
+			});
+			unregister();
+			expect(textOf(greeting[0])).not.toContain("<memory-recall>");
+			expect(
+				observations.find((entry) => entry.mode === "reunion_greeting")?.skipReason,
+			).toBe("already_visible");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("leaves the scene lane's own precedence and gate untouched", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-scene-first`;
+		const sid = sessionId("scene-first");
+		seedReunionPool(db, projectPath);
+		seedScenePool(db, projectPath);
+		try {
+			// A first-turn greeting whose world moved and whose scene names a habit: the habit is
+			// the actionable reading, and the reunion line must not compete with it.
+			const sceneTurn = [
+				userMessage(
+					[
+						"早安",
+						"<world-state>",
+						"世界（revision 30，刚刚更新）",
+						"场景名词：星辰浆果",
+						"</world-state>",
+					].join("\n"),
+					1,
+				),
+			];
+			await deliver(db, sid, projectPath, sceneTurn, ["entry-reunion-scene"]);
+			const sceneText = textOf(sceneTurn[0]);
+			expect(sceneText).toContain("星辰浆果留着进量子发酵罐酿");
+			expect(sceneText).not.toContain(DIRECTION);
 		} finally {
 			closeQuietly(db);
 		}

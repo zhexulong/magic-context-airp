@@ -1,7 +1,12 @@
 import type { Database } from "../../../shared/sqlite";
 import { unescapeXml } from "../../../shared/xml-unescape";
-import { factCategoriesForDomain, type MemoryDomain } from "../memory/domain";
+import {
+    durableFactImportanceForDomain,
+    factCategoriesForDomain,
+    type MemoryDomain,
+} from "../memory/domain";
 import { computeNormalizedHash } from "../memory/normalize-hash";
+import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import { getMemoryByHash, insertMemory } from "../memory/storage-memory";
 import type { MemoryCategory } from "../memory/types";
 import { insertUserMemoryCandidates } from "../user-memory/storage-user-memory";
@@ -53,6 +58,7 @@ export function parseRetrospectiveLearnings(
     const block = text.match(LEARNINGS_BLOCK_REGEX)?.[1];
     if (!block) return [];
 
+    const categories: readonly string[] = factCategoriesForDomain(memoryDomain);
     const learnings: ParsedRetrospectiveLearning[] = [];
     for (const match of block.matchAll(LEARNING_REGEX)) {
         const attrs = parseAttributes(match[1] ?? "");
@@ -65,7 +71,7 @@ export function parseRetrospectiveLearnings(
 
         if (route === "memory") {
             const category = attrs.category;
-            if (!factCategoriesForDomain(memoryDomain).includes(category)) continue;
+            if (!categories.includes(category)) continue;
             learnings.push({ route, category: category as MemoryCategory, content });
         } else {
             learnings.push({ route, content });
@@ -155,6 +161,8 @@ export function applyRetrospectiveLearnings(args: {
     sourceUserTexts?: readonly string[];
     /** Provenance tag stored on the written rows; names the task that asked for them. */
     source?: string;
+    /** The active memory domain; the companion domain also asks the cross-story gate. */
+    memoryDomain?: MemoryDomain;
 }): RetrospectiveApplyResult {
     const result: RetrospectiveApplyResult = {
         memoryWritten: 0,
@@ -180,6 +188,16 @@ export function applyRetrospectiveLearnings(args: {
             result.rejected.push({ content: learning.content, reason: rejectReason });
             continue;
         }
+        // A durable companion line that installs another story's world is refused here too: the
+        // historian's promotion gate is not the only door into `memories`, and the same joke must
+        // not survive by arriving through reflection instead.
+        if (
+            args.memoryDomain === "ongoing-interaction" &&
+            refusesCrossStoryWorldviewTakeover(learning.content)
+        ) {
+            result.rejected.push({ content: learning.content, reason: "cross_story_takeover" });
+            continue;
+        }
 
         if (learning.route === "memory") {
             if (!learning.category) continue;
@@ -198,6 +216,14 @@ export function applyRetrospectiveLearnings(args: {
                 content: learning.content,
                 sourceSessionId: args.sourceSessionId,
                 sourceType: "dreamer",
+                // SAME PROTECT-BAND RULE AS PROMOTION: a companion standing fact is born where every companion
+                // surface reads it, whichever door wrote it. `multiplayer-loop-fb8f84d9` (2026-12-07) went through
+                // this door, so the row still carried the unspecified default of 50 and the reunion lane answered
+                // `no_anchor` on the morning after the night that produced it.
+                importance: durableFactImportanceForDomain(
+                    args.memoryDomain ?? "coding-project",
+                    learning.category,
+                ),
                 metadataJson: JSON.stringify({ source: args.source ?? "retrospective" }),
             });
             result.memoryWritten += 1;

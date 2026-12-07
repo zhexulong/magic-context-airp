@@ -25,6 +25,7 @@ test("curate snapshot includes decision fields and splits oversized categories w
     for (const chunk of chunks) {
         const prompt = buildCuratePrompt({
             projectPath: "/repo",
+            memoryDomain: "coding-project",
             category: "PROJECT_RULES",
             ...chunk,
         });

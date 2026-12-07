@@ -469,7 +469,11 @@ function createCtxMemoryTool(deps: CtxMemoryToolDeps): ToolDefinition {
             await deps.ensureProjectRegistered?.(toolContext.directory, deps.db);
             const activeCurateCategory =
                 toolContext.agent === DREAMER_AGENT
-                    ? getActiveCurateCategory(deps.db, projectPath)
+                    ? getActiveCurateCategory(
+                          deps.db,
+                          projectPath,
+                          deps.memoryDomain ?? "coding-project",
+                      )
                     : null;
             if (activeCurateCategory) {
                 const usesCategory = ["write", "update", "merge", "list"].includes(args.action);
@@ -489,7 +493,12 @@ function createCtxMemoryTool(deps: CtxMemoryToolDeps): ToolDefinition {
                         : [],
                     categoryForId: (id) => {
                         const category = getMemoryById(deps.db, id)?.category;
-                        return category ? curateCategoryForMemoryCategory(category) : null;
+                        return category
+                            ? curateCategoryForMemoryCategory(
+                                  category,
+                                  deps.memoryDomain ?? "coding-project",
+                              )
+                            : null;
                     },
                 });
                 if (scopeRefusal) return scopeRefusal;
@@ -587,7 +596,10 @@ function createCtxMemoryTool(deps: CtxMemoryToolDeps): ToolDefinition {
                 const categories = activeCurateCategory
                     ? CATEGORY_PRIORITY.filter(
                           (value) =>
-                              curateCategoryForMemoryCategory(value) === activeCurateCategory,
+                              curateCategoryForMemoryCategory(
+                                  value,
+                                  deps.memoryDomain ?? "coding-project",
+                              ) === activeCurateCategory,
                       )
                     : category
                       ? [category]

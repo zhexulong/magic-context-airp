@@ -421,7 +421,7 @@ function filterMemoriesForDomain(
 	domain: MemoryDomain | undefined,
 ): Memory[] {
 	if (domain === undefined) return memories;
-	const allowed = new Set(factCategoriesForDomain(domain));
+	const allowed = new Set<string>(factCategoriesForDomain(domain));
 	return memories.filter((memory) => allowed.has(memory.category));
 }
 

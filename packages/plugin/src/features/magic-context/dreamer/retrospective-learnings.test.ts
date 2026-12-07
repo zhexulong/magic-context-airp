@@ -12,6 +12,7 @@ import {
     parseRetrospectiveLearnings,
     validateRetrospectiveLearningText,
 } from "./retrospective-learnings";
+import { buildRetrospectivePrompt } from "./task-prompts";
 
 let db: Database | null = null;
 afterEach(() => {
@@ -225,5 +226,74 @@ describe("applyRetrospectiveLearnings", () => {
         expect(applied.memoryWritten).toBe(0);
         expect(applied.rejected[0]?.reason).toBe("source_overlap");
         expect(getMemoriesByProject(db, PROJECT).length).toBe(0);
+    });
+});
+
+describe("the retrospective prompt offers exactly the categories its parser accepts", () => {
+    const render = (memoryDomain: "coding-project" | "ongoing-interaction") =>
+        buildRetrospectivePrompt({
+            projectPath: "git:retro-prompt-gate",
+            frictionWindow: "you: no, the other one\nI: ah — this one?",
+            events: [],
+            memoryDomain,
+        });
+
+    const exampleCategory = (prompt: string): string => {
+        const match = prompt.match(/<learning route="memory" category="([^"]*)">/);
+        if (!match) throw new Error("prompt renders no memory example");
+        return match[1];
+    };
+
+    test("ongoing-interaction names its own two categories and never a coding one", () => {
+        const prompt = render("ongoing-interaction");
+        expect(prompt).toContain("SEMANTIC_MEMORY, INTERACTION_EPISODE");
+        // A prompt that offers a coding category makes the parser reject every learning it asked for.
+        for (const coding of [
+            "PROJECT_RULES",
+            "ARCHITECTURE",
+            "CONSTRAINTS",
+            "CONFIG_VALUES",
+            "NAMING",
+        ]) {
+            expect(prompt).not.toContain(coding);
+        }
+        // The example the prompt itself renders is accepted by the parser it is paired with.
+        const parsed = parseRetrospectiveLearnings(
+            `<learnings><learning route="memory" category="${exampleCategory(prompt)}">You would rather be asked than told when a choice matters.</learning></learnings>`,
+            "ongoing-interaction",
+        );
+        expect(parsed).toEqual([
+            {
+                route: "memory",
+                category: "SEMANTIC_MEMORY",
+                content: "You would rather be asked than told when a choice matters.",
+            },
+        ]);
+        // And the domain refuses the other taxonomy outright.
+        expect(
+            parseRetrospectiveLearnings(
+                `<learnings><learning route="memory" category="PROJECT_RULES">Verify a tool before claiming support.</learning></learnings>`,
+                "ongoing-interaction",
+            ),
+        ).toEqual([]);
+    });
+
+    test("coding-project keeps its own five categories and refuses a companion one", () => {
+        const prompt = render("coding-project");
+        expect(prompt).toContain("PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING");
+        expect(prompt).not.toContain("SEMANTIC_MEMORY");
+        expect(prompt).not.toContain("INTERACTION_EPISODE");
+        expect(
+            parseRetrospectiveLearnings(
+                `<learnings><learning route="memory" category="SEMANTIC_MEMORY">You named me in the rain.</learning></learnings>`,
+                "coding-project",
+            ),
+        ).toEqual([]);
+        expect(
+            parseRetrospectiveLearnings(
+                `<learnings><learning route="memory" category="${exampleCategory(prompt)}">Verify a tool is callable before claiming support.</learning></learnings>`,
+                "coding-project",
+            ),
+        ).toHaveLength(1);
     });
 });

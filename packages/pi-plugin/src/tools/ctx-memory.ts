@@ -465,7 +465,11 @@ export function createCtxMemoryTool(
 			}
 			await deps.ensureProjectRegistered?.(ctx.cwd, deps.db);
 			const activeCurateCategory = dreamerAllowed
-				? getActiveCurateCategory(deps.db, projectIdentity)
+				? getActiveCurateCategory(
+						deps.db,
+						projectIdentity,
+						deps.memoryDomain ?? "coding-project",
+					)
 				: null;
 			if (activeCurateCategory) {
 				const usesCategory = ["write", "update", "merge", "list"].includes(
@@ -490,7 +494,12 @@ export function createCtxMemoryTool(
 						: [],
 					categoryForId: (id) => {
 						const category = getMemoryById(deps.db, id)?.category;
-						return category ? curateCategoryForMemoryCategory(category) : null;
+						return category
+							? curateCategoryForMemoryCategory(
+									category,
+									deps.memoryDomain ?? "coding-project",
+								)
+							: null;
 					},
 				});
 				if (scopeRefusal) return err(scopeRefusal);
@@ -666,8 +675,10 @@ export function createCtxMemoryTool(
 				const filtered2 = activeCurateCategory
 					? filtered.filter(
 							(memory) =>
-								curateCategoryForMemoryCategory(memory.category) ===
-								activeCurateCategory,
+								curateCategoryForMemoryCategory(
+									memory.category,
+									deps.memoryDomain ?? "coding-project",
+								) === activeCurateCategory,
 						)
 					: category
 						? filtered.filter((memory) => memory.category === category)

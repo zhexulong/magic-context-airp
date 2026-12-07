@@ -1,7 +1,7 @@
 import { sessionLog } from "../../../shared/logger";
 import type { Database } from "../../../shared/sqlite";
 import { CATEGORY_DEFAULT_TTL, PROMOTABLE_CATEGORIES } from "./constants";
-import type { MemoryDomain } from "./domain";
+import { durableFactImportanceForDomain, type MemoryDomain } from "./domain";
 import { embedTextForProject } from "./embedding";
 import { computeNormalizedHash } from "./normalize-hash";
 import { isOngoingInteractionDurableFactAdmissible } from "./ongoing-interaction-admission";
@@ -41,7 +41,12 @@ export interface PromoteSessionFactsDurableResult {
      * measured rejection population (`design/architecture/magic-context-airp-adaptation.md`, WP-B), and this is the
      * durable half of it: `historian_runs.facts_by_category_json` carries these three counts beside `facts_promoted`.
      */
-    factsRejected: Readonly<{ category: number; admission: number; exclusion: number; malformed: number }>;
+    factsRejected: Readonly<{
+        category: number;
+        admission: number;
+        exclusion: number;
+        malformed: number;
+    }>;
 }
 
 function isPromotableCategory(
@@ -140,6 +145,17 @@ export function promoteSessionFactsDurable(
             sourceSessionId: sessionId,
             sourceType: "historian",
             expiresAt: resolveExpiresAt(fact.category),
+            // A STANDING FACT IS BORN IN THE PROTECT BAND, for the companion domain only.
+            //
+            // `insertMemory` defaults an unspecified importance to 50 ("ordinary working fact"), which is a judgement
+            // nobody made: the row exists, the classify pass has not run yet, and 50 is below the band every companion
+            // surface reads. MEASURED `multiplayer-loop-02b13d3b` (2026-12-07): the reunion lane reached the Day-2
+            // greeting and answered `no_anchor` over a store whose only SEMANTIC_MEMORY row carried that default - the
+            // one morning the lane exists for, refused by a number no producer chose. The historian is told to keep
+            // only things that last out of this category (transient activity is an INTERACTION_EPISODE and admission
+            // refuses a time cue outright), so the category itself is the protect-band claim here. The classify pass
+            // still refines it later in either direction; this only stops "never judged" from reading as "judged low".
+            importance: durableFactImportanceForDomain(domain, fact.category),
             // Preserve only adapter-supplied opaque refs. The historian XML
             // cannot manufacture provenance, and this durable metadata lets
             // later source exclusion find already-promoted memories.
@@ -154,7 +170,12 @@ export function promoteSessionFactsDurable(
         factsPromoted += 1;
     }
 
-    if (rejectedCategory > 0 || rejectedAdmission > 0 || rejectedExclusion > 0 || rejectedMalformed > 0) {
+    if (
+        rejectedCategory > 0 ||
+        rejectedAdmission > 0 ||
+        rejectedExclusion > 0 ||
+        rejectedMalformed > 0
+    ) {
         sessionLog(
             sessionId,
             `[promotion] domain=${domain} candidates=${facts.length} promoted=${factsPromoted} rejected_category=${rejectedCategory} rejected_admission=${rejectedAdmission} rejected_exclusion=${rejectedExclusion} rejected_malformed=${rejectedMalformed}`,

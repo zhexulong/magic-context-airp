@@ -52,7 +52,7 @@ import {
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
-import { searchMemoriesFTS, recallMemoriesForSceneCues, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
+import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type {
@@ -197,7 +197,15 @@ function searchPriorOngoingChatHistory(
 }
 
 function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: number): boolean {
-	if (intentText.length === 0 || ONGOING_INLINE_TRIVIAL_GREETING.test(intentText)) {
+	// A REUNION GREETING ASKS NOTHING ABOUT THE WORLD, however long it is. `早啊，昨晚睡得还行吗？` is eleven
+	// characters and therefore cleared the length floor, so it used to be answered as a recall request and the
+	// reunion lane below it was never reached (measured `multiplayer-loop-67c8dbb2`, 2026-12-07). Ownership of a
+	// meeting passes to the scene, and then to the reunion.
+	if (
+		intentText.length === 0 ||
+		ONGOING_INLINE_TRIVIAL_GREETING.test(intentText) ||
+		isReunionGreeting(intentText)
+	) {
 		return false;
 	}
 	const cjkCount = (intentText.match(/\p{Script=Han}/gu) ?? []).length;
@@ -404,7 +412,7 @@ type SceneCueOutcome =
  */
 function readSceneCueFrame(rawText: string): SceneCueReading {
 	const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText);
-	const lines = block === null ? [] : (block[1] ?? "").split("\n").map((line) => line.trim());
+	const lines = block === null ? [] : (block[1] ?? "").trim().split("\n").map((line) => line.trim());
 	// `刚刚更新` is the producer's own word for `ageTurns === 0`: the reading beside this turn was taken for it.
 	const fresh = block !== null && (lines[0] ?? "").includes(SCENE_CUE_FRESH_HEADER);
 	// THE RECEIPT GATE ASKS ABOUT THE ANSWER TO A CALL, NOT ABOUT THE WORLD.
@@ -516,6 +524,175 @@ function buildSceneCueRecallBlock(hits: readonly MemoryCueRecall[]): string {
 }
 
 // --- end scene cues ---------------------------------------------------------------------------------------------
+
+// --- reunion greeting ---------------------------------------------------------------------------------------------
+
+/**
+ * A greeting or reunion opener, and nothing else.
+ *
+ * <p>
+ * THIS IS LANGUAGE, NOT GAME VOCABULARY. The scene-cue lane's contract forbids a per-game noun list
+ * (`design/architecture/tacit-cooperation-and-scene-memory-recall.md` §2.2); a list of the ways a person
+ * says hello is not that list. Anything with a topic in it already went through the player's own words
+ * lane above, and never reaches this one.
+ * </p>
+ */
+const REUNION_GREETING =
+	/^(?:早安|早上好|上午好|中午好|下午好|晚上好|晚安|你好|哈喽|嗨|我回来了|我回来啦|我又回来了|久等了|好久不见|good\s+(?:morning|afternoon|evening)|hello|hi|hey|早)[啊呀呐吖哈哦嗯]*[！!。.~～，,\s]*/iu;
+/**
+ * What may follow the greeting, and it is a QUESTION about the person rather than a task about the world.
+ *
+ * <p>
+ * MEASURED `multiplayer-loop-67c8dbb2` (2026-12-07): the Day-2 line this product actually sends is
+ * `早啊，昨晚睡得还行吗？` - a greeting with a small question about the night. The lane required the message to
+ * be a bare greeting, so `not_a_greeting` skipped the one turn the whole reunion path exists for, and no
+ * `reunion_greeting` decision was ever recorded on a real two-day run. A player greeting his companion
+ * does not stop at `早`.
+ * </p>
+ *
+ * <p>
+ * THE TAIL IS NOT A FREE PASS FOR ANY MESSAGE. It must be short and it must ask something: a greeting
+ * followed by an errand (`早啊，把草莓收了吧`) carries a topic and belongs to the player's own words lane,
+ * and a long paragraph is a conversation rather than a reunion. Both are refused by the two bounds below,
+ * which is why the bare-greeting spelling is still the only zero-tail case.
+ * </p>
+ */
+const REUNION_GREETING_TAIL_LIMIT = 24;
+const REUNION_GREETING_TAIL_IS_A_QUESTION = /[?？]\s*$|(?:吗|呢|么)[!！。.~～\s]*$/u;
+/**
+ * The floor a standing fact must clear to be spoken at a reunion: the same protect band the companion
+ * classify scale gives an agreed nickname, a taught song, a kept ritual, or a stated boundary.
+ */
+const REUNION_MIN_IMPORTANCE = 75;
+/** The whole rendered block, tags included. */
+const REUNION_MAX_CHARS = 360;
+const REUNION_RECALL_DIRECTION =
+	"（轻声提起：只在这次碰面的开头顺口提一句，不必反复说，也不必问对方还记不记得）";
+
+/**
+ * How the reunion lane reads: the payload it may append, or the named reason it has none.
+ *
+ * <p>
+ * THE REASONS ARE THE GATES, IN THE ORDER THEY RUN: the turn, then the session, then the pool.
+ * They are named for the same reason the scene-cue gates are: a trace that only records a silence
+ * cannot tell "there is no anchor" from "this lane already spoke this session".
+ * </p>
+ */
+type ReunionSkipReason =
+	| "not_a_greeting"
+	| "not_first_turn"
+	| "already_voiced"
+	| "no_anchor"
+	| "already_visible";
+
+type ReunionOutcome =
+	| Readonly<{ kind: "skipped"; reason: ReunionSkipReason }>
+	| Readonly<{ kind: "recall"; payload: string; memories: number }>;
+
+/**
+ * Whether this session already spoke its one reunion line, read from the durable decision log.
+ *
+ * <p>
+ * THE SAME STATE THE DESIGN GIVES `notes` (`voiced_in_session`): "shown to her once" is a fact, not a
+ * timer. Reading it from the persisted per-message decisions rather than a process map is what makes
+ * "once" survive a restart - the decision text is already the durable record of every payload served
+ * in this session, and the direction sentence is what identifies this lane inside it.
+ * </p>
+ */
+/**
+ * Whether this message is a reunion greeting: a greeting opener, then nothing, or one short question.
+ *
+ * <p>
+ * THE OPENER AND THE TAIL ARE JUDGED separately because they answer different questions. The opener says
+ * the player is addressing her as a person again; the tail decides whether anything else is being asked
+ * of her. A tail that asks about the two of them (`昨晚睡得还行吗？`) is still a reunion; a tail that hands
+ * her work (`把草莓收了吧`) is a task and must go through the player's own words lane. See
+ * `REUNION_GREETING_TAIL_LIMIT` for the measurement that forced the split.
+ * </p>
+ */
+export function isReunionGreeting(text: string): boolean {
+	const trimmed = text.trim();
+	const opener = REUNION_GREETING.exec(trimmed);
+	if (opener === null) return false;
+	const tail = trimmed.slice(opener[0].length).trim();
+	if (tail.length === 0) return true;
+	return (
+		tail.length <= REUNION_GREETING_TAIL_LIMIT && REUNION_GREETING_TAIL_IS_A_QUESTION.test(tail)
+	);
+}
+
+function reunionAlreadyVoiced(db: Database, sessionId: string): boolean {
+	return getAutoSearchHintDecisions(db, sessionId).some(
+		(decision) =>
+			decision.decision === "hint" && decision.text.includes(REUNION_RECALL_DIRECTION),
+	);
+}
+
+/**
+ * The reunion lane's whole decision: one greeting in, the payload or the named gate out.
+ *
+ * <p>
+ * WHY IT IS NOT THE SCENE LANE. §2.3 of the tacit-cooperation design forbids a scene from rousing a
+ * background fact (a walk past the tree must not re-tell the anecdote). A reunion is the one moment
+ * the player has addressed her with nothing but presence: the pool may answer with ONE line about the
+ * two of them, once per continuous session, and it stops being mentionable after that.
+ * </p>
+ */
+function composeReunionGreetingRecall(
+	args: Readonly<{
+		db: Database;
+		sessionId: string;
+		projectPath: string;
+		intentText: string;
+		/**
+		 * Whether this session has already answered a user message through the auto-search lanes.
+		 *
+		 * REPLACES "one user message in the context array", WHICH IS NOT A SESSION FACT: the runtime rebuilds its
+		 * session between nights and the context it hands this pass still carries the earlier conversation, so a
+		 * genuine first greeting of the NEW session read as a later turn. The durable decision log cannot be
+		 * wrong about it: no decision for this session means this is its first answered message.
+		 */
+		hasPriorDecision: boolean;
+		visibleMemoryIds?: Set<number> | null;
+	}>,
+): ReunionOutcome {
+	if (!isReunionGreeting(args.intentText))
+		return { kind: "skipped", reason: "not_a_greeting" };
+	if (args.hasPriorDecision) return { kind: "skipped", reason: "not_first_turn" };
+	if (reunionAlreadyVoiced(args.db, args.sessionId))
+		return { kind: "skipped", reason: "already_voiced" };
+	const anchor = recallReunionMemory(args.db, args.projectPath, REUNION_MIN_IMPORTANCE);
+	if (anchor === null) return { kind: "skipped", reason: "no_anchor" };
+	// Already in front of her: speaking it again is the repetition this lane exists to avoid.
+	if (args.visibleMemoryIds?.has(anchor.id) === true)
+		return { kind: "skipped", reason: "already_visible" };
+	return { kind: "recall", payload: `\n\n${buildReunionRecallBlock(anchor)}`, memories: 1 };
+}
+
+/**
+ * The transient block: ONE line inside `REUNION_MAX_CHARS`, tags included.
+ *
+ * <p>
+ * The line keeps the shape every other recall lane renders - `- #<id> (<category>): <content>` - so
+ * the Host's observation parser reads it, and the direction rides INSIDE the line. A memory that would
+ * spend the budget is cut with an ellipsis rather than dropped: the id and the category are what an
+ * audit greps, and a named memory is one she can go and read in full.
+ * </p>
+ */
+function buildReunionRecallBlock(memory: { id: number; category: string; content: string }): string {
+	const head = `- #${memory.id} (${memory.category}): `;
+	const budget =
+		REUNION_MAX_CHARS -
+		SCENE_CUE_RECALL_OPEN.length -
+		SCENE_CUE_RECALL_CLOSE.length -
+		REUNION_RECALL_DIRECTION.length;
+	const room = Math.max(0, budget - head.length);
+	const content = memory.content.replace(/\s+/gu, " ").trim();
+	const text = content.length <= room ? content : `${content.slice(0, Math.max(0, room - 1))}…`;
+	return `${SCENE_CUE_RECALL_OPEN}${head}${text}${REUNION_RECALL_DIRECTION}${SCENE_CUE_RECALL_CLOSE}`;
+}
+
+// --- end reunion greeting -----------------------------------------------------------------------------------------
 
 function appendPayloadAtUserMessageTail(message: UserMessage, payload: string): boolean {
 	if (payload.length === 0) return false;
@@ -735,6 +912,9 @@ export async function runAutoSearchHintForPi(args: {
 	if (found === null) return messages;
 
 	const { message: userMsg, messageId: userMsgId } = found;
+	// THE SESSION'S FIRST TURN, as the context pass can see it: one user message and nothing after it.
+	// A greeting on a later turn belongs to an ongoing conversation, and a reunion is the meeting.
+	const hasPriorDecision = getAutoSearchHintDecisions(db, sessionId).length > 0;
 	await wait(
 		coalesceAutoSearchTurn(
 			db,
@@ -863,49 +1043,102 @@ export async function runAutoSearchHintForPi(args: {
 							rawText: rawPartsText,
 							visibleMemoryIds: options.visibleMemoryIds,
 						});
-						if (scene.kind === "skipped") {
-							// THE GATE IS OBSERVABLE TOO: one emission per evaluated turn, with `fragments: 0` and the reason the
-							// lane stopped. A trace that only records successes cannot tell a habit that does not exist from a gate
-							// that stopped a wake.
-							emitMemoryRecallObservation(sessionId, {
-								messageId: userMsgId,
-								mode: "scene_cues",
-								text: "",
-								skipReason: scene.reason,
-							});
-							await writeNoHintAndReconcile(SCENE_CUE_NO_HINT_REASONS[scene.reason]);
+						if (scene.kind === "recall") {
+							args.passGuard?.assert();
+							const outcome = persistAutoSearchDecision(
+								db,
+								sessionId,
+								{
+									messageId: userMsgId,
+									decision: "hint",
+									text: scene.payload,
+								},
+								startedAt,
+							);
+							args.passGuard?.assert();
+							if (outcome === null) {
+								void persistAutoSearchSkip(db, sessionId, userMsgId);
+								return messages;
+							}
+							if (!outcome.ok) return messages;
+							if (outcome.decision.decision === "hint") {
+								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+									emitMemoryRecallObservation(sessionId, {
+										messageId: userMsgId,
+										mode: "scene_cues",
+										text: outcome.decision.text,
+									});
+								}
+							}
+							sessionLog(
+								sessionId,
+								`auto-search: attached scene-cue recall to ${userMsgId} (${scene.memories} memories)`,
+							);
 							return messages;
 						}
-						args.passGuard?.assert();
-						const outcome = persistAutoSearchDecision(
+						// THE SCENE HAD NOTHING TO SAY, which is the one opening a reunion may use: a first-turn greeting
+						// with no topic in it may bring out ONE line about the two of them, once per session.
+						const reunion = composeReunionGreetingRecall({
 							db,
 							sessionId,
-							{
-								messageId: userMsgId,
-								decision: "hint",
-								text: scene.payload,
-							},
-							startedAt,
-						);
-						args.passGuard?.assert();
-						if (outcome === null) {
-							void persistAutoSearchSkip(db, sessionId, userMsgId);
+							projectPath: options.projectPath,
+							intentText,
+							hasPriorDecision,
+							visibleMemoryIds: options.visibleMemoryIds,
+						});
+						if (reunion.kind === "recall") {
+							args.passGuard?.assert();
+							const outcome = persistAutoSearchDecision(
+								db,
+								sessionId,
+								{
+									messageId: userMsgId,
+									decision: "hint",
+									text: reunion.payload,
+								},
+								startedAt,
+							);
+							args.passGuard?.assert();
+							if (outcome === null) {
+								void persistAutoSearchSkip(db, sessionId, userMsgId);
+								return messages;
+							}
+							if (!outcome.ok) return messages;
+							if (outcome.decision.decision === "hint") {
+								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+									emitMemoryRecallObservation(sessionId, {
+										messageId: userMsgId,
+										mode: "reunion_greeting",
+										text: outcome.decision.text,
+									});
+								}
+							}
+							sessionLog(
+								sessionId,
+								`auto-search: attached reunion-greeting recall to ${userMsgId}`,
+							);
 							return messages;
 						}
-						if (!outcome.ok) return messages;
-						if (outcome.decision.decision === "hint") {
-							if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
-								emitMemoryRecallObservation(sessionId, {
-									messageId: userMsgId,
-									mode: "scene_cues",
-									text: outcome.decision.text,
-								});
-							}
+						if (reunion.reason !== "not_a_greeting" && reunion.reason !== "not_first_turn") {
+							// The lane was eligible and still said nothing: name the gate so the silence does not read
+							// as "there is nothing to remember".
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								mode: "reunion_greeting",
+								text: "",
+								skipReason: reunion.reason,
+							});
 						}
-						sessionLog(
-							sessionId,
-							`auto-search: attached scene-cue recall to ${userMsgId} (${scene.memories} memories)`,
-						);
+						// THE GATE IS OBSERVABLE TOO: one emission per evaluated turn, with `fragments: 0` and the reason the
+						// lane stopped. A trace that only records successes cannot tell a habit that does not exist from a gate
+						// that stopped a wake.
+						emitMemoryRecallObservation(sessionId, {
+							messageId: userMsgId,
+							mode: "scene_cues",
+							text: "",
+							skipReason: scene.reason,
+						});
+						await writeNoHintAndReconcile(SCENE_CUE_NO_HINT_REASONS[scene.reason]);
 						return messages;
 					}
 					const memoryHits = searchMemoriesFTS(
@@ -1138,7 +1371,9 @@ export async function runAutoSearchHintForPi(args: {
 								// scene recall indistinguishable in the trace from a spoken one.
 								mode: decision.text.includes(SCENE_CUE_BEHAVIOUR_DIRECTION)
 									? "scene_cues"
-									: "ongoing_fts5",
+									: decision.text.includes(REUNION_RECALL_DIRECTION)
+										? "reunion_greeting"
+										: "ongoing_fts5",
 								text: decision.text,
 							});
 						}

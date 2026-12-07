@@ -66,10 +66,15 @@ export async function registerTools(
             ? {
                   ...createCtxMemoryTools({
                       ...project,
+                      // The curate window the dreamer's ctx_memory calls are scoped to is
+                      // this domain's taxonomy; without it a companion curate run would
+                      // see an empty active scope and the tool would refuse its own writes.
+                      memoryDomain: config.memory.domain,
                       ...(rustToolBackends ? { rustToolBackends } : {}),
                   }),
                   ...createCtxMemoryListTools({
                       ...project,
+                      memoryDomain: config.memory.domain,
                       ...(rustToolBackends ? { rustToolBackends } : {}),
                   }),
               }

@@ -1,6 +1,7 @@
 import { DREAM_TASK_PROMOTION_DEFAULTS } from "../../../config/schema/magic-context";
 import type { Database, Statement } from "../../../shared/sqlite";
 import { isKnownAutocommit } from "../../../shared/sqlite-helpers";
+import type { MemoryDomain } from "../memory/domain";
 import { hasMemoryClassifiedAtColumn } from "../memory/storage-memory";
 import { hasMuralCueColumns } from "../mural/storage-mural-cues";
 import {
@@ -413,7 +414,12 @@ export function getDreamTaskBacklog(
     db: Database,
     projectPath: string,
     task: DreamTaskName,
-    options: { lastRunAt?: number | null; retrospectiveWatermarkMs?: number | null } = {},
+    options: {
+        lastRunAt?: number | null;
+        retrospectiveWatermarkMs?: number | null;
+        /** The active memory domain: `curate`'s rotation pool is that domain's taxonomy. */
+        memoryDomain?: MemoryDomain;
+    } = {},
 ): DreamTaskBacklog {
     switch (task) {
         case "map-memories": {
@@ -451,7 +457,12 @@ export function getDreamTaskBacklog(
                         AND (expires_at IS NULL OR expires_at > ?)`,
                 )
                 .all(projectPath, Date.now());
-            const scope = peekCurateCategoryScope(db, projectPath, categories);
+            const scope = peekCurateCategoryScope(
+                db,
+                projectPath,
+                categories,
+                options.memoryDomain ?? "coding-project",
+            );
             const total = scope?.memories.length ?? 0;
             return scope
                 ? { pending: total, total, category: scope.category }
@@ -534,7 +545,11 @@ export function getDreamTaskBacklogs(
     db: Database,
     projectPath: string,
     tasks: readonly DreamTaskName[] = CANONICAL_DREAM_TASKS,
-    options: { lastRunAt?: number | null; retrospectiveWatermarkMs?: number | null } = {},
+    options: {
+        lastRunAt?: number | null;
+        retrospectiveWatermarkMs?: number | null;
+        memoryDomain?: MemoryDomain;
+    } = {},
 ): DreamTaskBacklogMap {
     if (tasks.length === 0) return {};
     if (!isKnownAutocommit(db)) {
@@ -583,6 +598,7 @@ export function getDreamTaskBacklogs(
         tasks,
         optionKey(options.lastRunAt),
         optionKey(options.retrospectiveWatermarkMs),
+        options.memoryDomain ?? "coding-project",
     ]);
     const cached = eligible ? cache.entries.get(key) : undefined;
     if (cached) return structuredClone(cached);

@@ -30,6 +30,7 @@ import {
     type Memory,
     setMemoryClassification,
 } from "../memory";
+import type { MemoryDomain } from "../memory/domain";
 import type { SubagentInvocationStatus } from "../storage-subagent-invocations";
 import {
     failedInvocationStatus,
@@ -38,9 +39,9 @@ import {
 } from "../subagent-token-capture";
 import {
     buildClassifyPrompt,
-    CLASSIFY_SYSTEM_PROMPT,
     type ClassifyAnchorMemory,
     type ClassifyPromptMemory,
+    classifySystemPromptForDomain,
     parseClassifyManifest,
     validateClassifyManifest,
 } from "./classify-prompt";
@@ -132,6 +133,8 @@ export interface ClassifyArgs {
     leaseKey: string;
     deadline: number;
     leaseAcquisition?: LeaseAcquisition;
+    /** The active memory domain: it selects the importance scale this pool is scored on. */
+    memoryDomain?: MemoryDomain;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
     language?: string;
@@ -325,6 +328,7 @@ async function classifyOneChunk(
     try {
         const prompt = buildClassifyPrompt({
             projectPath: args.projectIdentity,
+            memoryDomain: args.memoryDomain ?? "coding-project",
             memories: chunk.map(toPromptMemory),
             anchors,
         });
@@ -456,7 +460,10 @@ async function classifyOneChunk(
         }
 
         const run = await runOnHostCarrier(
-            withContentLanguageDirective(CLASSIFY_SYSTEM_PROMPT, args.language),
+            withContentLanguageDirective(
+                classifySystemPromptForDomain(args.memoryDomain ?? "coding-project"),
+                args.language,
+            ),
         );
 
         recordInvocation(args, startedAt, {
@@ -518,6 +525,7 @@ async function runClassifyThroughModule(
 ): Promise<{ classified: number; changed: number; accounting: ModuleClassifyAccounting }> {
     const prompt = buildClassifyPrompt({
         projectPath: args.projectIdentity,
+        memoryDomain: args.memoryDomain ?? "coding-project",
         memories: chunk.map(toPromptMemory),
         anchors,
     });

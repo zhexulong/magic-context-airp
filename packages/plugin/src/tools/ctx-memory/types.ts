@@ -54,6 +54,8 @@ export interface CtxMemoryToolDeps {
      * directory's project.
      */
     resolveProjectPath: (directory: string) => string | undefined;
+    /** The active memory domain: it decides which categories a curate window may touch. */
+    memoryDomain?: import("../../features/magic-context/memory/domain").MemoryDomain;
     memoryEnabled?: boolean;
     embeddingEnabled?: boolean;
     allowedActions?: CtxMemoryAction[];

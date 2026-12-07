@@ -17,7 +17,7 @@
  *    package runtime is ESM (`bun build`), and consumers using NodeNext
  *    resolution need `.js` to find the emitted declarations.
  */
-import { readdir, rename, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdir, readdir, rename, readFile, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -50,6 +50,11 @@ if (await statIsDir(PLUGIN_SRC)) {
     if (!file.endsWith(".d.ts")) continue;
     const rel = path.relative(PLUGIN_SRC, file);
     const dest = path.join(DIST, rel);
+    // A CLEAN dist HAS NO FLATTENED DIRECTORIES YET. `rename` does not create the destination's
+    // parent, so a build over a deleted `dist` failed at the first nested declaration
+    // (`dist/commands/ctx-embed.d.ts`) and left the package with bundles but no declarations. A
+    // warm tree hid it because earlier builds had already created every directory.
+    await mkdir(path.dirname(dest), { recursive: true });
     await rename(file, dest);
     moved += 1;
   }

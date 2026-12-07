@@ -55,7 +55,7 @@ export type MemoryRecallObservation = Readonly<{
 	schema: typeof MEMORY_RECALL_OBSERVATION_SCHEMA;
 	sessionId: string;
 	messageId: string;
-	mode: "ongoing_fts5" | "unified_hint" | "scene_cues";
+	mode: "ongoing_fts5" | "unified_hint" | "scene_cues" | "reunion_greeting";
 	memoryIds: readonly number[];
 	categories: readonly string[];
 	fragments: number;
@@ -273,7 +273,7 @@ export function emitMemoryRecallObservation(
 	sessionId: string,
 	input: Readonly<{
 		messageId: string;
-		mode: "ongoing_fts5" | "unified_hint" | "scene_cues";
+		mode: "ongoing_fts5" | "unified_hint" | "scene_cues" | "reunion_greeting";
 		text: string;
 		skipReason?: string;
 	}>,

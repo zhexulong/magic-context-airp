@@ -5,11 +5,12 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
 import { getMemoriesByProject, insertMemory } from "../memory";
+import { isOngoingInteractionDurableFactAdmissible } from "../memory/ongoing-interaction-admission";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
-import { parseReflectLearnings } from "./reflect";
+import { parseReflectLearnings, readReflectWindow } from "./reflect";
 import { createDreamTaskExecutor } from "./task-executor";
-import { REFLECT_SYSTEM_PROMPT } from "./task-prompts";
+import { buildReflectPrompt, REFLECT_SYSTEM_PROMPT } from "./task-prompts";
 import { leaseKeyFor } from "./task-registry";
 
 let db: Database | null = null;
@@ -155,6 +156,15 @@ describe("reflection prompt", () => {
         expect(REFLECT_SYSTEM_PROMPT).toContain("stay episodic");
         // An empty answer is a legitimate answer, not a failure.
         expect(REFLECT_SYSTEM_PROMPT).toContain("An empty answer is a valid answer");
+        // A standing thing a moment left behind outlives the moment: a name, a song, a ritual,
+        // a treasured object. Without this the reflection keeps the activity and drops the fact.
+        expect(REFLECT_SYSTEM_PROMPT).toContain("What a moment ESTABLISHED is not the moment");
+        expect(REFLECT_SYSTEM_PROMPT).toContain("A name the two of you agreed on");
+        // And a story installed by one joke never becomes her world or identity.
+        expect(REFLECT_SYSTEM_PROMPT).toContain(
+            "A single joke, provocation, or lore dump from another world never becomes your own world",
+        );
+        expect(REFLECT_SYSTEM_PROMPT).toContain("It is never your origin");
     });
 });
 
@@ -237,7 +247,9 @@ describe("createDreamTaskExecutor — reflect", () => {
         };
 
         // 1) Pure mechanical receipt turns with 0 compartments -> skipped without calling LLM.
-        db = seedShortSession("<world-state>Day 1</world-state>\n<execution-result>settled</execution-result>");
+        db = seedShortSession(
+            "<world-state>Day 1</world-state>\n<execution-result>settled</execution-result>",
+        );
         const skippedPrompts: string[] = [];
         const skippedExecutor = createDreamTaskExecutor({
             client: reflectClient("<learnings></learnings>", skippedPrompts) as never,
@@ -247,14 +259,21 @@ describe("createDreamTaskExecutor — reflect", () => {
         });
         const skippedOutcome = await skippedExecutor(
             { task: "reflect", schedule: "", timeoutMinutes: 20 },
-            { db, projectIdentity: PROJECT, holderId: "reflect-holder", leaseKey: leaseKeyFor("reflect", PROJECT) },
+            {
+                db,
+                projectIdentity: PROJECT,
+                holderId: "reflect-holder",
+                leaseKey: leaseKeyFor("reflect", PROJECT),
+            },
         );
         expect(skippedOutcome.status).toBe("completed");
         expect(skippedPrompts).toHaveLength(0);
         closeQuietly(db);
 
         // 2) Meaningful player dialogue with 0 compartments -> reflects and saves memory.
-        db = seedShortSession("<world-state>Day 1</world-state>\n今天晚上记得提醒我把金星防风草留给社区中心。");
+        db = seedShortSession(
+            "<world-state>Day 1</world-state>\n今天晚上记得提醒我把金星防风草留给社区中心。",
+        );
         const activePrompts: string[] = [];
         const activeExecutor = createDreamTaskExecutor({
             client: reflectClient(
@@ -267,10 +286,248 @@ describe("createDreamTaskExecutor — reflect", () => {
         });
         const activeOutcome = await activeExecutor(
             { task: "reflect", schedule: "", timeoutMinutes: 20 },
-            { db, projectIdentity: PROJECT, holderId: "reflect-holder", leaseKey: leaseKeyFor("reflect", PROJECT) },
+            {
+                db,
+                projectIdentity: PROJECT,
+                holderId: "reflect-holder",
+                leaseKey: leaseKeyFor("reflect", PROJECT),
+            },
         );
         expect(activeOutcome.status).toBe("completed");
         expect(activePrompts).toHaveLength(1);
-        expect(getMemoriesByProject(db, PROJECT).some((m) => m.content.includes("金星防风草"))).toBe(true);
+        expect(
+            getMemoriesByProject(db, PROJECT).some((m) => m.content.includes("金星防风草")),
+        ).toBe(true);
+    });
+
+    test("falls back to tags + source_contents when compartments and message_history_fts are both empty", async () => {
+        const database = freshDb();
+        db = database;
+        insertMemory(database, {
+            projectPath: PROJECT,
+            category: "SEMANTIC_MEMORY",
+            content: "Existing baseline anchor.",
+        });
+        database
+            .prepare(
+                `INSERT INTO session_meta (session_id, last_response_time, cached_m0_project_identity)
+                 VALUES (?, ?, ?)`,
+            )
+            .run("short-source-ses", Date.now(), PROJECT);
+        const tagResult = database
+            .prepare(
+                `INSERT INTO tags (session_id, message_id, type, status, tag_number, harness, entry_fingerprint)
+                 VALUES (?, ?, 'message', 'active', 1, 'pi', ?)`,
+            )
+            .run(
+                "short-source-ses",
+                "m1:p0",
+                JSON.stringify([null, Date.now(), "user", null, "hash1"]),
+            );
+        database
+            .prepare(
+                `INSERT INTO source_contents (tag_id, session_id, content, created_at, harness)
+                 VALUES (?, ?, ?, ?, 'pi')`,
+            )
+            .run(
+                Number(tagResult.lastInsertRowid),
+                "short-source-ses",
+                "玩家「MockPlayer」在游戏聊天里对你说：以后园子里草莓熟了别往出货箱扔，我都留着塞小桶酿果酒。\n<world-state>Day 5</world-state>",
+                Date.now(),
+            );
+
+        const prompts: string[] = [];
+        const executor = createDreamTaskExecutor({
+            client: reflectClient(
+                `<learnings><learning route="memory" category="SEMANTIC_MEMORY">以后园子里草莓熟了别往出货箱扔，留着塞小桶酿果酒。</learning></learnings>`,
+                prompts,
+            ) as never,
+            sessionDirectory: PROJECT,
+            openOpenCodeDb: () => null,
+            memoryDomain: "ongoing-interaction",
+        });
+        const outcome = await executor(
+            { task: "reflect", schedule: "", timeoutMinutes: 20 },
+            {
+                db: database,
+                projectIdentity: PROJECT,
+                holderId: "reflect-holder",
+                leaseKey: leaseKeyFor("reflect", PROJECT),
+            },
+        );
+        expect(outcome.status).toBe("completed");
+        expect(prompts).toHaveLength(1);
+        expect(
+            getMemoriesByProject(database, PROJECT).some((m) => m.content.includes("草莓")),
+        ).toBe(true);
+    });
+
+    test("short-session fallback strips mechanical XML blocks, drops pure telemetry turns, and separates dialogue from already-kept memories", () => {
+        const database = freshDb();
+        db = database;
+        database
+            .prepare(
+                `INSERT INTO session_meta (session_id, last_response_time, cached_m0_project_identity)
+                 VALUES (?, ?, ?)`,
+            )
+            .run("short-clean-ses", Date.now(), PROJECT);
+        const rows: Array<[string, string, string]> = [
+            [
+                "1",
+                "user",
+                "玩家「MockPlayer」对你说：以后园子里草莓熟了留着进小桶酿果酒。\n<world-state>\n世界（revision 0）\n可锄的地 (45,9) 泥地",
+            ],
+            ["2", "assistant", "草莓那事我记着了，全留着进小桶。"],
+            ["3", "user", "<world-state>\n世界（revision 5）\n08:40 农舍\n</world-state>"],
+            ["4", "user", "<world-facts>\n- 06:00 又过了一个时辰\n</world-facts>"],
+        ];
+        for (const [ord, role, content] of rows) {
+            database
+                .prepare(
+                    `INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
+                     VALUES (?, ?, ?, ?, ?)`,
+                )
+                .run("short-clean-ses", ord, `m${ord}`, role, content);
+        }
+
+        const windowRows = readReflectWindow(database, PROJECT, 0);
+        expect(windowRows).toHaveLength(2);
+        expect(windowRows[0].content).toStartWith("you: ");
+        expect(windowRows[0].content).toContain("草莓");
+        expect(windowRows[0].content).not.toContain("<world-state>");
+        expect(windowRows[0].content).not.toContain("可锄的地");
+        expect(windowRows[1].content).toStartWith("I: ");
+
+        const prompt = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: windowRows,
+        });
+        expect(prompt).toContain("### What you already keep\n(nothing kept yet)");
+        expect(prompt).toContain("### Recent conversation (not yet saved to memory)");
+        expect(prompt).toContain("same language as the conversation");
+        expect(prompt).toContain("without quotation marks");
+        expect(prompt).not.toContain("<world-state>");
+        expect(prompt).not.toContain("<world-facts>");
+        expect(prompt).not.toContain("user:");
+        expect(prompt).not.toContain("assistant:");
+    });
+});
+
+describe("reflection refuses a story installed by one joke", () => {
+    test("a cross-story worldview never becomes a durable companion memory", async () => {
+        const {
+            outcome,
+            prompts,
+            db: database,
+        } = await runReflect({
+            answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">你告诉我提瓦特四影统治着这个世界。</learning>
+                <learning route="memory" category="SEMANTIC_MEMORY">You call me 阿星, and only on rainy days.</learning>
+            </learnings>`,
+        });
+        expect(outcome.status).toBe("completed");
+        // THE GATE IS NOT THE PROMPT: the reflection is asked for standing facts, so it would
+        // happily report the joke too. What keeps it out of `memories` is the same cross-story
+        // refusal the historian's promotion path asks.
+        expect(
+            getMemoriesByProject(database, PROJECT)
+                .map((memory) => memory.content)
+                .sort(),
+        ).toEqual([
+            "You call me 阿星, and only on rainy days.",
+            "You told me you like keeping the long way round when it rains.",
+        ]);
+        // And the prompt still asked for the standing things rather than the activity.
+        expect(prompts[0]).toContain("nickname you agreed on");
+    });
+
+    test("the standing anchors a night's conversation left behind are written", async () => {
+        const { outcome, db: database } = await runReflect({
+            answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">You taught me the first line of 虫儿飞, and we agreed that song is ours.</learning>
+                <learning route="memory" category="INTERACTION_EPISODE">We agreed to open the cellar rooms another day.</learning>
+            </learnings>`,
+        });
+        expect(outcome.status).toBe("completed");
+        expect(
+            getMemoriesByProject(database, PROJECT)
+                .map((memory) => [memory.category, memory.content])
+                .filter(
+                    ([, content]) =>
+                        content !==
+                        "You told me you like keeping the long way round when it rains.",
+                )
+                .sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
+        ).toEqual([
+            ["INTERACTION_EPISODE", "We agreed to open the cellar rooms another day."],
+            [
+                "SEMANTIC_MEMORY",
+                "You taught me the first line of 虫儿飞, and we agreed that song is ours.",
+            ],
+        ]);
+    });
+});
+
+describe("a companion standing fact is born in the protect band, whichever door wrote it", () => {
+    // MEASURED multiplayer-loop-fb8f84d9 (2026-12-07): this run wrote its only SEMANTIC_MEMORY through the reflect
+    // window, so the row carried the store's unspecified default of 50 and the reunion lane answered no_anchor on the
+    // very morning the night had produced it. Both doors now ask one authority: durableFactImportanceForDomain.
+    const ANCHOR_LINE = "你叫我阿星，只有下雨天这么叫。";
+    const CODING_LINE = "The host composes the runtime from one manifest.";
+
+    test("reflection writes a companion semantic memory at the protect floor", async () => {
+        const { outcome, db: database } = await runReflect({
+            answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">${ANCHOR_LINE}</learning>
+            </learnings>`,
+        });
+        expect(outcome.status).toBe("completed");
+        const written = getMemoriesByProject(database, PROJECT).find(
+            (memory) => memory.content === ANCHOR_LINE,
+        );
+        expect(written?.importance).toBe(75);
+    });
+
+    test("reflection keeps the coding default for a coding-domain row", async () => {
+        const { outcome, db: database } = await runReflect({
+            answer: `<learnings>
+                <learning route="memory" category="ARCHITECTURE">${CODING_LINE}</learning>
+            </learnings>`,
+            memoryDomain: "coding-project",
+        });
+        expect(outcome.status).toBe("completed");
+        const written = getMemoriesByProject(database, PROJECT).find(
+            (memory) => memory.content === CODING_LINE,
+        );
+        expect(written?.importance).toBe(50);
+    });
+});
+
+describe("reflection's door does not share the historian allow-list", () => {
+    // THE SECOND DOOR IS THE POINT. The historian's promotion path asks a bounded allow-list of
+    // standing-fact shapes; a nickname the model worded in a shape that list does not know is refused
+    // there (measured on the real provider probe, 2026-12-07). Reflection reads the conversation
+    // itself at session end and writes through `applyRetrospectiveLearnings`, which asks only the
+    // text and cross-story gates — so the anchor still lands, and the product does not depend on one
+    // phrasing list.
+    const anchorAdmissionRefuses = "我们之间那个只在雨天用的称呼，一直留着，没有变。";
+
+    test("the historian admission gate really does refuse that wording", () => {
+        expect(
+            isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", anchorAdmissionRefuses),
+        ).toBe(false);
+    });
+
+    test("reflection still writes it", async () => {
+        const { outcome, db: database } = await runReflect({
+            answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">${anchorAdmissionRefuses}</learning>
+            </learnings>`,
+        });
+        expect(outcome.status).toBe("completed");
+        expect(getMemoriesByProject(database, PROJECT).map((memory) => memory.content)).toContain(
+            anchorAdmissionRefuses,
+        );
     });
 });

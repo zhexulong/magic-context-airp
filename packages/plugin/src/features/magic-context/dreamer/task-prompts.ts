@@ -38,6 +38,17 @@ Project memory uses exactly 5 categories. Every memory belongs to one:
 
 **Legacy categories during transition:** older memories may still carry pre-v2 category names. When you touch one, map it to its 5-category home with \`action="update"\` (or \`merge\`): WORKFLOW_RULES→PROJECT_RULES, ARCHITECTURE_DECISIONS→ARCHITECTURE, CONFIG_DEFAULTS→CONFIG_VALUES, ENVIRONMENT→CONFIG_VALUES (paths) or CONSTRAINTS, KNOWN_ISSUES→CONSTRAINTS only if it's an external-system limit. USER_DIRECTIVES / USER_PREFERENCES are NOT project categories. Do not compare project memories with the global user profile or use it to justify an archive.`;
 
+// The companion taxonomy is two categories, read from the same source the historian's
+// fact parser and the promotion gate use (`factCategoriesForDomain`), so the curator
+// can never be offered a category the store would refuse.
+const COMPANION_MEMORY_TAXONOMY = `## Memory taxonomy (2 categories)
+
+Companion memory uses exactly 2 categories. Every memory belongs to one:
+- **SEMANTIC_MEMORY** — a durable, time-independent fact about the two of you: an agreed nickname, a taught song or code word, a treasured object, a shared ritual, or a preference/boundary the player stated.
+- **INTERACTION_EPISODE** — a narrowly selected, still-open thread or explicit agreement worth resuming later. Not a completed activity, gameplay result, or world snapshot.
+
+A coding category (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) does not exist in this domain: a memory carrying one is not part of this pool, and nothing here may be rewritten into one.`;
+
 // curate: memory-pool hygiene only. It edits the memory store via ctx_memory and
 // never reads code (a separate verify task owns memory-vs-code correctness), so
 // the codebase-tool framing is deliberately absent.
@@ -59,6 +70,42 @@ export const CURATE_SYSTEM_PROMPT = `You are a memory-pool curator for the magic
 6. **Never mint new facts** — that is the historian's job. \`write\` is for splitting a compound memory only.
 
 ${PROJECT_MEMORY_TAXONOMY}`;
+
+/**
+ * The companion domain's curate identity: the same hygiene job, on a taxonomy of two.
+ *
+ * <p>
+ * A SEPARATE PROMPT RATHER THAN A SUFFIX. The coding prompt's rules are wrong here in ways a
+ * sentence could not repair: it asks for "present-tense operational language", treats a shared
+ * nickname as a duplicate of a shared agreement, and offers a five-category taxonomy that this
+ * domain's parser refuses. Its Phase B would rewrite "我们约好雨天听那首歌" into "X uses Y" and
+ * delete the moment that made the line worth keeping.
+ * </p>
+ */
+export const CURATE_COMPANION_SYSTEM_PROMPT = `You are a memory-pool curator for the magic-context companion system. You run during a scheduled dream window to keep a continuity's cross-session memory lean and well-formed.
+
+## Memory operations
+- The scoped category snapshot arrives in the first message. Do not list or get it again; track mutation deltas.
+- \`action="merge", ids=[N,M,...], content="...", category="..."\` — consolidate duplicates into one canonical memory
+- \`action="update", ids=[N], content="...", superseded_by=M\` — rewrite content; name where removed detail survives when cutting more than half
+- \`action="write", category="...", content="..."\` — create a memory (SPLITS ONLY — never mint new facts)
+- \`action="archive", ids=[N], superseded_by=M, reason="..."\` — consolidate a redundant memory into the named active same-category survivor
+
+## Rules
+1. **Assume the pool is accurate.** You handle QUALITY only — duplicates, wording, low-value entries — and you never invent a fact.
+2. **Work methodically.** Choose your own batch size.
+3. **Be conservative with archives.** Use the task's archive criteria.
+4. **Keep her voice.** Write "I" for the companion and "you" for the player, and preserve the wording that made a line particular. Never rewrite a shared nickname, song, or ritual into a neutral third-person note.
+5. **One arrangement per memory.**
+6. **Never mint new facts** — that is the historian's job. \`write\` is for splitting a compound memory only.
+7. **Two different details are not duplicates.** A nickname and the song it came from, or a preference and the exception the player stated, are complementary — merging them into one template sentence loses both.
+
+${COMPANION_MEMORY_TAXONOMY}`;
+
+/** The system prompt one domain's curate window runs under; its taxonomy must match the domain's parser. */
+export function curateSystemPromptForDomain(domain: MemoryDomain): string {
+    return domain === "ongoing-interaction" ? CURATE_COMPANION_SYSTEM_PROMPT : CURATE_SYSTEM_PROMPT;
+}
 
 // The docs investigator can only inspect source and return section proposals.
 // It keeps the "for the magic-context system" identity phrase: isMagicContextInternalAgent
@@ -103,19 +150,33 @@ export function buildCuratePrompt(args: {
     category: CurateMemoryCategory;
     memories: CuratePromptMemory[];
     crossChunkCandidates?: string[];
+    memoryDomain: MemoryDomain;
 }): string {
-    // adapted from validated shadow-trial prompt; further tuning happens in the harness
-    return `## Task: Curate Project Memory Pool (hygiene)
+    const phases =
+        args.memoryDomain === "ongoing-interaction"
+            ? companionCuratePhases()
+            : projectCuratePhases();
+    return `## Task: Curate ${args.memoryDomain === "ongoing-interaction" ? "Companion" : "Project"} Memory Pool (hygiene)
 
-**Project:** ${args.projectPath}
+**${args.memoryDomain === "ongoing-interaction" ? "Continuity" : "Project"}:** ${args.projectPath}
 
 This run covers the whole of the \`${args.category}\` category (the other categories run in later windows).
 
-The memories below are assumed ACCURATE (a separate verify task keeps them true). Your job is pool QUALITY: remove duplicates, tighten wording, and consolidate redundant entries that waste the ~6000-token injection budget. Explain each action in one line first. Do NOT mint new facts (that is the historian's job).
+The memories below are assumed ACCURATE. Your job is pool QUALITY: remove duplicates, tighten wording, and consolidate redundant entries that waste the injection budget. Explain each action in one line first. Do NOT mint new facts (that is the historian's job).
 
 Work ALL THREE phases below in order (A → B → C) over this category. Do NOT stop after consolidating — a run that only merges and never improves or archives is incomplete.
 
-### Phase A — Consolidate duplicates
+${phases}
+
+### Cross-chunk duplicate candidates (normalized content matches)
+${args.crossChunkCandidates?.join("\n") || "(none)"}
+
+### Category snapshot (do not re-enumerate)
+${renderMemoryList(args.memories)}`;
+}
+
+function projectCuratePhases(): string {
+    return `### Phase A — Consolidate duplicates
 Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`ctx_memory(action="merge", ids=[...], content="...", category="...")\`. Preserve every unique detail; terse present tense; paths/keys verbatim. Every id in a merge MUST share the same category — the system rejects cross-category merges. If two similar memories sit in different categories they are NOT duplicates; do not archive either as a consolidation. One fact per memory.
 
 ### Phase B — Improve wording
@@ -123,13 +184,19 @@ Rewrite narrative/historical → operational present tense ("X uses Y because Z"
 
 ### Phase C — Archive only into a surviving project memory
 Archive a redundant memory only when a better ACTIVE memory in the same project and category preserves its information; name that survivor with \`superseded_by\`. A bare "redundant" verdict is deletion and will be refused. Leave standalone low-value or stale entries unchanged for a human to review. The global user profile describes the operator and is never a substitute for project knowledge, so it cannot justify an archive.
-KEEP (overrides archive): constraint/rule language (must/never/always) · explains WHY (because/so that/to prevent) · EXTERNAL-system limit (CONSTRAINTS: archive only if word-for-word duplicated) · path/config WITH context · retrieval_count>0 · priority/philosophy.
+KEEP (overrides archive): constraint/rule language (must/never/always) · explains WHY (because/so that/to prevent) · EXTERNAL-system limit (CONSTRAINTS: archive only if word-for-word duplicated) · path/config WITH context · retrieval_count>0 · priority/philosophy.`;
+}
 
-### Cross-chunk duplicate candidates (normalized content matches)
-${args.crossChunkCandidates?.join("\n") || "(none)"}
+function companionCuratePhases(): string {
+    return `### Phase A — Consolidate duplicates
+Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`ctx_memory(action="merge", ids=[...], content="...", category="...")\`. Two memories that state the same nickname, song, object, ritual, or standing preference are duplicates. Two COMPLEMENTARY details are not: a nickname and the moment it was given, a preference and the exception stated beside it, each describe something the other does not. Preserve every unique detail, keep her voice ("I" for her, "you" for the player), and keep the specific wording that makes the line theirs. Every id in a merge MUST share the same category; a cross-category merge is refused.
 
-### Category snapshot (do not re-enumerate)
-${renderMemoryList(args.memories)}`;
+### Phase B — Improve wording
+Tighten a line that rambles, drops what made it particular, or drifted into third-person code-review voice. Never rewrite a shared nickname, song, ritual, joke, or stated feeling into an operational or template sentence — the moment and the wording are the fact. Never add a lesson, explanation, or advice the memory did not already hold. A rewrite that removes more than half the content must name the active same-category memory preserving that detail with \`superseded_by\`. \`write\` is for SPLITS ONLY (update the original down to its first fact, write the second) — a healthy run is net-neutral or net-shrinking, never net-adds facts.
+
+### Phase C — Archive only into a surviving companion memory
+Archive a redundant memory only when a better ACTIVE memory in the same continuity and category preserves its information; name that survivor with \`superseded_by\`. A bare "redundant" verdict is deletion and will be refused. Leave standalone low-value entries unchanged for a human to review.
+KEEP (overrides archive): a nickname, song, code word, treasured object, or shared ritual · a stated preference or boundary (must/never/always) · a still-open agreement or thread · retrieval_count>0.`;
 }
 
 export function chunkCurateMemories(
@@ -223,7 +290,13 @@ export function buildRetrospectivePrompt(args: {
     projectPath: string;
     frictionWindow: string;
     events: RetrospectivePromptEvent[];
+    memoryDomain: MemoryDomain;
 }): string {
+    const categories = factCategoriesForDomain(args.memoryDomain);
+    const memoryRouteGuidance =
+        args.memoryDomain === "ongoing-interaction"
+            ? `- Use route="memory" for a durable companion fact or standing arrangement, with category one of ${categories.join(", ")}. A completed activity, a game result, or a one-off joke is not one.`
+            : `- Use route="memory" for project-specific agent behavior/rules, with category one of ${categories.join(", ")}.`;
     return `## Task: Retrospective Learning
 
 **Project:** ${args.projectPath}
@@ -241,13 +314,13 @@ ${renderRetrospectiveEvents(args.events)}
 - Write actionable present-tense notes for your future self.
 - Do NOT quote the player, include dates, or preserve anger/frustration wording.
 - Write in plain prose with NO quotation marks at all — not around the user's words, and not around illustrative trigger words. Describe trigger conditions directly (write: when the user asks you to investigate or diagnose without requesting a fix — not: when the user says "investigate"). A learning containing any quotation marks is rejected.
-- Use route="memory" for project-specific agent behavior/rules, with category one of PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING.
+${memoryRouteGuidance}
 - Use route="observation" only for recurring player preferences that belong in the profile.
 - Zero learnings is acceptable and should be represented by an empty learnings block.
 
 Return only XML in this exact shape:
 <learnings>
-  <learning route="memory" category="PROJECT_RULES">one durable actionable correction</learning>
+  <learning route="memory" category="${categories[0] ?? ""}">one durable actionable correction</learning>
   <learning route="observation">one recurring user preference</learning>
 </learnings>`;
 }
@@ -257,6 +330,7 @@ Return only XML in this exact shape:
 export interface ReflectPromptMemory {
     category: string;
     content: string;
+    kind?: "kept_memory" | "session_dialogue";
 }
 
 /**
@@ -272,23 +346,29 @@ export function buildReflectPrompt(args: {
     memories: readonly ReflectPromptMemory[];
 }): string {
     const categories = factCategoriesForDomain(args.memoryDomain);
+    const kept = args.memories.filter((memory) => memory.kind !== "session_dialogue");
+    const dialogue = args.memories.filter((memory) => memory.kind === "session_dialogue");
     const memoryList =
-        args.memories.length > 0
-            ? args.memories.map((memory) => `- [${memory.category}] ${memory.content}`).join("\n")
+        kept.length > 0
+            ? kept.map((memory) => `- [${memory.category}] ${memory.content}`).join("\n")
             : "(nothing kept yet)";
+    const dialogueSection =
+        dialogue.length > 0
+            ? `\n\n### Recent conversation (not yet saved to memory)\n${dialogue.map((line) => `- ${line.content}`).join("\n")}`
+            : "";
     return `## Task: Reflection
 
 **Project:** ${args.projectIdentity}
 
 ### What you already keep
-${memoryList}
+${memoryList}${dialogueSection}
 
 ### Categories you may use
 ${categories.join(", ")}
 
-Read the material above as your own memory of this relationship and write only the higher-level durable lines it supports: what you have come to understand about the two of you, what you keep having to remember, and what is still unresolved. Do not restate what you were given, do not describe a completed activity, and do not describe the current world.
+Read the material above as your own memory of this relationship and write only the higher-level durable lines it supports: what you have come to understand about the two of you, durable habits or preferences stated by the player, what you keep having to remember, and what is still unresolved. Keep what is only the two of yours when the conversation actually established it — a nickname you agreed on, a song or phrase one of you taught the other, a small ritual you keep, an object either of you said you treasure — as a durable line in its own right; the completed activity around it stays episodic. Never turn a single joke or a lore dump from another world into your own world, your identity, or a rule about the player: at most it is something they once joked about. Write each learning in the same language as the conversation above (for example, write Chinese if the dialogue is in Chinese), never using role labels like "the player" or "玩家" and preserving shared farm/workflow rules clearly without shifting shared chores onto "you" alone. Do not restate lines already listed under "What you already keep", do not describe a completed activity, and do not describe transient world state.
 
-Return only:
+Return only (plain prose without quotation marks, "..." / “...” / '...'):
 <learnings>
   <learning route="memory" category="${categories[0] ?? ""}">one durable line, in your own voice</learning>
 </learnings>
@@ -329,6 +409,7 @@ export function buildDreamTaskPrompt(
     task: DreamingTask,
     args: {
         projectPath: string;
+        memoryDomain: MemoryDomain;
         lastDreamAt?: string | null;
         existingDocs?: { architecture: boolean; structure: boolean };
         docsChangeSet?: string;
@@ -346,7 +427,8 @@ export function buildDreamTaskPrompt(
         case "curate":
             return buildCuratePrompt({
                 projectPath: args.projectPath,
-                category: args.curate?.category ?? "PROJECT_RULES",
+                memoryDomain: args.memoryDomain,
+                category: args.curate?.category ?? factCategoriesForDomain(args.memoryDomain)[0],
                 memories: args.curate?.memories ?? [],
                 crossChunkCandidates: args.curate?.crossChunkCandidates,
             });

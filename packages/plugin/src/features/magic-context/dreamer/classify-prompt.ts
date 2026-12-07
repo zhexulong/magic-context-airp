@@ -11,6 +11,7 @@
  * 229 importances assigned, correct discrimination, 4/4 private controls held).
  */
 
+import type { MemoryDomain } from "../memory/domain";
 import {
     assertManifestCoversExactly,
     assertNoDuplicateManifestIds,
@@ -77,6 +78,54 @@ ${SCORING_GUIDANCE}
 
 ${OUTPUT_CONTRACT}`;
 
+/**
+ * The companion domain's importance scale: what a relationship forgets first, not what a
+ * repository loses.
+ *
+ * <p>
+ * A SEPARATE SCALE, NOT A FOOTNOTE ON THE CODING ONE. The coding guidance scores a fact by
+ * wrong code, wasted time and broken workflows — questions a nickname, a taught song or a
+ * stated boundary cannot answer, so the most load-bearing companion memories fell into the
+ * "ordinary working fact" band and were evicted first when the injection budget tightened.
+ * The protect band below is what keeps an agreed nickname, a shared ritual or a stated
+ * boundary in view across a night's gap.
+ * </p>
+ */
+const COMPANION_SCORING_GUIDANCE = `### How to score importance (1-100)
+Importance decides which memories survive when the injected memory block is over budget: high scores stay in context, low scores drop first. So the score is only useful if it **discriminates** — if most memories land in the same band, you have not classified them, you have just labelled them.
+
+Score by what would be lost if she forgot it:
+- **Would the two of them lose something only they share?** A nickname, a song or phrase one taught the other, a treasured object or place, a ritual they keep.
+- **Would forgetting it hurt the player?** A stated preference, a boundary, or something they said they care about.
+- **Is it still true next week, in a different session?**
+
+Protect band (**>=75**) — reserve it for the things that are only theirs, or that describe a limit she must never cross:
+- an agreed nickname, form of address, or way of calling each other;
+- a song, phrase, code word, joke or ritual one of them taught or agreed with the other;
+- an object, place, or shared habit either of them said they treasure;
+- an important emotional milestone the player stated or confirmed;
+- any stated preference or safety boundary: what she must never do, what the player never wants.
+
+Middle band (**40-65**) — ordinary context about how the two of them play together: a routine they fell into, a place they like, a way of working that is useful but not defining.
+
+Low band (**1-30**) — run-of-the-mill session trivia: what happened this afternoon, a completed chore, a transient mood, a passing observation. These are exactly what a decay window should drop first.
+
+One hard floor: a stated boundary or prohibition whose violation would hurt or betray the player scores at least **80**. Judge by consequence-of-forgetting, not by how casually it was said.
+
+### Scope
+- \`project\` — this continuity's own memory (the answer for almost every companion memory).
+- \`ecosystem\` and \`universe\` almost never apply here: they describe reach outside one continuity, which a relationship memory does not have.
+
+### Shareability
+Always set \`shareable="false"\`. These memories describe one player's relationship; surfacing them in another project's memory view would leak that player's life into an unrelated workspace. Nothing in this pool is project knowledge to hand to a teammate.`;
+
+/** The classify system prompt one domain's memories are scored under; its scale must match the domain. */
+export function classifySystemPromptForDomain(domain: MemoryDomain): string {
+    return domain === "ongoing-interaction"
+        ? `You are a memory classifier for the magic-context companion system. You classify companion memories by metadata only. You do NOT rewrite, merge, archive, verify, or create memories — you judge each memory from its own text.\n\n${COMPANION_SCORING_GUIDANCE}\n\n${OUTPUT_CONTRACT}`
+        : CLASSIFY_SYSTEM_PROMPT;
+}
+
 function renderPool(memories: ClassifyPromptMemory[]): string {
     return memories
         .map(
@@ -106,8 +155,10 @@ export function buildClassifyPrompt(args: {
     projectPath: string;
     memories: ClassifyPromptMemory[];
     anchors?: ClassifyAnchorMemory[];
+    memoryDomain: MemoryDomain;
 }): string {
-    return `## Task: Classify Project Memories
+    const subject = args.memoryDomain === "ongoing-interaction" ? "Companion" : "Project";
+    return `## Task: Classify ${subject} Memories
 
 **Project:** ${args.projectPath}
 

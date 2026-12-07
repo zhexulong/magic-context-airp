@@ -69,6 +69,7 @@ function makeMemoryDatabase(): Database {
       category TEXT NOT NULL,
       content TEXT NOT NULL,
       normalized_hash TEXT NOT NULL,
+      importance INTEGER,
       source_session_id TEXT,
       source_type TEXT DEFAULT 'historian',
       seen_count INTEGER DEFAULT 1,
@@ -592,7 +593,12 @@ describe("promotion", () => {
             // THE COUNT IS THE POINT: `paired-verify-24` promoted nothing out of three durable-looking facts and the store
             // could not say which gate refused them, so `facts_promoted: 0` was indistinguishable from "no fact was ever
             // a candidate". The durable half of that reading is this rejection census.
-            expect(result.factsRejected).toEqual({ category: 0, admission: 1, exclusion: 0, malformed: 0 });
+            expect(result.factsRejected).toEqual({
+                category: 0,
+                admission: 1,
+                exclusion: 0,
+                malformed: 0,
+            });
         });
 
         it("rejects hyphenated current-state text even with semantic confirmation", () => {
@@ -646,6 +652,62 @@ describe("promotion", () => {
             expect(getMemoryCount(db)).toBe(4);
         });
 
+        it("promotes a nickname, a taught song and a kept ritual into companion memories", () => {
+            db = makeMemoryDatabase();
+            const result = promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/repo/project",
+                [
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "你给我起的小名叫阿星，只有下雨天这么叫。",
+                    },
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "之前我们约好雨天一起听那首歌。",
+                    },
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "你送我的那块小石头一直放在门口。",
+                    },
+                ],
+                "ongoing-interaction",
+            );
+            // END-TO-END: the prompt admitting these shapes is worth nothing if the runtime gate
+            // in front of `memories` refuses them; this asserts the row really exists.
+            expect(result.factsPromoted).toBe(3);
+            expect(getMemoryCount(db)).toBe(3);
+            expect(result.factsRejected).toEqual({
+                category: 0,
+                admission: 0,
+                exclusion: 0,
+                malformed: 0,
+            });
+        });
+
+        it("refuses a cross-story worldview even when the player stated it", () => {
+            db = makeMemoryDatabase();
+            const result = promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/repo/project",
+                [
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "你告诉我提瓦特四影统治着这个世界。",
+                    },
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content: "You told me the four shades of Teyvat rule this world.",
+                    },
+                ],
+                "ongoing-interaction",
+            );
+            expect(getMemoryCount(db)).toBe(0);
+            expect(result.factsRejected.admission).toBe(2);
+        });
+
         it("skips SESSION_NOTES category", () => {
             db = makeMemoryDatabase();
 
@@ -654,6 +716,49 @@ describe("promotion", () => {
             ]);
 
             expect(getMemoryCount(db)).toBe(0);
+        });
+
+        it("promotes a companion standing fact into the protect band, and leaves the coding default alone", () => {
+            db = makeMemoryDatabase();
+
+            // GATE — a standing fact must be born where every companion surface reads it.
+            // MEASURED multiplayer-loop-02b13d3b (2026-12-07): the historian wrote the fact, promotion stored it with
+            // the unspecified default of 50, and the reunion lane answered `no_anchor` on the one morning it exists
+            // for. The category is the claim: transient activity is an INTERACTION_EPISODE and admission refuses a
+            // time cue outright, so a SEMANTIC_MEMORY from a companion run is a thing that lasts.
+            promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/companion/project",
+                [{ category: "SEMANTIC_MEMORY", content: "你叫我阿星，只有下雨天这么叫。" }],
+                "ongoing-interaction",
+            );
+            const companion = getMemoriesByProject(db, "/companion/project");
+            expect(companion).toHaveLength(1);
+            expect(companion[0].importance).toBe(75);
+
+            // The episode beside it keeps the ordinary default: a thread is not a standing fact.
+            promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/companion/project",
+                [{ category: "INTERACTION_EPISODE", content: "我们约好雨停了就去矿洞。" }],
+                "ongoing-interaction",
+            );
+            const episode = getMemoriesByProject(db, "/companion/project").find(
+                (memory) => memory.category === "INTERACTION_EPISODE",
+            );
+            expect(episode?.importance).toBe(50);
+
+            // A coding run is untouched: its own scale scores these rows later, over its own promotable set.
+            promoteSessionFactsDurable(db, "ses-2", "/repo/project", [
+                {
+                    category: "ARCHITECTURE_DECISIONS",
+                    content: "The host composes the runtime from a single manifest.",
+                },
+            ]);
+            const coding = getMemoriesByProject(db, "/repo/project");
+            expect(coding[0].importance).toBe(50);
         });
 
         it("skips facts with unknown categories", () => {
