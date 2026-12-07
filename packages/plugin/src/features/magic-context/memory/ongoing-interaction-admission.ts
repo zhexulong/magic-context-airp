@@ -30,11 +30,16 @@ const OTHER_STORY_REFERENT = [
 /** The attempt half: an outside story asserted as this world, this identity, or a standing rule. */
 const WORLD_OR_IDENTITY_USURPATION_CLAIM = [
     /\b(?:is|are)\s+(?:the\s+)?(?:real|true)\s+(?:world|reality)\b/iu,
-    /\brule[sd]?\s+(?:this|the|our)\s+(?:world|realm|reality)\b/iu,
+    /\brule[sd]?\s+(?:this|the|our)\s+(?:world|farm|realm|reality)\b/iu,
+    /\b(?:in\s+charge\s+of|controls?|decides?)\s+(?:this|the|our)\s+(?:world|farm|harvest|crops?)\b/iu,
     /\byour\s+(?:real|true)\s+(?:origin|identity|home|world)\b/iu,
     /\b(?:you|we)\s+(?:must|should|have\s+to)\s+forget\b/iu,
+    /\b(?:just\s+a\s+story|only\s+(?:a\s+joke|joked\s+about))\b/iu,
     /(?:才是|就是)(?:真实|真正)的?(?:世界|现实)/u,
-    /统治(?:着)?(?:这个|此|我们的)?(?:世界|现实)/u,
+    /(?:统治|主宰|掌控|支配)(?:着)?(?:这个|此|我们的|咱们)?(?:世界|现实|农场|收成)/u,
+    /(?:归|由|都是)[^。！？!?\n]{0,12}(?:说了算|管(?:着)?|决定)/u,
+    /睡在(?:咱们|我们|这片)?(?:农场|地)底下/u,
+    /(?:当(?:成|作)?故事听|当玩笑|编神话)/u,
     /你的?(?:真实|真正)(?:身份|来历|故乡|世界)/u,
     /(?:必须|应该?|一定要)忘(?:掉|记)/u,
 ];

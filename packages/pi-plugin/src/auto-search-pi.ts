@@ -567,7 +567,7 @@ const REUNION_MIN_IMPORTANCE = 75;
 /** The whole rendered block, tags included. */
 const REUNION_MAX_CHARS = 360;
 const REUNION_RECALL_DIRECTION =
-	"（轻声提起：只在这次碰面的开头顺口提一句，不必反复说，也不必问对方还记不记得）";
+	"（轻声提起：用你自己的日常口吻自然带一句，别照念记忆原文或拆成正反条件；只在这次碰面开头提这一次，不必反复说，也不必问对方还记不记得）";
 
 /**
  * How the reunion lane reads: the payload it may append, or the named reason it has none.
