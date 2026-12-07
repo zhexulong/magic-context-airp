@@ -4120,4 +4120,51 @@ describe("Pi dreamer prompt-token budget", () => {
 			});
 		expect(await run).toMatchObject({ ok: false, reason: "token_budget" });
 	});
+
+	it("resolves subagent-entry.js from both dist/ and nested subpath dirs like dist/dreamer/", async () => {
+		const fs = await import("node:fs");
+		const os = await import("node:os");
+		const path = await import("node:path");
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "mc-subpath-entry-"));
+		try {
+			const distDir = path.join(root, "dist");
+			const dreamerDir = path.join(distDir, "dreamer");
+			fs.mkdirSync(dreamerDir, { recursive: true });
+			const entry = path.join(distDir, "subagent-entry.js");
+			fs.writeFileSync(entry, "// stub\n", "utf8");
+			expect(__test.resolveSiblingEntryPath("subagent-entry.js", distDir)).toBe(entry);
+			expect(__test.resolveSiblingEntryPath("subagent-entry.js", dreamerDir)).toBe(entry);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("forwards declared project identity to the spawned Pi child env so curate sees the same partition", async () => {
+		const { getDeclaredProjectIdentity, setDeclaredProjectIdentity } = await import(
+			"@magic-context/core/shared/harness"
+		);
+		const prior = getDeclaredProjectIdentity();
+		try {
+			setDeclaredProjectIdentity(undefined);
+			const target = "gamebuddy:dir:0123456789ab:continuity:curate_c1";
+			setDeclaredProjectIdentity(target);
+			const { child, run, spawnImpl } = await started();
+			const childEnv = (spawnImpl.mock.calls[0]?.[2] as { env?: Record<string, string | undefined> })?.env;
+			expect(childEnv?.MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY).toBe(target);
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					usage: { input: 10 },
+					stopReason: "stop",
+					content: [{ type: "text", text: "ok" }],
+				},
+			});
+			child.emitClose();
+			await run;
+		} finally {
+			setDeclaredProjectIdentity(undefined);
+			if (prior !== undefined) setDeclaredProjectIdentity(prior);
+		}
+	});
 });

@@ -57,7 +57,10 @@ import { TOKEN_BUDGET_TOOL_REFUSAL } from "@magic-context/core/features/magic-co
 import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { openDatabase } from "@magic-context/core/features/magic-context/storage-db";
-import { setHarness } from "@magic-context/core/shared/harness";
+import {
+	adoptDeclaredProjectIdentityFromEnv,
+	setHarness,
+} from "@magic-context/core/shared/harness";
 import { log } from "@magic-context/core/shared/logger";
 import { setStoragePrivatePermissionEnforcement } from "@magic-context/core/shared/storage-permissions";
 import { loadPiConfig } from "./config";
@@ -97,6 +100,7 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async () => {
 		try {
+			adoptDeclaredProjectIdentityFromEnv();
 			// Load shared config before opening storage so a trusted-group deployment
 			// never has its externally managed permissions re-tightened by a child.
 			const directory = process.cwd();

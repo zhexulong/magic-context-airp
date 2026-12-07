@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 
 import {
     _resetHarnessForTesting,
+    adoptDeclaredProjectIdentityFromEnv,
     getDeclaredProjectIdentity,
+    MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY_ENV,
     setDeclaredProjectIdentity,
 } from "./harness.ts";
 
@@ -43,6 +45,18 @@ describe("setDeclaredProjectIdentity", () => {
         setDeclaredProjectIdentity("gamebuddy:same");
         setDeclaredProjectIdentity("gamebuddy:same");
         expect(getDeclaredProjectIdentity()).toBe("gamebuddy:same");
+        _resetHarnessForTesting();
+    });
+
+    test("adopts valid env declaration once and ignores absent env", () => {
+        _resetHarnessForTesting();
+        expect(adoptDeclaredProjectIdentityFromEnv({})).toBeUndefined();
+        expect(getDeclaredProjectIdentity()).toBeUndefined();
+        const target = "gamebuddy:dir:0123456789ab:continuity:c2";
+        expect(
+            adoptDeclaredProjectIdentityFromEnv({ [MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY_ENV]: target }),
+        ).toBe(target);
+        expect(getDeclaredProjectIdentity()).toBe(target);
         _resetHarnessForTesting();
     });
 });

@@ -156,12 +156,28 @@ export function setDeclaredProjectIdentity(value: string | undefined): void {
     writeDeclaredProjectIdentity(value);
 }
 
+export const MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY_ENV =
+    "MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY";
+
 /**
  * The host-declared identity, or undefined when this process did not declare one
  * (OpenCode and other repository-driven hosts keep the git heuristic).
  */
 export function getDeclaredProjectIdentity(): string | undefined {
     return readDeclaredProjectIdentity();
+}
+
+/**
+ * Restores a host-declared project identity forwarded to a spawned subagent child
+ * process so child tool calls operate on the same continuity partition.
+ */
+export function adoptDeclaredProjectIdentityFromEnv(
+    env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+    const raw = env[MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY_ENV];
+    if (typeof raw !== "string" || raw.length === 0) return getDeclaredProjectIdentity();
+    setDeclaredProjectIdentity(raw);
+    return getDeclaredProjectIdentity();
 }
 
 /** Reject anything that could break storage keys or produce an ambiguous value. */

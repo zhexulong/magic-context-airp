@@ -36,6 +36,10 @@ import {
 	resolveModelRefForOmp,
 	resolveModelRefForPi,
 } from "@magic-context/core/shared/harness-provider-map";
+import {
+	getDeclaredProjectIdentity,
+	MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY_ENV,
+} from "@magic-context/core/shared/harness";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { ResolvedModelEntry } from "@magic-context/core/shared/model-resolution";
 import { piHarnessKindFromExecutable } from "@magic-context/core/shared/pi-executable";
@@ -495,14 +499,19 @@ function describeSpawnFailure(
 }
 
 /** Resolve an optional child extension bundled beside the Pi plugin entry. */
-function resolveSiblingEntryPath(fileName: string): string | undefined {
+function resolveSiblingEntryPath(
+	fileName: string,
+	moduleDir: string = dirname(fileURLToPath(import.meta.url)),
+): string | undefined {
 	try {
-		// Source tests run before these sibling bundles exist. Production packaging
-		// emits both entries beside index.js, so missing files safely mean "skip" only
-		// in that pre-build environment.
-		const here = dirname(fileURLToPath(import.meta.url));
-		const candidate = resolvePath(here, fileName);
-		return existsSync(candidate) ? candidate : undefined;
+		// Top-level bundles (dist/index.js) sit beside subagent-entry.js; subpath bundles
+		// (dist/dreamer/index.js, dist/tavern/index.js) sit one directory deeper, so check
+		// both moduleDir and its parent dist root.
+		for (const dir of [moduleDir, resolvePath(moduleDir, "..")]) {
+			const candidate = resolvePath(dir, fileName);
+			if (existsSync(candidate)) return candidate;
+		}
+		return undefined;
 	} catch {
 		return undefined;
 	}
@@ -1444,6 +1453,7 @@ export class PiSubagentRunner implements SubagentRunner {
 				}
 			};
 
+			const declaredProjectIdentity = getDeclaredProjectIdentity();
 			let child: ReturnType<typeof childProcess.spawn>;
 			try {
 				child = this.spawnImpl(
@@ -1458,6 +1468,7 @@ export class PiSubagentRunner implements SubagentRunner {
 						env: {
 							...process.env,
 							[MAGIC_CONTEXT_PI_SUBAGENT_ENV]: "1",
+							[MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY_ENV]: declaredProjectIdentity,
 							MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE: systemPromptPath,
 							MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE: budgetGuardFile,
 							MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY:
@@ -2864,6 +2875,7 @@ export const __test = {
 	isPiCliScript,
 	parsePiEventLine,
 	resolvePiInvocation,
+	resolveSiblingEntryPath,
 	resolveWindowsPiCommand,
 	terminateChild,
 	DREAMER_ACTION_AGENTS,
