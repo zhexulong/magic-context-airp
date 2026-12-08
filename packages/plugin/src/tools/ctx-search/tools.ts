@@ -4,6 +4,7 @@ import {
     embedTextForProject,
     getProjectEmbeddingSnapshot,
 } from "../../features/magic-context/memory/embedding";
+import { withQueryEmbeddingDeadline } from "../../features/magic-context/memory/embedding-query-deadline";
 import {
     describeUnresolvedProjectIdentity,
     directoryHasGitMetadata,
@@ -118,16 +119,12 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                 throw error;
             }
 
-            // Only search message history up to the last compartment boundary —
-            // anything after that (the live tail, including the current turn) is
-            // still in context and already visible to the agent. When NO compartment
-            // exists yet, the historian hasn't scrolled anything out of context, so
-            // the boundary is 0: every indexed message (ordinals are 1-based) is in
-            // the live tail and must be excluded. A negative sentinel here would mean
-            // "search everything" and leak the current prompt back to the agent — the
-            // exact opposite of the intent (issue #131).
-            const lastCompartmentEnd = getLastCompartmentEndMessage(deps.db, toolContext.sessionID);
-            const messageOrdinalCutoff = lastCompartmentEnd >= 0 ? lastCompartmentEnd : 0;
+            // Start the live tail at ordinal 1 if nothing has been summarized.
+            // Search only saved drops there, not the current prompt.
+            const messageOrdinalCutoff = Math.max(
+                0,
+                getLastCompartmentEndMessage(deps.db, toolContext.sessionID),
+            );
 
             // Hard-filter memories already rendered in <session-history>.
             // They're visible in message[0], so returning them wastes output
@@ -186,6 +183,7 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                 }
             }
 
+            let rerankSkipped = "";
             const results = await unifiedSearch(
                 deps.db,
                 toolContext.sessionID,
@@ -195,18 +193,16 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                     limit: normalizeLimit(args.limit),
                     memoryEnabled,
                     embeddingEnabled,
-                    embedQuery: async (text, signal) => {
-                        const result = await embedTextForProject(
-                            projectPath,
-                            text,
+                    embedQuery: (text, signal) =>
+                        withQueryEmbeddingDeadline(
+                            (embeddingSignal) =>
+                                embedTextForProject(projectPath, text, embeddingSignal, "query"),
                             signal,
-                            "query",
-                        );
-                        return result;
-                    },
+                        ),
                     isEmbeddingRuntimeEnabled: () => embeddingEnabled === true,
                     readMessages: deps.readMessages,
                     maxMessageOrdinal: messageOrdinalCutoff,
+                    includeDroppedTailMessages: true,
                     gitCommitsEnabled,
                     sources: normalizeSources(args.sources),
                     visibleMemoryIds,
@@ -219,15 +215,27 @@ function createCtxSearchTool(deps: CtxSearchToolDeps): ToolDefinition {
                     // recall for symbol/command/path lookups. Auto-search hints
                     // (the hot path) leave this off to protect their latency.
                     explicitSearch: true,
+                    rerankConnectionFile: deps.rerankConnectionFile,
+                    rerankConfig: deps.rerankConfig,
+                    onRerankSkipped: (line) => {
+                        rerankSkipped = line;
+                    },
                     // Probe match counts walk the session's FTS rows; run the
                     // message lane on a worker so the serving thread stays free.
                     searchMessageHistory: (request) =>
                         searchMessageHistoryOffThread(deps.db, request),
+                    // The history-chunk pool is still built on this thread. A
+                    // cancelled call stops building it between batches instead
+                    // of finishing it for nobody.
+                    signal: toolContext.abort,
                     ...dateRange,
                 },
             );
 
-            return formatSearchResults(query, results, toolContext.sessionID, diagnostics);
+            return (
+                formatSearchResults(query, results, toolContext.sessionID, diagnostics) +
+                (rerankSkipped ? `\n${rerankSkipped}` : "")
+            );
         },
     });
 }

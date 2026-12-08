@@ -36,13 +36,21 @@ If you add the entry by hand, use `plugins` on 2.x. Do not list Magic Context un
 
 ## Updating Magic Context on OpenCode 2
 
-OpenCode 2 installs an `@latest` plugin once and keeps loading that copy. When a new release is published, OpenCode only marks the plugin "update available" in `/plugins`; it does not install it. Pressing ctrl+r there refreshes that mark, but installs nothing.
+:::caution[Back up before upgrading OpenCode to 2.1]
+Once an OpenCode 2.1 host has compacted a store, OpenCode 2.0.x cannot reopen that store's compacted sessions. Stop OpenCode and back up its data directory before upgrading. To return to 2.0.x, restore the pre-upgrade backup; downgrading Magic Context does not convert the host's compaction format back.
+:::
+
+OpenCode 2 does not update an installed plugin on its own, even when the entry says `@latest`. It installs the plugin once and keeps loading that copy. When a new release is published, OpenCode only marks the plugin "update available" in `/plugins`; pressing ctrl+r there refreshes that mark, but installs nothing.
 
 To install the new release, do one of these:
 
-- Open `/plugins` and press ctrl+u. OpenCode installs the new version and reloads the plugin without a restart.
+- Open `/plugins`, select Magic Context and press ctrl+u.
 - Run `opencode plugin update`.
 - Quit OpenCode (including `opencode service stop`) and run `npx @cortexkit/magic-context@latest doctor --fix`. Doctor removes the outdated cached copy, and OpenCode installs the current release on its next start. Doctor won't remove it while OpenCode is running.
+
+After ctrl+u or `opencode plugin update`, restart OpenCode.
+
+On Windows, `doctor --fix` can't tell whether OpenCode is using the cached copy, so it leaves it in place: update from OpenCode as above, or quit OpenCode and delete the folder `doctor` names; the next start installs the current release.
 
 An entry pinned to a version, such as `@cortexkit/opencode-magic-context@0.42.6`, never moves. Change it to `@latest`, or run `doctor --force` to do that for you.
 
@@ -92,6 +100,14 @@ A few things can come out of the conversion slightly different:
 Fresh OpenCode 2 sessions, Pi sessions, and project memory are not affected.
 
 If you downgrade OpenCode, keep Magic Context on the current version. Older Magic Context releases refuse the upgraded database; see [Storage unavailable / schema fence error](/help/troubleshooting/#storage-unavailable--schema-fence-error).
+
+## Idle checkpoints for long sessions
+
+Magic Context automatically asks OpenCode to checkpoint a long session after it has been idle past the configured cache lifetime. This is on by default when Magic Context compaction is enabled; there is no extra setting to turn on. It also works with the built-in `compaction.auto: false` configuration written by setup.
+
+OpenCode otherwise loads the history since its last host checkpoint on every step, even when Magic Context sends only a small prompt to the model. After at least 1,000 stored history rows, an idle checkpoint moves that starting point forward. It runs between turns, not while the model is answering, and waits until the configured idle lifetime has elapsed. With `cache_ttl: "never"`, no automatic idle checkpoint is scheduled.
+
+The checkpoint uses Magic Context's own summary, without another model summarization call. OpenCode retains the source history; the next turn still receives the Magic Context summary and unsummarized tail, including after a restart. If the optional replay cache has been evicted, Magic Context restores the needed rows from the host store instead of dropping messages.
 
 ## Known limits on OpenCode 2
 
@@ -146,3 +162,5 @@ $TMPDIR/opencode2/magic-context/magic-context.log
 OpenCode 1 writes to `$TMPDIR/opencode/magic-context/magic-context.log`. On Linux, `$TMPDIR` is usually `/tmp`. Set `MAGIC_CONTEXT_LOG_PATH` to write the log somewhere else.
 
 When Magic Context refuses a turn before it reaches the provider, the reason and session are written to this log. Include the log when you [file a bug report](/help/troubleshooting/#filing-a-bug-report).
+
+Sessions created with an older experimental host-fold version keep their served request layout when reopened before the cache lifetime expires. Magic Context validates the old receipt without rebuilding the prefix. It records the new replay boundary only when expiry or another normal condition already permits a rebuild. An interrupted or deferred upgrade is retried without accepting a partial checkpoint.

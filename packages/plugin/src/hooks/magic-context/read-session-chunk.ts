@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
     getCandidateToolOwners,
     pickNearestPriorOwner,
@@ -7,8 +8,11 @@ import type { ToolExpansionMap } from "../../shared/historian-tool-template";
 import { OMO_INTERNAL_INITIATOR_MARKER } from "../../shared/internal-initiator-marker";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
-import { isSystemDirective } from "../../shared/system-directive";
+import { isSystemDirective, removeSystemReminders } from "../../shared/system-directive";
+import { askAnswerLines } from "./ask-answer-notice";
+import { rawCommitHashes } from "./compartment-commit-hashes";
 import { isHostUnservedRow, markHostUnservedRow } from "./host-served-rows";
+import type { V2HistorianReader } from "./raw-historian-read";
 import { prewarmRawSessionOrdinalsForDb } from "./raw-ordinal-warmup";
 import {
     getMessageTimesFromOpenCodeDb,
@@ -34,11 +38,13 @@ import {
     countRawSessionMessageOrdinalsFromDb,
     countStoredRawSessionMessagesFromDb,
     hasRawSessionMessageByIdFromDb,
+    type RawBoundaryEndpoint,
     type RawMessage,
     type RawMessageOrdinalAnchor,
     type RawMessageOrdinalEntry,
     type RawMessageParts,
     readRawSeedTailFromDb,
+    readRawSessionBoundaryEndpointsFromDb,
     readRawSessionMessageByIdFromDb,
     readRawSessionMessageIdOrdinalsForRangeFromDb,
     readRawSessionMessageOrdinalByIdFromDb,
@@ -109,6 +115,12 @@ let activeRawMessageCache: Map<string, RawMessageCacheEntry> | null = null;
 // array length".
 let activeAbsoluteCountCache: Map<string, number> | null = null;
 
+export interface RawMessageWorkerSource {
+    kind: "opencode2";
+    path: string;
+    historian?: V2HistorianReader;
+}
+
 /**
  * Per-session source override for raw message reading.
  *
@@ -131,6 +143,8 @@ let activeAbsoluteCountCache: Map<string, number> | null = null;
  * scope.
  */
 export interface RawMessageProvider {
+    /** Workers use only this explicitly supplied read-only source, never database discovery. */
+    workerSource?: RawMessageWorkerSource;
     readMessages(): RawMessage[];
     readMessagePage?: (
         afterOrdinal: number,
@@ -140,12 +154,24 @@ export interface RawMessageProvider {
     ) => RawMessage[];
     /** A single source traversal; iterator cleanup must release resources on early exit. */
     iterateMessageRange?: (fromOrdinal: number, toOrdinal: number) => Iterable<RawMessage>;
+    /** Background consumers use async iteration so scans can yield between reads to process host input. */
+    iterateMessageRangeAsync?: (
+        fromOrdinal: number,
+        toOrdinal: number,
+    ) => AsyncIterable<RawMessage>;
     readMessageById?: (messageId: string) => RawMessage | null;
     readMessagePartsById?: (messageId: string) => RawMessageParts | null;
     hasMessageById?: (messageId: string) => boolean;
     readMessageOrdinalById?: (messageId: string) => number | null;
+    /** Persisted ordering key, including directory-change notices not numbered for history compression. */
+    readMessageOrderById?: (messageId: string) => number | null;
     readMessageIdOrdinals?: () => Map<string, number>;
     readMessageIdOrdinalsForRange?: (fromOrdinal: number, toOrdinal: number) => Map<string, number>;
+    /** The provider owns scheduling: persistent-store scans must run off the serving thread. */
+    readMessageIdOrdinalsForRangeOffThread?: (
+        fromOrdinal: number,
+        toOrdinal: number,
+    ) => Promise<Map<string, number>>;
     readMessageOrdinalPage?: (
         after: RawMessageOrdinalAnchor | null,
         limit: number,
@@ -167,6 +193,7 @@ export interface RawMessageProvider {
  * the all-history conversion read is intentionally absent from this interface.
  */
 export interface BoundedRawMessageProvider {
+    workerSource?: RawMessageWorkerSource;
     readMessagePage(
         afterOrdinal: number,
         limit: number,
@@ -177,6 +204,7 @@ export interface BoundedRawMessageProvider {
     readMessagePartsById(messageId: string): RawMessageParts | null;
     hasMessageById(messageId: string): boolean;
     readMessageOrdinalById(messageId: string): number | null;
+    readMessageOrderById?: (messageId: string) => number | null;
     readMessageIdOrdinalsForRange(fromOrdinal: number, toOrdinal: number): Map<string, number>;
     readMessageOrdinalPage(
         after: RawMessageOrdinalAnchor | null,
@@ -201,6 +229,17 @@ export function resolveHostServedBoundaryId(sessionId: string, messageId: string
 /** Whether this session has an explicit non-OpenCode raw-history source. */
 export function hasRawMessageProvider(sessionId: string): boolean {
     return sessionProviders.has(sessionId);
+}
+
+export function rawMessageWorkerSource(sessionId: string): RawMessageWorkerSource | undefined {
+    return sessionProviders.get(sessionId)?.provider.workerSource;
+}
+
+export function rawMessageOffThreadRangeReader(
+    sessionId: string,
+): RawMessageProvider["readMessageIdOrdinalsForRangeOffThread"] {
+    const provider = sessionProviders.get(sessionId)?.provider;
+    return provider?.readMessageIdOrdinalsForRangeOffThread?.bind(provider);
 }
 
 /**
@@ -289,8 +328,6 @@ export function withRawMessageProvider<T>(
     return result;
 }
 
-const SYSTEM_REMINDER_BLOCK_REGEX = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
-
 /**
  * Strip system-reminder blocks and OMO markers from user text for chunk
  * compaction. OpenCode 1.17.8 and older wrapped a user message sent mid-run in a
@@ -299,8 +336,18 @@ const SYSTEM_REMINDER_BLOCK_REGEX = /<system-reminder>[\s\S]*?<\/system-reminder
  */
 export function cleanUserText(text: string): string {
     return stripOutsideSteeringWrappers(text, (segment) =>
-        segment.replace(SYSTEM_REMINDER_BLOCK_REGEX, "").replace(OMO_INTERNAL_INITIATOR_MARKER, ""),
+        removeSystemReminders(segment).replace(OMO_INTERNAL_INITIATOR_MARKER, ""),
     ).trim();
+}
+
+/**
+ * The answer lines the chunk reader appends to a user message, one per answer
+ * notice in its raw text, normalized like every other user text.
+ */
+function answerLineParts(rawText: string): string[] {
+    return askAnswerLines(rawText)
+        .map(normalizeText)
+        .filter((value) => value.length > 0);
 }
 
 /**
@@ -320,7 +367,157 @@ function hasMeaningfulChunkUserText(parts: unknown[]): boolean {
         if (isSystemDirective(cleaned)) continue;
         return true;
     }
-    return false;
+    // A message that held only an answer notice cleans to nothing, but it carries
+    // a decision the user made, so it is not noise.
+    return parts.some(
+        (part) =>
+            part !== null &&
+            typeof part === "object" &&
+            (part as Record<string, unknown>).type === "text" &&
+            typeof (part as Record<string, unknown>).text === "string" &&
+            (part as Record<string, unknown>).ignored !== true &&
+            askAnswerLines((part as Record<string, unknown>).text as string).length > 0,
+    );
+}
+
+type ToolPartExpansion = (part: unknown) => string | null;
+type RenderedChunkMessage = {
+    role: string;
+    text: string;
+    commitHashes: string[];
+    hasNarrative: boolean;
+};
+
+function renderChunkMessage(
+    msg: RawMessage,
+    expand: ToolPartExpansion | undefined,
+    expandedResults?: ReadonlySet<unknown>,
+): RenderedChunkMessage | null {
+    // As in the Rust reader, host instructions supply coverage but no summary text.
+    if (msg.role === "system") return null;
+    // A notification has no user text to summarize. Keep its tool calls in the assistant flow.
+    if (msg.role === "user" && !hasMeaningfulChunkUserText(msg.parts)) {
+        const summaries = msg.parts.flatMap((part) => {
+            if (expandedResults?.has(part)) return [];
+            const expansion = expand?.(part) ?? null;
+            return expansion === null ? extractToolCallSummaries([part]) : [`TC: ${expansion}`];
+        });
+        return summaries.length === 0
+            ? null
+            : { role: "A", text: summaries.join(" / "), commitHashes: [], hasNarrative: false };
+    }
+
+    const normalize = (text: string) =>
+        normalizeText(msg.role === "user" ? cleanUserText(text) : text);
+    const textParts = extractTexts(msg.parts).map(normalize).filter(Boolean);
+    const answerParts = msg.role === "user" ? extractTexts(msg.parts).flatMap(answerLineParts) : [];
+    const allParts = expand
+        ? msg.parts.flatMap((part) => {
+              if (expandedResults?.has(part)) return [];
+              const expansion = expand(part);
+              if (expansion !== null) return [`TC: ${expansion}`];
+              const texts = extractTexts([part]).map(normalize).filter(Boolean);
+              // Cleaning removes the reminder, but its answer belongs adjacent to the user's text.
+              if (msg.role === "user") texts.push(...extractTexts([part]).flatMap(answerLineParts));
+              return texts.length || textParts.length ? texts : extractToolCallSummaries([part]);
+          })
+        : [
+              ...textParts,
+              ...answerParts,
+              ...(textParts.length === 0 ? extractToolCallSummaries(msg.parts) : []),
+          ];
+    const compacted = compactTextForSummary(allParts.join(" / "), msg.role);
+    return compacted.text
+        ? {
+              ...compacted,
+              role: compactRole(msg.role),
+              hasNarrative: textParts.length > 0 || answerParts.length > 0,
+          }
+        : null;
+}
+
+function hashChunkMessage(msg: RawMessage, rendered: RenderedChunkMessage | null): string {
+    return createHash("sha256")
+        .update(
+            JSON.stringify([
+                msg.id,
+                msg.ordinal,
+                rendered?.role,
+                rendered?.text,
+                rendered?.commitHashes,
+            ]),
+        )
+        .digest("hex");
+}
+
+export function digestHistorianInputMessage(
+    msg: RawMessage,
+    expandTools?: ToolExpansionMap,
+): string {
+    return hashChunkMessage(
+        msg,
+        renderChunkMessage(msg, (part) => expandToolPart(part, expandTools)),
+    );
+}
+
+function expandedChunkRenderer(messages: readonly RawMessage[], expandTools?: ToolExpansionMap) {
+    // Keep split tool previews on the invocation, without mutating the raw parts.
+    const expandedParts = new Map<unknown, string | null>();
+    const expandedResults = new Set<unknown>();
+    const calls = new Map<string, Record<string, unknown>>();
+    for (const message of messages)
+        for (const part of message.parts) {
+            if (!part || typeof part !== "object") continue;
+            const p = part as Record<string, unknown>;
+            if (p.type !== "tool") continue;
+            const state = p.state as Record<string, unknown> | undefined;
+            if (state?.input !== undefined && typeof p.callID === "string") calls.set(p.callID, p);
+            expandedParts.set(part, expandToolPart(part, expandTools));
+            if (
+                state?.input === undefined &&
+                state?.output !== undefined &&
+                typeof p.callID === "string"
+            ) {
+                const call = calls.get(p.callID);
+                if (!call) continue;
+                const expansion = expandToolPart(
+                    { ...call, state: { ...(call.state as object), output: state.output } },
+                    expandTools,
+                );
+                if (expansion !== null) {
+                    expandedParts.set(call, expansion);
+                    expandedResults.add(part);
+                }
+                calls.delete(p.callID);
+            }
+        }
+    return (message: RawMessage) =>
+        renderChunkMessage(message, (part) => expandedParts.get(part) ?? null, expandedResults);
+}
+
+export type ReadHistorianInputRange = (fromOrdinal: number, toOrdinal: number) => RawMessage[];
+
+/** Re-render the original raw window without reselecting it with the token budget. */
+export function matchesRenderedHistorianInput(
+    readRange: ReadHistorianInputRange,
+    start: number,
+    end: number,
+    expected: ReadonlyMap<number, string>,
+    expandTools?: ToolExpansionMap,
+): boolean {
+    const from = Math.max(1, start - 1);
+    const messages = readRange(from, end);
+    if (messages.length !== end - from + 1) return false;
+    const render = expandedChunkRenderer(messages, expandTools);
+    let remaining = expected.size;
+    for (const [index, message] of messages.entries()) {
+        if (message.ordinal !== from + index) return false;
+        const digest = expected.get(message.ordinal);
+        if (digest === undefined) continue;
+        if (digest !== hashChunkMessage(message, render(message))) return false;
+        remaining--;
+    }
+    return remaining === 0;
 }
 
 export interface SessionChunk {
@@ -335,6 +532,7 @@ export interface SessionChunk {
     hasMore: boolean;
     text: string;
     lines: SessionChunkLine[];
+    inputDigests?: ReadonlyMap<number, string>;
     /** Raw rows positively excluded by the reader when the entire chunk has no content. */
     filteredNoiseLines?: SessionChunkLine[];
     /** Number of distinct commit clusters — assistant blocks with commits separated by meaningful user turns */
@@ -436,7 +634,60 @@ export function getRawSessionMessageOrdinalCount(sessionId: string): number {
 
 const RAW_MESSAGE_RANGE_PAGE_SIZE = 100;
 
-function readRawSessionMessageRangeFromSource(
+type TriggerReadPath = "anchored" | "full";
+let activeTriggerRead:
+    | { sessionId: string; rows: number; durationMs: number; path: TriggerReadPath }
+    | undefined;
+
+export function withTriggerRawReadMeasurement<T>(sessionId: string, trigger: () => T): T {
+    if (rawMessageWorkerSource(sessionId)?.kind !== "opencode2") return trigger();
+    const prior = activeTriggerRead;
+    const measurement = { sessionId, rows: 0, durationMs: 0, path: "anchored" as TriggerReadPath };
+    activeTriggerRead = measurement;
+    try {
+        return trigger();
+    } finally {
+        activeTriggerRead = prior;
+        if (measurement.durationMs > 20) {
+            const { path, rows, durationMs } = measurement;
+            sessionLog(
+                sessionId,
+                `historian trigger raw read: path=${path} rows=${rows} duration_ms=${durationMs.toFixed(1)}`,
+            );
+        }
+    }
+}
+
+function measureTriggerRead(
+    sessionId: string,
+    path: TriggerReadPath,
+    read: () => RawMessage[],
+): RawMessage[] {
+    const measurement = activeTriggerRead;
+    if (measurement?.sessionId !== sessionId) return read();
+    if (path === "full") measurement.path = path;
+    const start = performance.now();
+    try {
+        const messages = read();
+        measurement.rows += messages.length;
+        return messages;
+    } finally {
+        measurement.durationMs += performance.now() - start;
+    }
+}
+
+export function readRawSessionMessageRangeFromSource(
+    sessionId: string,
+    fromOrdinal: number,
+    toOrdinal: number,
+    triggerPath: TriggerReadPath = "full",
+): RawMessage[] {
+    return measureTriggerRead(sessionId, triggerPath, () =>
+        readRawRangeFromSource(sessionId, fromOrdinal, toOrdinal),
+    );
+}
+
+function readRawRangeFromSource(
     sessionId: string,
     fromOrdinal: number,
     toOrdinal: number,
@@ -520,6 +771,20 @@ export function visitRawSessionMessages(
         }
         return;
     }
+    for (const page of readRawVisitPages(sessionId, from, to, options)) {
+        for (const message of page) {
+            if (message.ordinal >= from && message.ordinal <= to && !visit(message)) return;
+        }
+    }
+}
+
+function* readRawVisitPages(
+    sessionId: string,
+    from: number,
+    to: number,
+    options: { summary?: boolean; pageSize?: number },
+): Generator<RawMessage[]> {
+    const provider = sessionProviders.get(sessionId)?.provider;
     if (!provider && !openCodeDbExists()) return;
 
     const pageSize = Math.max(1, Math.floor(options.pageSize ?? RAW_MESSAGE_VISIT_PAGE_SIZE));
@@ -543,16 +808,47 @@ export function visitRawSessionMessages(
                       : readRawSessionMessagePageFromDb(db, sessionId, cursor, limit, to, after),
               );
         if (page.length === 0) return;
+        yield page;
         let nextOrdinal = afterOrdinal;
         for (const message of page) {
             if (message.ordinal < from || message.ordinal > to) continue;
-            if (!visit(message)) return;
             nextOrdinal = Math.max(nextOrdinal, message.ordinal);
         }
         if (nextOrdinal <= afterOrdinal) return;
         afterOrdinal = nextOrdinal;
         const last = page.at(-1);
         after = last ? { timeCreated: last.createdAt ?? 0, id: last.id } : undefined;
+    }
+}
+
+/** Use async iteration for background seeds, or the existing visitor for synchronous providers. */
+export async function visitRawSessionMessagesAsync(
+    sessionId: string,
+    fromOrdinal: number,
+    toOrdinal: number,
+    visit: (message: RawMessage) => boolean,
+    options: { summary?: boolean; pageSize?: number; yieldBetweenPages?: boolean } = {},
+): Promise<void> {
+    const from = Math.max(1, Math.floor(fromOrdinal));
+    const to = Math.floor(toOrdinal);
+    if (to < from) return;
+    const provider = sessionProviders.get(sessionId)?.provider;
+    if (provider?.iterateMessageRangeAsync) {
+        for await (const message of provider.iterateMessageRangeAsync(from, to)) {
+            if (!visit(message)) return;
+        }
+        return;
+    }
+    if (!options.yieldBetweenPages || (provider && !provider.readMessagePage)) {
+        visitRawSessionMessages(sessionId, from, to, visit, options);
+        return;
+    }
+    for (const page of readRawVisitPages(sessionId, from, to, options)) {
+        for (const message of page) {
+            if (message.ordinal < from || message.ordinal > to) continue;
+            if (!visit(message)) return;
+        }
+        if ((page.at(-1)?.ordinal ?? to) < to) await yieldRawSessionTagKeyPage();
     }
 }
 
@@ -651,6 +947,7 @@ export async function prepareRawSessionOrdinals(sessionId: string): Promise<bool
  * The cached array carries ABSOLUTE ordinals (`baseOrdinal+1 …`) so every
  * downstream absolute-ordinal computation matches the full read; the true total
  * is stashed in the parallel absolute-count cache for `.length`-style consumers.
+ * A provider caller can limit the cached range without changing that count.
  *
  * No-op (returns false) when the active provider cannot page and count, no
  * OpenCode DB exists, the cache is already populated, or no usable boundary
@@ -661,8 +958,9 @@ export function primeTailRawMessageCache(args: {
     sessionId: string;
     lastCompartmentEnd: number;
     anchorMessageId: string | null;
+    throughOrdinal?: number;
 }): boolean {
-    const { sessionId, lastCompartmentEnd, anchorMessageId } = args;
+    const { sessionId, lastCompartmentEnd, anchorMessageId, throughOrdinal } = args;
     if (!activeRawMessageCache) return false;
     if (activeRawMessageCache.has(sessionId)) return false;
     // Need a real boundary + anchor to read the tail; otherwise fall through to
@@ -673,10 +971,15 @@ export function primeTailRawMessageCache(args: {
     if (provider) {
         if (!provider.readMessagePage || !provider.getMessageCount) return false;
         const absoluteMessageCount = provider.getMessageCount();
-        const messages = readRawSessionMessageRange(
+        const coveredToOrdinal = Math.min(
+            throughOrdinal ?? absoluteMessageCount,
+            absoluteMessageCount,
+        );
+        const messages = readRawSessionMessageRangeFromSource(
             sessionId,
             lastCompartmentEnd,
-            absoluteMessageCount,
+            coveredToOrdinal,
+            "anchored",
         );
         if (
             messages.find((message) => message.ordinal === lastCompartmentEnd)?.id !==
@@ -686,13 +989,14 @@ export function primeTailRawMessageCache(args: {
         activeRawMessageCache.set(sessionId, {
             messages,
             coveredFromOrdinal: lastCompartmentEnd,
-            coveredToOrdinal: lastCompartmentEnd === 1 ? null : absoluteMessageCount,
+            coveredToOrdinal:
+                throughOrdinal === undefined && lastCompartmentEnd === 1 ? null : coveredToOrdinal,
         });
         activeAbsoluteCountCache?.set(sessionId, absoluteMessageCount);
         return true;
     }
 
-    if (!openCodeDbExists()) return false;
+    if (throughOrdinal !== undefined || !openCodeDbExists()) return false;
     const result = withReadOnlySessionDb((db) =>
         readRawSessionTailFromDb(db, sessionId, lastCompartmentEnd, anchorMessageId),
     );
@@ -838,6 +1142,23 @@ export function readRawSessionMessagePartsById(
     );
 }
 
+/**
+ * The facts compartment boundary resolution needs about each id (see
+ * RawBoundaryEndpoint), read from the OpenCode store in a bounded batch. Returns null when a raw-message provider
+ * serves the session; the caller then uses the provider-aware readers above.
+ */
+export function readRawSessionBoundaryEndpoints(
+    sessionId: string,
+    ids: readonly string[],
+    blockIds: readonly string[],
+): Map<string, RawBoundaryEndpoint | null> | null {
+    if (sessionProviders.get(sessionId)?.provider) return null;
+    if (!openCodeDbExists()) return new Map(ids.map((id) => [id, null]));
+    return withReadOnlySessionDb((db) =>
+        readRawSessionBoundaryEndpointsFromDb(db, sessionId, ids, blockIds),
+    );
+}
+
 export function hasRawSessionMessageById(sessionId: string, messageId: string): boolean {
     const provider = sessionProviders.get(sessionId)?.provider;
     if (provider?.hasMessageById) return provider.hasMessageById(messageId);
@@ -887,16 +1208,67 @@ export function readRawSessionMessageOrdinalById(
     );
 }
 
+/** The newest stored compartment boundary a historian chunk continues from. */
+export interface HistorianChunkStartBoundary {
+    endMessage: number;
+    endMessageId?: string | null;
+    endBlockIndex?: number | null;
+}
+
+/**
+ * Where the next historian chunk starts. On OpenCode 1, read straight from
+ * its store file, it is the message after the newest compartment's end id,
+ * resolved through the canonical read, so a stored `endMessage` that drifted
+ * below its id can neither skip nor repeat a message. Every other case keeps
+ * the stored number: provider sessions (see below), and an end id no longer
+ * in the history (a revert retired or rewrote it), where there is no position
+ * to resolve and the host's boundary repair decides what survives. A compartment whose end
+ * carries a block index (written by the Rust historian) also continues at
+ * the next message, as the stored-number start always did: a TypeScript
+ * summary starting inside that message would carry no block index, and the
+ * uncovered-end rule (`getUncoveredCompartmentEndsThrough`) would then treat
+ * the earlier end as uncovered for good and stop history trimming there.
+ */
+export function resolveHistorianChunkStart(
+    sessionId: string,
+    newest: HistorianChunkStartBoundary | null | undefined,
+): number {
+    if (!newest) return 1;
+    const fallback = newest.endMessage + 1;
+    // Only OpenCode 1's store-file count can drift behind a late-saved row.
+    // Provider sessions (OpenCode 2, Pi) number messages in their own
+    // coordinates, and Pi's carry a persisted alignment offset that an id
+    // lookup would ignore, so they keep the stored-number start.
+    if (hasRawMessageProvider(sessionId)) return fallback;
+    const endId = newest.endMessageId;
+    if (typeof endId !== "string" || endId.length === 0) return fallback;
+    const ordinal = readRawSessionMessageOrdinalById(sessionId, endId);
+    if (typeof ordinal !== "number" || !Number.isFinite(ordinal) || ordinal < 1) return fallback;
+    return ordinal + 1;
+}
+
+/** Store positions order persisted rows; raw ordinals number only messages selected for compression. */
+function readRawSessionMessageOrderPosition(sessionId: string, messageId: string): number | null {
+    const provider = sessionProviders.get(sessionId)?.provider;
+    if (provider) {
+        return provider.readMessageOrderById
+            ? provider.readMessageOrderById(messageId)
+            : (provider.readMessageOrdinalById?.(messageId) ?? null);
+    }
+    return readRawSessionMessageOrdinalById(sessionId, messageId);
+}
+
 /**
  * Compare two messages' positions in the session's persisted order without
  * reading the rest of the session: negative when `leftId` comes first, positive
  * when it comes after, 0 when they are the same row, null when either row is
  * unknown here.
  *
- * OpenCode's store is compared on (time_created, id), the order raw-message
- * ordinals are numbered in, with two primary-key lookups. A registered provider
- * is compared by ordinal only when it can look one up by id directly; any other
- * provider answers null rather than falling back to a whole-history read.
+ * OpenCode 1 uses (time_created, id), with two primary-key lookups. Other host
+ * readers supply their persisted ordering key: OpenCode 2 uses session_message.seq,
+ * which also places directory-change notices omitted from raw-message numbering.
+ * Readers without a separate ordering key use direct message-number lookups;
+ * unavailable positions answer null rather than loading the whole history.
  */
 export function compareRawSessionMessageOrder(
     sessionId: string,
@@ -905,9 +1277,9 @@ export function compareRawSessionMessageOrder(
 ): number | null {
     const provider = sessionProviders.get(sessionId)?.provider;
     if (provider) {
-        if (!provider.readMessageOrdinalById) return null;
-        const left = provider.readMessageOrdinalById(leftId);
-        const right = provider.readMessageOrdinalById(rightId);
+        if (!provider.readMessageOrderById && !provider.readMessageOrdinalById) return null;
+        const left = readRawSessionMessageOrderPosition(sessionId, leftId);
+        const right = readRawSessionMessageOrderPosition(sessionId, rightId);
         return left === null || right === null ? null : left - right;
     }
     if (!openCodeDbExists()) return null;
@@ -953,7 +1325,7 @@ readRawSessionMessageById.prepare = prepareRawSessionOrdinals;
 
 function readRawSessionMessagesFromSource(sessionId: string): RawMessage[] {
     const provider = sessionProviders.get(sessionId)?.provider;
-    if (provider) return provider.readMessages();
+    if (provider) return measureTriggerRead(sessionId, "full", () => provider.readMessages());
     // No provider: fall back to OpenCode's session DB — but only if it exists.
     // A Pi-only install has no opencode.db, and a Pi transform whose provider
     // was unregistered out-of-band (e.g. session cleared while an async
@@ -993,6 +1365,7 @@ export interface RawSessionTagKeyReadOptions {
     /** First raw ordinal whose tags can become newly compartmentalized. */
     fromMessageIndex?: number;
     yieldToEventLoop?: () => Promise<void>;
+    onMessage?: (message: RawMessage) => void;
 }
 
 export const RAW_SESSION_TAG_KEY_PAGE_SIZE = 32;
@@ -1071,6 +1444,7 @@ export async function getRawSessionTagKeysThrough(
         for (const message of messages) {
             if (message.ordinal <= afterOrdinal || message.ordinal > finalWatermark) continue;
             nextOrdinal = Math.max(nextOrdinal, message.ordinal);
+            options.onMessage?.(message);
             messageTimesById.set(
                 message.id,
                 typeof message.createdAt === "number" ? message.createdAt : null,
@@ -1152,8 +1526,21 @@ export function readSessionChunk(
     tokenBudget: number,
     offset: number = 1,
     eligibleEndOrdinal?: number,
-    options: { expandTools?: ToolExpansionMap; expand?: boolean } = {},
+    options: {
+        expandTools?: ToolExpansionMap;
+        expand?: boolean;
+        /**
+         * OpenCode uses `true` to capture per-message digests for a streamed comparison:
+         * it stores a tool call and its result in the same part. Pi and Oh My Pi use
+         * `"rendered"` to capture the paired window because rendering their separate
+         * call and result messages alone would miss the preview shown on the call.
+         */
+        captureInputDigests?: boolean | "rendered";
+    } = {},
 ): SessionChunk {
+    if (options.expand === false && options.captureInputDigests) {
+        throw new Error("Historian input digests require tool expansion to be enabled");
+    }
     // When a tail-only slice is primed, its length is not the absolute count.
     // Otherwise use the provider's SQL count and read only the chunk's eligible range.
     const totalMessageCount =
@@ -1170,41 +1557,13 @@ export function readSessionChunk(
         Math.max(1, startOrdinal - 1),
         finalOrdinal,
     );
-    // Pi keeps invocations and results in different messages. Attach only the
-    // historian preview to the invocation; never alter the stored/raw parts.
-    const expandedParts = new Map<unknown, string | null>();
-    const expandedResults = new Set<unknown>();
-    if (options.expand !== false) {
-        const calls = new Map<string, Record<string, unknown>>();
-        for (const message of messages)
-            for (const part of message.parts) {
-                if (!part || typeof part !== "object") continue;
-                const p = part as Record<string, unknown>;
-                if (p.type !== "tool") continue;
-                const state = p.state as Record<string, unknown> | undefined;
-                if (state?.input !== undefined && typeof p.callID === "string")
-                    calls.set(p.callID, p);
-                expandedParts.set(part, expandToolPart(part, options.expandTools));
-                if (
-                    state?.input === undefined &&
-                    state?.output !== undefined &&
-                    typeof p.callID === "string"
-                ) {
-                    const call = calls.get(p.callID);
-                    if (call) {
-                        const expansion = expandToolPart(
-                            { ...call, state: { ...(call.state as object), output: state.output } },
-                            options.expandTools,
-                        );
-                        if (expansion !== null) {
-                            expandedParts.set(call, expansion);
-                            expandedResults.add(part);
-                        }
-                        calls.delete(p.callID);
-                    }
-                }
-            }
-    }
+    const render =
+        options.expand === false
+            ? (message: RawMessage) => renderChunkMessage(message, undefined)
+            : options.captureInputDigests === true
+              ? (message: RawMessage) =>
+                    renderChunkMessage(message, (part) => expandToolPart(part, options.expandTools))
+              : expandedChunkRenderer(messages, options.expandTools);
     const completedToolArcs = buildToolArcs(messages).flatMap((arc) =>
         arc.resOrdinal === null ? [] : [{ start: arc.invOrdinal, end: arc.resOrdinal }],
     );
@@ -1237,6 +1596,7 @@ export function readSessionChunk(
     let formattedBudgetCrossed = false;
     let sourceCharacters = 0;
     const toolResultBoundaries: NonNullable<SessionChunk["toolResultBoundaries"]> = [];
+    const inputDigests = options.captureInputDigests ? new Map<number, string>() : undefined;
 
     function pinComponentWhenFormattedBudgetCrosses(ordinal: number, appendedText: string): void {
         if (admittedOversizeComponentEnd !== null || formattedBudgetCrossed || !currentBlock)
@@ -1334,103 +1694,22 @@ export function readSessionChunk(
         }
         if (msg.ordinal < startOrdinal) continue;
 
-        const meta = { ordinal: msg.ordinal, messageId: msg.id };
+        const commitHashes = rawCommitHashes(msg.parts);
+        const meta: SessionChunkLine = {
+            ordinal: msg.ordinal,
+            messageId: msg.id,
+        };
+        // Provenance belongs to validation, not the serialized chunk or prompt.
+        Object.defineProperty(meta, "commitHashes", { value: commitHashes });
         if (isHostUnservedRow(msg)) markHostUnservedRow(meta);
 
-        // Skip user messages that are pure system notifications (background task
-        // completions, internal initiator markers, system directives). These carry
-        // zero signal for compartment summaries — unless they contain tool results
-        // with extractable descriptions.
-        if (msg.role === "user" && !hasMeaningfulChunkUserText(msg.parts)) {
-            const tcSummaries = msg.parts.flatMap((part) => {
-                if (expandedResults.has(part)) return [];
-                const expansion = expandedParts.get(part) ?? null;
-                return expansion === null ? extractToolCallSummaries([part]) : [`TC: ${expansion}`];
-            });
-            if (tcSummaries.length === 0) {
-                recordFilteredNoise(meta);
-                continue;
-            }
-            // Tool-result-only user messages: merge TC summaries into the
-            // preceding assistant block (same "A" role since tool results follow
-            // assistant tool-use messages in the compacted flow).
-            const tcText = tcSummaries.join(" / ");
-            if (currentBlock && currentBlock.role === "A") {
-                currentBlock.endOrdinal = msg.ordinal;
-                currentBlock.parts.push(tcText);
-                currentBlock.partMeta.push({
-                    ordinal: msg.ordinal,
-                    toolResultBodyTokens: extractToolResultBodyTokens(msg.parts),
-                });
-                currentBlock.meta.push(...pendingNoiseMeta, meta);
-                // Do NOT flip isToolOnly here — TC-only content merging into an
-                // existing A block keeps that block's narrative/tool-only status.
-                pendingNoiseMeta = [];
-            } else {
-                if (!flushCurrentBlock()) break;
-                currentBlock = {
-                    role: "A",
-                    startOrdinal: pendingNoiseMeta[0]?.ordinal ?? msg.ordinal,
-                    endOrdinal: msg.ordinal,
-                    parts: [tcText],
-                    partMeta: [
-                        {
-                            ordinal: msg.ordinal,
-                            toolResultBodyTokens: extractToolResultBodyTokens(msg.parts),
-                        },
-                    ],
-                    meta: [...pendingNoiseMeta, meta],
-                    commitHashes: [],
-                    // Pure TC-only block — no narrative from text parts.
-                    isToolOnly: true,
-                };
-                pendingNoiseMeta = [];
-            }
-            pinComponentWhenFormattedBudgetCrosses(msg.ordinal, tcText);
-            continue;
-        }
-
-        const role = compactRole(msg.role);
-        const textParts = extractTexts(msg.parts)
-            .map((t) => (msg.role === "user" ? cleanUserText(t) : t))
-            .map(normalizeText)
-            .filter((value) => value.length > 0);
-
-        // For messages with no text content, extract tool-call descriptions as
-        // lightweight summaries so historian sees what actions were taken.
-        const allParts =
-            options.expand === false
-                ? [
-                      ...textParts,
-                      ...(textParts.length === 0 ? extractToolCallSummaries(msg.parts) : []),
-                  ]
-                : msg.parts.flatMap((part) => {
-                      if (expandedResults.has(part)) return [];
-                      const expansion = expandedParts.get(part) ?? null;
-                      if (expansion !== null) return [`TC: ${expansion}`];
-                      const texts = extractTexts([part])
-                          .map((t) => (msg.role === "user" ? cleanUserText(t) : t))
-                          .map(normalizeText)
-                          .filter(Boolean);
-                      return texts.length
-                          ? texts
-                          : textParts.length === 0
-                            ? extractToolCallSummaries([part])
-                            : [];
-                  });
-
-        const compacted = compactTextForSummary(allParts.join(" / "), msg.role);
-        const text = compacted.text;
-
-        if (!text) {
+        const rendered = render(msg);
+        if (inputDigests) inputDigests.set(msg.ordinal, hashChunkMessage(msg, rendered));
+        if (!rendered) {
             recordFilteredNoise(meta);
             continue;
         }
-
-        // Narrative is present iff this message contributed at least one real text part.
-        // Tool summaries alone count as tool-only. User-role messages here always carry
-        // meaningful text (the no-text user branch returned above).
-        const msgHasNarrative = textParts.length > 0;
+        const { role, text, commitHashes: renderedHashes, hasNarrative } = rendered;
 
         if (currentBlock && currentBlock.role === role) {
             currentBlock.endOrdinal = msg.ordinal;
@@ -1442,11 +1721,11 @@ export function readSessionChunk(
             currentBlock.meta.push(...pendingNoiseMeta, meta);
             currentBlock.commitHashes = mergeCommitHashes(
                 currentBlock.commitHashes,
-                compacted.commitHashes,
+                renderedHashes,
             );
             // Once any message in the merged block contributes narrative, the block is
             // no longer tool-only.
-            if (msgHasNarrative) currentBlock.isToolOnly = false;
+            if (hasNarrative) currentBlock.isToolOnly = false;
             pendingNoiseMeta = [];
             pinComponentWhenFormattedBudgetCrosses(msg.ordinal, text);
             continue;
@@ -1466,14 +1745,25 @@ export function readSessionChunk(
                 },
             ],
             meta: [...pendingNoiseMeta, meta],
-            commitHashes: [...compacted.commitHashes],
-            isToolOnly: !msgHasNarrative,
+            commitHashes: [...renderedHashes],
+            isToolOnly: !hasNarrative,
         };
         pendingNoiseMeta = [];
         pinComponentWhenFormattedBudgetCrosses(msg.ordinal, text);
     }
 
     if (flushCurrentBlock() && pendingNoiseMeta.length > 0) {
+        // Filtering removes duplicate results and other non-narrative rows from
+        // the text, not from raw coverage. Only absorb them after the preceding
+        // block is admitted; otherwise they would skip budget-rejected content.
+        const lastNoise = pendingNoiseMeta[pendingNoiseMeta.length - 1];
+        if (messagesProcessed > 0 && lastNoise) {
+            lineMeta.push(...pendingNoiseMeta);
+            messagesProcessed += pendingNoiseMeta.length;
+            lastOrdinal = lastNoise.ordinal;
+            lastMessageId = lastNoise.messageId;
+            pendingNoiseMeta = [];
+        }
         highestScannedOrdinal = Math.max(
             highestScannedOrdinal,
             pendingNoiseMeta[pendingNoiseMeta.length - 1]?.ordinal ?? highestScannedOrdinal,
@@ -1498,6 +1788,11 @@ export function readSessionChunk(
     const oversizeAtomicUnit =
         estimateBlockTokens(text) > tokenBudget &&
         completedToolArcs.some((arc) => arc.start <= lastOrdinal && arc.end >= startOrdinal);
+    if (inputDigests) {
+        for (const ordinal of inputDigests.keys()) {
+            if (ordinal > lastOrdinal) inputDigests.delete(ordinal);
+        }
+    }
 
     return {
         startIndex: startOrdinal,
@@ -1514,6 +1809,7 @@ export function readSessionChunk(
                 : totalMessageCount),
         text,
         lines: lineMeta,
+        ...(inputDigests ? { inputDigests } : {}),
         ...(messagesProcessed === 0 && text.length === 0
             ? { filteredNoiseLines: pendingNoiseMeta }
             : {}),

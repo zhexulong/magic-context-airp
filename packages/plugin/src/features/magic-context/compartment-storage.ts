@@ -5,10 +5,17 @@ import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding";
 import { isCompartmentLeaseHeld } from "./compartment-lease";
 import { getIncrementDepthStatement } from "./compression-depth-storage";
+import {
+    clearPublishedHistoryGapMark,
+    readSummaryCoverage,
+    settleHistoryGapAfterReplacement,
+} from "./history-gap-recovery";
 import { isNoContentCompartment } from "./no-content-compartment";
 import { queueM0Mutation } from "./storage-m0-mutation-log";
 import { clearCachedM0M1 } from "./storage-meta-shared";
 import { getTableColumnNames } from "./storage-schema-helpers";
+
+export { CACHED_TRIM_PARTIAL_SQL } from "./storage-meta-shared";
 
 const insertCompartmentStatements = new WeakMap<Database, PreparedStatement>();
 const insertFactStatements = new WeakMap<Database, PreparedStatement>();
@@ -303,6 +310,18 @@ export function getCompartments(db: Database, sessionId: string): Compartment[] 
 }
 
 /**
+ * The ids of a session's `count` newest compartments, oldest first. Called
+ * while the caller still holds the write lock it appended them under, so no
+ * other writer can add a compartment in between.
+ */
+export function getNewestCompartmentIds(db: Database, sessionId: string, count: number): number[] {
+    const rows = db
+        .prepare("SELECT id FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT ?")
+        .all(sessionId, count) as Array<{ id: number }>;
+    return rows.reverse().map(({ id }) => id);
+}
+
+/**
  * Highest message ordinal any compartment covers — the line between compacted
  * history and the live tail.
  *
@@ -342,13 +361,32 @@ export function getLastCompartmentEndMessageId(db: Database, sessionId: string):
     return id && id.length > 0 ? id : null;
 }
 
+/** Check whether the markers saved with the cached pair include the newest compartment. */
+export function cachedHistoryCoversLatestCompartment(
+    compartments: readonly Pick<Compartment, "sequence" | "endMessageId">[],
+    m0MaxSequence: number,
+    historyEndMessageId: string | null,
+): boolean {
+    const latest = compartments.at(-1);
+    if (!latest || latest.sequence <= m0MaxSequence) return true;
+    // A partial cut can leave multiple compartments ending in the same message.
+    // The m[1] boundary only stores the message ID, so it is not proof in that case.
+    return (
+        !!historyEndMessageId &&
+        latest.endMessageId === historyEndMessageId &&
+        !compartments.some(
+            (other) => other !== latest && other.endMessageId === historyEndMessageId,
+        )
+    );
+}
+
 /**
  * Look up compartments whose stored `end_message_id` matches the given
  * OpenCode message id. Returns an ARRAY — schema only enforces
  * `UNIQUE(session_id, sequence)`, NOT `(session_id, end_message_id)`, so
  * a future bug could in principle leave two rows sharing a boundary. The
  * marker drain's `validatePendingTarget` treats `length > 1` as a schema
- * invariant violation and bails to stale-skip (plan v6 section 5).
+ * invariant violation and skips the pending marker as stale.
  *
  * Normal path: exactly one match → caller treats it as the target row.
  */
@@ -373,6 +411,7 @@ export function replaceAllCompartments(
 ): void {
     const now = Date.now();
     db.transaction(() => {
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -384,6 +423,12 @@ export function replaceAllCompartments(
         }
         invalidateAutoEmbedSession(sessionId);
         insertCompartmentRows(db, sessionId, compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            compartments.some((row) => !isNoContentCompartment(row)),
+        );
     }).immediate();
 }
 
@@ -401,6 +446,10 @@ export function appendCompartments(
     const now = Date.now();
     db.transaction(() => {
         insertCompartmentRows(db, sessionId, compartments, now);
+        // A no-content row leaves the mark for the trigger reader, which drops
+        // it without an inspection once the new boundary has passed the gap.
+        if (compartments.some((row) => !isNoContentCompartment(row)))
+            clearPublishedHistoryGapMark(db, sessionId);
     }).immediate();
 }
 
@@ -438,6 +487,7 @@ export function replaceAllCompartmentState(
 ): void {
     const now = Date.now();
     db.transaction(() => {
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -451,6 +501,12 @@ export function replaceAllCompartmentState(
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
 
         insertCompartmentRows(db, sessionId, compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            compartments.some((row) => !isNoContentCompartment(row)),
+        );
         insertFactRows(db, sessionId, facts, now);
 
         clearCachedM0M1(db, sessionId);
@@ -477,6 +533,7 @@ export function replaceAllCompartmentStateAndBumpDepth(
             return false;
         }
 
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -490,6 +547,12 @@ export function replaceAllCompartmentStateAndBumpDepth(
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
 
         insertCompartmentRows(db, sessionId, compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            compartments.some((row) => !isNoContentCompartment(row)),
+        );
         insertFactRows(db, sessionId, facts, now);
 
         clearCachedM0M1(db, sessionId);
@@ -570,7 +633,42 @@ export interface RecompStaging {
     compartments: CompartmentInput[];
     facts: Array<{ category: string; content: string }>;
     passCount: number;
+    keptByCut: boolean;
     lastEndMessage: number;
+}
+
+const RECOMP_METADATA_PREFIX = "__mc_recomp_";
+const KEPT_RECOMP_PREFIX_CATEGORY = `${RECOMP_METADATA_PREFIX}verified_prefix`;
+
+// When a message changes while /ctx-recomp runs, the rebuild deletes the staged
+// summaries whose prompts read that message and keeps the earlier ones. Those
+// kept summaries may be resumed only by a run that still holds the in-memory
+// record of what each prompt read, so staging must say durably that it was
+// kept this way. This row says it. It lives in the staging fact table because
+// this release line takes no schema change; released rebuild runners read
+// staging facts but neither send them to the model nor publish them.
+export function markRecompStagingKept(db: Database, sessionId: string, passCount: number): void {
+    db.prepare(
+        "INSERT INTO recomp_facts (session_id, category, content, pass_number, created_at, harness) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(
+        sessionId,
+        KEPT_RECOMP_PREFIX_CATEGORY,
+        String(passCount),
+        passCount,
+        Date.now(),
+        getHarness(),
+    );
+}
+
+function readRecompStagingFacts(rows: RecompStaging["facts"], storedCount: number) {
+    const marker = rows.find((row) => row.category === KEPT_RECOMP_PREFIX_CATEGORY);
+    // Keep the count in content as well, so the existing fact read is sufficient.
+    const markedCount = Number(marker?.content);
+    return {
+        facts: rows.filter((row) => !row.category.startsWith(RECOMP_METADATA_PREFIX)),
+        keptByCut: marker !== undefined,
+        passCount: Number.isSafeInteger(markedCount) && markedCount > 0 ? markedCount : storedCount,
+    };
 }
 
 /** Append one pass's results to the staging tables. */
@@ -580,6 +678,7 @@ export function saveRecompStagingPass(
     passNumber: number,
     compartments: CompartmentInput[],
     facts: Array<{ category: string; content: string }>,
+    keptPrefixPassCount?: number,
 ): void {
     const now = Date.now();
     db.transaction(() => {
@@ -618,6 +717,9 @@ export function saveRecompStagingPass(
         );
         for (const f of facts) {
             factStmt.run(sessionId, f.category, f.content, passNumber, now, getHarness());
+        }
+        if (keptPrefixPassCount !== undefined) {
+            markRecompStagingKept(db, sessionId, keptPrefixPassCount);
         }
     }).immediate();
 }
@@ -659,8 +761,7 @@ export function getRecompStaging(db: Database, sessionId: string): RecompStaging
 
     return {
         compartments,
-        facts: factRows,
-        passCount: maxPass,
+        ...readRecompStagingFacts(factRows, maxPass),
         lastEndMessage: lastEnd,
     };
 }
@@ -681,6 +782,7 @@ export function promoteRecompStaging(
                 const staging = getRecompStaging(db, sessionId);
                 if (!staging || staging.compartments.length === 0) return null;
 
+                const previousCoverage = readSummaryCoverage(db, sessionId);
                 deleteChunkEmbedBackoffForSession(db, sessionId);
                 const deleted = db
                     .prepare("DELETE FROM compartments WHERE session_id = ?")
@@ -695,6 +797,12 @@ export function promoteRecompStaging(
                 invalidateAutoEmbedSession(sessionId);
                 db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
                 insertCompartmentRows(db, sessionId, staging.compartments, now);
+                settleHistoryGapAfterReplacement(
+                    db,
+                    sessionId,
+                    previousCoverage,
+                    staging.compartments.some((row) => !isNoContentCompartment(row)),
+                );
                 insertFactRows(db, sessionId, staging.facts, now);
                 db.prepare("DELETE FROM recomp_compartments WHERE session_id = ?").run(sessionId);
                 db.prepare("DELETE FROM recomp_facts WHERE session_id = ?").run(sessionId);
@@ -721,6 +829,7 @@ export function promoteRecompStaging(
             return null;
         }
         // Replace real tables
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -734,6 +843,12 @@ export function promoteRecompStaging(
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
 
         insertCompartmentRows(db, sessionId, staging.compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            staging.compartments.some((row) => !isNoContentCompartment(row)),
+        );
         insertFactRows(db, sessionId, staging.facts, now);
 
         // Clear staging
@@ -925,7 +1040,7 @@ export function getUncoveredCompartmentEndsThrough(
             `SELECT k.end_message_id, k.end_message,
                 n.start_message_id AS successor_id, n.start_message AS successor_start FROM compartments k
          LEFT JOIN compartments n ON n.session_id = k.session_id AND n.sequence = k.sequence + 1
-         WHERE k.session_id = ?1 AND k.end_message <= ?2 AND k.end_message > ?3 AND k.end_block_index IS NOT NULL
+         WHERE k.session_id = ? AND k.end_message <= ? AND k.end_message > ? AND k.end_block_index IS NOT NULL
            AND NOT COALESCE(n.sequence IS NOT NULL AND (
                (n.start_message_id = k.end_message_id AND n.start_block_index > k.end_block_index)
                OR n.start_message = k.end_message + 1), 0)

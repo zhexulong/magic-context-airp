@@ -39,6 +39,11 @@ import { buildMockHistorianPayload } from "../src/mock-historian";
 const HISTORIAN_MARKER = "the hippocampus of a long-running coding agent";
 const WALL_TOKENS = 40_000;
 const TURNS = 18;
+// The mock reports a larger limit than it enforces. Leave enough room under
+// the wall for the recovery request to fit even if the system prompt or tool
+// descriptions grow slightly.
+const E_USER_BALLAST_TOKENS = 1_250;
+const E_RECOVERY_MARGIN_TOKENS = 1_000;
 
 function isHistorian(body: Record<string, unknown>): boolean {
     const sys = body.system;
@@ -74,6 +79,8 @@ interface TurnRecord {
     compartments: number;
     executeDecisions: number;
     deferDecisions: number;
+    cacheExpired: boolean;
+    rewritePermitted: boolean;
     rematerialized: number;
     overflowDetected: number;
     bumpedTo95: number;
@@ -228,6 +235,8 @@ async function runCase(args: {
             compartments: h.countCompartments(sessionId),
             executeDecisions: countLines(lines, "decision=execute"),
             deferDecisions: countLines(lines, "decision=defer"),
+            cacheExpired: lines.some((line) => line.includes("cache_expired=true")),
+            rewritePermitted: lines.some((line) => line.includes("rewrite permission: allowed=true")),
             rematerialized: countLines(lines, "rematerialized=true"),
             overflowDetected: countLines(lines, "overflow detected"),
             bumpedTo95: countLines(lines, "bumping percentage to 95%"),
@@ -281,7 +290,7 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
     );
 
     it(
-        "D: case A with a short cache TTL: an idle past the TTL produces an execute pass",
+        "D: a confirmed cache expiry neither rebuilds nor recovers from an unrecognised engine rejection",
         async () => {
             const { turns } = await runCase({
                 label: "D",
@@ -294,9 +303,23 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             });
             const wallTurn = firstRejected(turns);
             expect(wallTurn).toBeDefined();
-            // The rejected request does not refresh the idle clock, so the first
-            // pass after the idle is a scheduler execute.
-            expect(turns.find((turn) => turn.turn === (wallTurn ?? 0) + 1)?.executeDecisions).toBe(1);
+            const wall = turns.find((turn) => turn.turn === wallTurn)!;
+            const expired = turns.find((turn) => turn.turn === wall.turn + 1);
+            // The rejected request did not supply an overflow signal or refresh
+            // the clock. An expired provider cache alone is no reason to change the
+            // part of the request the provider had cached: resending the same bytes
+            // costs the same, and a provider that signs a model's thinking blocks
+            // against the bytes before them rejects those blocks once that changes.
+            expect(expired).toMatchObject({
+                cacheExpired: true,
+                executeDecisions: 0,
+                deferDecisions: 1,
+                rewritePermitted: false,
+                rematerialized: 0,
+                rejected: true,
+                storedInputTokens: wall.storedInputTokens,
+                needsEmergencyRecovery: 0,
+            });
         },
         900_000,
     );
@@ -328,15 +351,28 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             const { turns } = await runCase({
                 label: "E",
                 modelContextLimit: 200_000,
+                userBallastTokens: E_USER_BALLAST_TOKENS,
                 wallErrorMessage: () =>
                     "AI_APICallError: prepared prompt exceeds Engine max_context 262144",
             });
             const wallTurn = firstRejected(turns);
             expect(wallTurn).toBeDefined();
+            expect(turns.find((turn) => turn.turn === wallTurn)?.mainRequestTokens).toBeGreaterThan(
+                WALL_TOKENS,
+            );
             expect(turns.some((turn) => turn.detectedContextLimit === 262144)).toBe(true);
             expect(turns.some((turn) => turn.overflowDetected > 0)).toBe(true);
             const next = turns.find((turn) => turn.turn === (wallTurn ?? 0) + 1);
             expect(next?.bumpedTo95).toBe(1);
+            const recoveryTokens = next?.mainRequestTokens;
+            if (recoveryTokens == null) {
+                throw new Error("Case E's recovery request did not reach the mock provider");
+            }
+            const room = WALL_TOKENS - recoveryTokens;
+            expect(
+                room,
+                `Case E's fixture lost its margin: the recovery request has ${room} tokens of room under the ${WALL_TOKENS}-token wall; need at least ${E_RECOVERY_MARGIN_TOKENS}. Recalibrate E_USER_BALLAST_TOKENS.`,
+            ).toBeGreaterThanOrEqual(E_RECOVERY_MARGIN_TOKENS);
             expect(next?.rejected).toBe(false);
         },
         900_000,

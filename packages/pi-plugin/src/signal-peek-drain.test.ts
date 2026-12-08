@@ -167,7 +167,9 @@ describe("source contract: peek-then-drain in runPipeline (history)", () => {
 		const segment = code.slice(idx, idx + 2400);
 		// The drain must mention historyRefreshSessions.delete and isCacheBusting
 		expect(segment).toContain("historyRefreshSessions.delete(args.sessionId)");
-		expect(segment).toMatch(/if\s*\(\s*args\.isCacheBusting\s*\)/);
+		expect(segment).toMatch(
+			/if\s*\(\s*args\.isCacheBusting\s*&&\s*prefixMutationAllowed\s*\)/,
+		);
 	});
 
 	test("deferred publication drains only on a bust-opportunity gate", () => {
@@ -229,12 +231,14 @@ describe("source contract: peek-then-drain in runPipeline (history)", () => {
 		// redesign (replaced by Channel 1 tool-result append + Channel 2
 		// sendUserMessage). Note nudges still run after the pipeline completes.
 		const pipelineIdx = code.search(
-			/const\s+result\s*=\s*await\s+(?:\b(?:guardAwait|budget\.waitMandatory)\(\s*)?runPipeline\(/,
+			/(?:const|let)\s+result\s*=\s*await\s+(?:\b(?:guardAwait|budget\.waitMandatory)\(\s*)?runPipeline\(/,
 		);
 		const noteIdx = code.indexOf("applyNoteNudges(");
 		expect(pipelineIdx).toBeGreaterThan(0);
 		expect(noteIdx).toBeGreaterThan(pipelineIdx);
-		expect(code).toContain("isCacheBusting || result.executedWorkThisPass");
+		expect(code).toMatch(
+			/isCacheBusting:\s*result\.prefixBustPermitted\s*&&\s*!result\.strictThinkingKept/,
+		);
 	});
 });
 
@@ -246,7 +250,7 @@ describe("source contract: peek-then-drain in runPipeline (pending materializati
 		// happens AFTER applyPendingOperations succeeds.
 		// Match across formatter line wraps with a tolerant regex.
 		expect(code).toMatch(
-			/const\s+hasPendingMaterializeSignal\s*=\s*hasPendingMaterialization\(/,
+			/(?:const|let)\s+hasPendingMaterializeSignal\s*=\s*!protectedSignedPrefix\s*&&\s*hasPendingMaterialization\(/,
 		);
 		// And confirm the variable is NOT directly assigned from the
 		// draining helper (regression guard for the pre-fix pattern).
@@ -257,15 +261,18 @@ describe("source contract: peek-then-drain in runPipeline (pending materializati
 
 	test("drain happens AFTER applyPendingOperations succeeds", () => {
 		// Find the gate body. After the applyPendingOperations call there
-		// must be a conditional consumePendingMaterialization drain
-		// guarded by hasPendingMaterializeSignal, all inside the same
-		// `if` block (so a throw from applyPendingOperations skips the drain).
+		// must be a conditional drain guarded by hasPendingMaterializeSignal,
+		// all inside the same `if` block (so a throw from
+		// applyPendingOperations skips the drain). The drain keeps a wrapup's
+		// request, which is spent only when its summary is served.
 		const idx = code.indexOf("applyPendingOperations(");
 		expect(idx).toBeGreaterThan(0);
 		const catchIndex = code.indexOf("} catch", idx);
 		expect(catchIndex).toBeGreaterThan(idx);
 		const segment = code.slice(idx, catchIndex);
-		expect(segment).toContain("consumePendingMaterialization(args.sessionId)");
+		expect(segment).toMatch(
+			/clearReclaimedMaterialization\(\s*pendingMaterializationSessions,\s*args\.sessionId,?\s*\)/,
+		);
 		expect(segment).toMatch(/if\s*\(\s*hasPendingMaterializeSignal\s*\)/);
 	});
 });
@@ -358,8 +365,13 @@ describe("source contract: peek-then-drain in before_agent_start (system prompt)
 	});
 
 	test("todowrite capture only accepts the built-in tool name", () => {
-		expect(code).toContain('b.name !== "todowrite"');
+		const capture = stripComments(
+			readFileSync(join(import.meta.dir, "todo-capture-pi.ts"), "utf-8"),
+		);
+		expect(code).toContain('event.toolName === "todowrite"');
+		expect(capture).toContain('b.name !== "todowrite"');
 		expect(code).not.toContain("^todo.*write");
+		expect(capture).not.toContain("^todo.*write");
 	});
 
 	test("project-docs m0 injection uses the flag independent of dreamer.disable", () => {
@@ -373,8 +385,24 @@ describe("source contract: peek-then-drain in before_agent_start (system prompt)
 		const idx = code.indexOf("if (result.hashChanged)");
 		expect(idx).toBeGreaterThan(0);
 		const segment = code.slice(idx, idx + 500);
-		expect(segment).toContain("signalPiHistoryRefresh(sessionId)");
-		expect(segment).toContain("signalPiSystemPromptRefresh(sessionId)");
-		expect(segment).toContain("signalPiPendingMaterialization(sessionId)");
+		expect(segment).toContain(
+			"signalPiSystemHashChange(sessionId, result.currentHash)",
+		);
+		const contextCode = stripComments(CONTEXT_HANDLER_SRC);
+		const start = contextCode.indexOf(
+			"export function signalPiSystemHashChange",
+		);
+		const end = contextCode.indexOf(
+			"function deferPiDeliveredSystemRefresh",
+			start,
+		);
+		expect(start).toBeGreaterThan(0);
+		expect(end).toBeGreaterThan(start);
+		const signals = contextCode.slice(start, end);
+		expect(signals).toContain("signalPiHistoryRefresh(sessionId)");
+		expect(signals).toContain("signalPiSystemPromptRefresh(sessionId)");
+		expect(signals).toContain(
+			'signalPiPendingMaterialization(sessionId, "system_hash")',
+		);
 	});
 });

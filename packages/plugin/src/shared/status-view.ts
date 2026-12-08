@@ -159,6 +159,7 @@ export interface StatusViewSource {
      */
     readonly dreamerTickFailure?: DreamerTickFailure | null;
     readonly dreamerFailures?: readonly { task: string; error: string }[];
+    readonly hiddenModelSkips?: readonly string[];
     readonly memoryCount: number;
     readonly sessionNoteCount?: number;
     readonly readySmartNoteCount?: number;
@@ -184,6 +185,8 @@ export interface StatusViewSource {
         readonly toVersion: number;
     };
     readonly hiddenVariantWarnings?: readonly string[];
+    readonly projectBindingWarning?: string;
+    readonly checkpointInstructions?: { readonly rows: number; readonly tokens: number };
 }
 
 declare const checkedStatusViewSource: unique symbol;
@@ -202,6 +205,13 @@ export interface StatusViewOptions {
     readonly version: string;
     /** Clock used for the cache "last response"/"remaining" values. */
     readonly now?: number;
+}
+
+export function checkpointInstructionStatusText(estimate: {
+    rows: number;
+    tokens: number;
+}): string {
+    return `${estimate.rows.toLocaleString()} update ${estimate.rows === 1 ? "row" : "rows"} (about ${estimate.tokens.toLocaleString()} tokens) since the last checkpoint. /compact removes them.`;
 }
 
 /**
@@ -471,13 +481,11 @@ function cacheRows(source: StatusViewSource, now: number): StatusRow[] {
             tone: source.cacheExpired ? "warning" : "muted",
         });
     }
+    // An expired cache no longer executes the queue: only the execute
+    // threshold (or a rebuild that happens anyway) lands queued drops.
     rows.push({
         label: "Auto-execute",
-        value: source.cacheExpired
-            ? "yes (expired)"
-            : neverExpires
-              ? `at ≥${threshold}`
-              : `at TTL or ≥${threshold}`,
+        value: `at ≥${threshold}`,
         tone: "muted",
     });
     return rows;
@@ -531,7 +539,7 @@ function dreamerUnsupportedRows(source: StatusViewSource): StatusRow[] {
 
 /** One row naming the stage that stopped the last maintenance pass, if one did. */
 function dreamerTickFailureRows(source: StatusViewSource, now: number): StatusRow[] {
-    const quotas = [
+    const quotas: StatusRow[] = [
         ...new Set(
             (source.dreamerFailures ?? []).flatMap((failure) => {
                 const quota = primaryQuotaDiagnostic(failure.error);
@@ -539,6 +547,15 @@ function dreamerTickFailureRows(source: StatusViewSource, now: number): StatusRo
             }),
         ),
     ].map((value): StatusRow => ({ label: "Dreamer quota", value, tone: "warning" }));
+    quotas.push(
+        ...(source.hiddenModelSkips ?? []).map(
+            (value): StatusRow => ({
+                label: "Hidden model quota",
+                value,
+                tone: "warning",
+            }),
+        ),
+    );
     const failure = source.dreamerTickFailure;
     if (!failure) return quotas;
     return [
@@ -673,7 +690,22 @@ function statusSections(source: StatusViewSource, now: number): StatusSection[] 
             ],
         },
         { title: "Cache TTL", labelWidth: 14, rows: cacheRows(source, now) },
-        { title: "History Compression", labelWidth: 14, rows: historyRows(source, now) },
+        {
+            title: "History Compression",
+            labelWidth: 14,
+            rows: [
+                ...historyRows(source, now),
+                ...(source.checkpointInstructions?.tokens
+                    ? [
+                          {
+                              label: "Instructions",
+                              value: checkpointInstructionStatusText(source.checkpointInstructions),
+                              tone: "muted" as const,
+                          },
+                      ]
+                    : []),
+            ],
+        },
         ...configSection,
         {
             title: "Memory",
@@ -698,6 +730,9 @@ function warningBlock(source: StatusViewSource): StatusWarning[] {
               ]
             : []),
         ...(source.hiddenVariantWarnings ?? []).map((text) => ({ text, tone: "warning" as const })),
+        ...(source.projectBindingWarning
+            ? [{ text: source.projectBindingWarning, tone: "warning" as const }]
+            : []),
         ...(source.configReloadFailure
             ? [
                   {

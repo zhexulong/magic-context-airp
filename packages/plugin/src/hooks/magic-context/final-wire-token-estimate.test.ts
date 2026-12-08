@@ -1,19 +1,29 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { runMigrations } from "../../features/magic-context/migrations";
+import { initializeDatabase } from "../../features/magic-context/storage-db";
 import {
     __resetToolDefinitionMeasurements,
-    getLargestMeasuredToolDefinitionTokens,
+    getSessionToolDefinitionTokens,
+    loadToolDefinitionMeasurements,
     recordToolDefinition,
+    setDatabase,
 } from "../../features/magic-context/tool-definition-tokens";
+import * as logger from "../../shared/logger";
+import { Database } from "../../shared/sqlite";
+import { closeQuietly } from "../../shared/sqlite-helpers";
 import { outgoingContextRefusal } from "./emergency-fail-closed";
 import {
     createFinalWireUsageTracker,
     describeFinalWireTail,
     estimateFinalWireInputTokens,
+    estimateMessageTokens,
     estimateOutgoingWireForRefusal,
     type FinalWireTokenEstimate,
+    openCode2ThinkingPayload,
 } from "./final-wire-token-estimate";
 import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
+import * as tokenCount from "./token-count-exact";
 
 const MODEL = { providerID: "test-provider", modelID: "test-model", agentName: "build" };
 
@@ -44,20 +54,29 @@ it("healthy refusal settles over and under byte bounds without token counts", ()
 it("uncertain refusal bounds pathological text without changing shared tokenization", () => {
     const ordinary = estimateTokens("ordinary words");
     recordToolDefinition(MODEL.providerID, MODEL.modelID, MODEL.agentName, "read", "Read", {});
-    const text = "x".repeat(16385);
-    const startedAt = performance.now();
-    const result = estimateOutgoingWireForRefusal(
-        { messages: [toolMessage(text)], systemPromptTokens: 100, ...MODEL },
-        10000,
-    );
-    expect(result.messageTokens.toolCall).toBeGreaterThanOrEqual(Buffer.byteLength(text));
-    expect(result.refusalGrade).toBe(false);
-    expect(performance.now() - startedAt).toBeLessThan(1000);
-    expect(estimateTokens("ordinary words")).toBe(ordinary);
+    const encode = spyOn(tokenCount, "countTokensExactly");
+    try {
+        for (const scale of [1, 4]) {
+            const text = "x".repeat(16_385 * scale);
+            const result = estimateOutgoingWireForRefusal(
+                { messages: [toolMessage(text)], systemPromptTokens: 100, ...MODEL },
+                10_000 * scale,
+            );
+            // Refusal must not send the oversized field through the token encoder.
+            expect(encode.mock.calls.filter(([, input]) => input === text)).toHaveLength(0);
+            expect(result.messageTokens.toolCall).toBeGreaterThanOrEqual(Buffer.byteLength(text));
+            expect(result.refusalGrade).toBe(false);
+        }
+        expect(estimateTokens("ordinary words")).toBe(ordinary);
+        expect(encode).toHaveBeenLastCalledWith(expect.anything(), "ordinary words");
+    } finally {
+        encode.mockRestore();
+    }
 });
 
 it("borrowed tool definitions and family fallback are admission-only even on complete over-limit envelopes", () => {
-    recordToolDefinition("other", "route", "build", "probe", "word ".repeat(20000), {});
+    // The session's last request flew another route; this route is unmeasured.
+    recordToolDefinition("other", "route", "build", "probe", "word ".repeat(20000), {}, "session");
     const messages = [toolMessage("word ".repeat(20000))];
     const borrowed = estimateFinalWireInputTokens({
         messages,
@@ -65,6 +84,7 @@ it("borrowed tool definitions and family fallback are admission-only even on com
         providerID: "anthropic",
         modelID: "claude-fable-5-1",
         agentName: "build",
+        sessionId: "session",
     });
     expect(borrowed.trusted).toBe(true);
     expect(borrowed.tokens).toBeGreaterThan(16000);
@@ -141,6 +161,156 @@ it("OpenCode correlated provider usage wins over full-prefix estimates and rejec
         {},
     );
     expect(tracker.estimate("session", { messages, ...envelope }).refusalBasis).toBe("calibrated");
+});
+
+it("rows reloaded at startup stop disabling provider-measured evidence once the route flies", () => {
+    // Before a restart the route offered read and lsp. After it, the host
+    // offers only read: the reloaded lsp row, whose content this process never
+    // measured, must not keep every later request from reusing provider usage.
+    const route = { providerID: "anthropic", modelID: "claude-fable-5-1", agentName: "build" };
+    const db = new Database(":memory:");
+    try {
+        initializeDatabase(db);
+        runMigrations(db);
+        setDatabase(db);
+        for (const tool of ["read", "lsp"])
+            recordToolDefinition(route.providerID, route.modelID, route.agentName, tool, tool, {});
+        __resetToolDefinitionMeasurements();
+        loadToolDefinitionMeasurements(db);
+        setDatabase(db);
+        recordToolDefinition(route.providerID, route.modelID, route.agentName, "read", "read", {});
+        const tracker = createFinalWireUsageTracker();
+        const prefix = [
+            { info: { id: "input", role: "user" }, parts: [{ type: "text", text: "hello" }] },
+        ] as MessageLike[];
+        const envelope = { systemPromptTokens: 100, systemPromptHash: "system-v1", ...route };
+        tracker.capture("restarted", { messages: prefix, ...envelope });
+        const reply = {
+            info: {
+                id: "reply",
+                role: "assistant",
+                parentID: "input",
+                ...route,
+                finish: "stop",
+                time: { completed: Date.now() + 1 },
+                tokens: { input: 100, cache: { read: 20, write: 10 } },
+            },
+            parts: [{ type: "text", text: "New reply" }],
+        } as unknown as MessageLike;
+        const measured = tracker.estimate("restarted", {
+            messages: [...prefix, reply],
+            ...envelope,
+        });
+        expect(measured.refusalBasis).toBe("provider-prefix");
+    } finally {
+        closeQuietly(db);
+    }
+});
+
+it("signed requests use exact provider-prefix fit and emit one estimate drift line", () => {
+    const route = { providerID: "anthropic", modelID: "claude-opus-5-5", agentName: "build" };
+    recordToolDefinition(route.providerID, route.modelID, route.agentName, "probe", "A probe", {});
+    const tracker = createFinalWireUsageTracker();
+    const prefix = [
+        {
+            info: { id: "signed", role: "assistant" },
+            parts: [
+                {
+                    type: "thinking",
+                    thinking: "A kept thought",
+                    signature: "opaque".repeat(50_000),
+                },
+            ],
+        },
+        { info: { id: "input", role: "user" }, parts: [{ type: "text", text: "Continue" }] },
+    ] as unknown as MessageLike[];
+    const envelope = { ...route, systemPromptTokens: 100, systemPromptHash: "stable" };
+    tracker.capture("signed-session", { ...envelope, messages: prefix });
+    const reply = {
+        info: {
+            id: "reply",
+            role: "assistant",
+            parentID: "input",
+            ...route,
+            finish: "tool-calls",
+            time: { completed: Date.now() + 1 },
+            tokens: { input: 657_477, cache: { read: 0, write: 0 } },
+        },
+        parts: [{ type: "thinking", thinking: "Next thought", signature: "opaque".repeat(50_000) }],
+    } as unknown as MessageLike;
+    const log = spyOn(logger, "sessionLog");
+    try {
+        const estimate = tracker.estimate("signed-session", {
+            ...envelope,
+            messages: [...prefix, reply],
+        });
+        expect(estimate.refusalBasis).toBe("provider-prefix");
+        expect(estimate.refusalTokens).toBeGreaterThanOrEqual(657_477);
+        expect(estimate.refusalTokens).toBeLessThan(658_477);
+        const drift = log.mock.calls.filter((call) =>
+            String(call[1]).includes("thinking estimate drift:"),
+        );
+        expect(drift).toHaveLength(1);
+        expect(String(drift[0]?.[1])).toContain("provider=657477 ratio=");
+        tracker.capture("signed-session", { ...envelope, messages: [...prefix, reply] });
+        expect(
+            log.mock.calls.filter((call) => String(call[1]).includes("thinking estimate drift:")),
+        ).toHaveLength(1);
+        log.mockClear();
+        const warm = createFinalWireUsageTracker();
+        warm.capture("warm-session", { ...envelope, messages: prefix });
+        const changed = structuredClone(prefix);
+        (changed[0]!.parts[0] as { thinking: string }).thinking = "Changed head on this request";
+        warm.capture("warm-session", {
+            ...envelope,
+            messages: [
+                ...changed,
+                {
+                    ...reply,
+                    info: { ...reply.info, time: { completed: Date.now() + 1 } },
+                } as unknown as MessageLike,
+            ],
+        });
+        expect(
+            log.mock.calls.filter((call) => String(call[1]).includes("thinking estimate drift:")),
+        ).toHaveLength(1);
+    } finally {
+        log.mockRestore();
+    }
+});
+
+it("opaque fallback telemetry logs once on execute and warm capture", () => {
+    const route = { providerID: "anthropic", modelID: "claude-opus-5-5", agentName: "build" };
+    recordToolDefinition(route.providerID, route.modelID, route.agentName, "probe", "A probe", {});
+    const input = {
+        ...route,
+        systemPromptTokens: 100,
+        systemPromptHash: "stable",
+        messages: [
+            { info: { id: "input", role: "user" }, parts: [{ type: "text", text: "Continue" }] },
+            {
+                info: { id: "hidden", role: "assistant" },
+                parts: [{ type: "thinking", thinking: "", signature: "opaque" }],
+            },
+        ] as unknown as MessageLike[],
+    };
+    const tracker = createFinalWireUsageTracker();
+    const log = spyOn(logger, "sessionLog");
+    try {
+        tracker.estimate("opaque-session", input, 872_000);
+        tracker.capture("opaque-session", input);
+        expect(
+            log.mock.calls.filter((call) => String(call[1]).includes("opaque thinking fallback:")),
+        ).toHaveLength(1);
+        log.mockClear();
+        tracker.capture("opaque-session", input);
+        expect(
+            log.mock.calls.filter((call) => String(call[1]).includes("opaque thinking fallback:")),
+        ).toHaveLength(1);
+        expect(String(log.mock.calls[0]?.[1])).toContain("steps=1 tokensPerStep=1000");
+    } finally {
+        log.mockRestore();
+    }
 });
 
 it("OpenCode measured preceding overflow does not refuse a fitting protected subset", () => {
@@ -321,7 +491,15 @@ it("unknown-model fit inflates raw mass instead of admitting a locally-fitting r
     expect(result.trusted).toBe(true);
 });
 it("uses a conservative measured tool-definition envelope when the current model is unmeasured", () => {
-    recordToolDefinition("test-provider", "measured-model", "build", "read", "A".repeat(4000), {});
+    recordToolDefinition(
+        "test-provider",
+        "measured-model",
+        "build",
+        "read",
+        "A".repeat(4000),
+        {},
+        "switching-session",
+    );
     const result = estimateFinalWireInputTokens({
         messages: [
             {
@@ -333,11 +511,47 @@ it("uses a conservative measured tool-definition envelope when the current model
         providerID: "test-provider",
         modelID: "unmeasured-model",
         agentName: "build",
+        sessionId: "switching-session",
     });
     expect(result.trusted).toBe(true);
     expect(result.toolDefinitionTokens).toBeGreaterThanOrEqual(
-        2 * (getLargestMeasuredToolDefinitionTokens() ?? 0),
+        2 * (getSessionToolDefinitionTokens("switching-session") ?? 0),
     );
+});
+
+it("a route with no measurement never borrows another session's or the largest stored tool set", () => {
+    // Another session's request on another route carried a very large tool set.
+    recordToolDefinition(
+        "test-provider",
+        "measured-model",
+        "build",
+        "mcp_everything",
+        "word ".repeat(20_000),
+        {},
+        "other-session",
+    );
+    const request = {
+        messages: [
+            {
+                info: { id: "m", role: "user" },
+                parts: [{ type: "text", text: "hello" }],
+            } as MessageLike,
+        ],
+        systemPromptTokens: 10_000,
+        providerID: "test-provider",
+        modelID: "unmeasured-model",
+        agentName: "build",
+    };
+    for (const result of [
+        estimateFinalWireInputTokens({ ...request, sessionId: "new-session" }),
+        estimateFinalWireInputTokens(request),
+    ]) {
+        expect(result.toolDefinitionsMeasured).toBe(false);
+        expect(result.toolDefinitionTokens).toBeUndefined();
+        // Pressure counts the request's own content only.
+        expect(result.pressureTokens ?? 0).toBeLessThan(11_000);
+        expect(result.trusted).toBe(false);
+    }
 });
 
 it("unsupported nontext parts never produce a trusted fit estimate", () => {
@@ -381,4 +595,43 @@ it("nonfinite system mass cannot be trusted even with known tool definitions", (
         systemPromptTokens: Number.POSITIVE_INFINITY,
     });
     expect(result.trusted).toBe(false);
+});
+
+describe("OpenCode 2 signature-only reasoning", () => {
+    const conversation = (part: Record<string, unknown>) =>
+        estimateMessageTokens({
+            info: { id: "a", role: "assistant" },
+            parts: [part],
+        } as unknown as MessageLike).conversation;
+    const opaqueCharge = conversation({
+        type: "reasoning",
+        text: "",
+        metadata: { anthropic: { signature: "sig" } },
+    });
+
+    it("charges a signature under providerMetadata or in encrypted like OpenCode 1's metadata", () => {
+        expect(opaqueCharge).toBeGreaterThan(0);
+        for (const part of [
+            { type: "reasoning", text: "", providerMetadata: { anthropic: { signature: "sig" } } },
+            // Vertex and other Anthropic routes key the record by their own name.
+            {
+                type: "reasoning",
+                text: "",
+                providerMetadata: { "google-vertex-anthropic": { signature: "sig" } },
+            },
+            { type: "reasoning", text: "", encrypted: "sig" },
+            { type: "reasoning", text: "", providerMetadata: { anthropic: { redactedData: "x" } } },
+        ])
+            expect(conversation(part)).toBe(opaqueCharge);
+    });
+
+    it("charges nothing for a part OpenCode 2 skips: no text and no usable signature", () => {
+        for (const part of [
+            { type: "reasoning", text: "" },
+            { type: "reasoning", text: "", providerMetadata: { anthropic: { signature: "  " } } },
+            { type: "reasoning", text: "", providerMetadata: { anthropic: {} } },
+        ])
+            expect(conversation(part)).toBe(0);
+        expect(openCode2ThinkingPayload({ type: "reasoning", text: "" })).toBeUndefined();
+    });
 });

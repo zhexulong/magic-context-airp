@@ -27,6 +27,18 @@ export function validateMemorySourceRef(sourceRef: string): asserts sourceRef is
     }
 }
 
+/** Format an opaque `pi-range` ref safely even when a session ID contains colons or whitespace. */
+export function buildPiRangeMemorySourceRef(
+    sessionId: string,
+    startMessage: number,
+    endMessage: number,
+): MemorySourceRef {
+    const encodedSession = encodeURIComponent(sessionId);
+    const ref = `pi-range:${encodedSession}:${startMessage}:${endMessage}`;
+    validateMemorySourceRef(ref);
+    return ref;
+}
+
 function validateInput({ projectPath, sourceRef }: MemorySourceExclusionInput): void {
     if (typeof projectPath !== "string" || projectPath.length === 0) {
         throw new Error("Invalid memory source exclusion project path");

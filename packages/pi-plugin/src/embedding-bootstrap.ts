@@ -10,8 +10,12 @@ import {
 	unregisterProjectEmbedding,
 	unregisterProjectShadowEmbedding,
 } from "@magic-context/core/features/magic-context/memory/embedding";
+import { preflightLocalEmbeddingPooling } from "@magic-context/core/features/magic-context/memory/local-embedding-pooling";
 import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
-import { drainProjectEmbeddingIdentityMaintenance } from "@magic-context/core/features/magic-context/project-embedding-registry";
+import {
+	awaitEmbeddingProviderDisposals,
+	drainProjectEmbeddingIdentityMaintenance,
+} from "@magic-context/core/features/magic-context/project-embedding-registry";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	handleUntrustedLoad,
@@ -19,6 +23,7 @@ import {
 } from "@magic-context/core/plugin/embedding-bootstrap-helpers";
 import { resolveEmbeddingRouting } from "@magic-context/core/plugin/embedding-routing";
 import { log } from "@magic-context/core/shared/logger";
+
 import { loadPiConfigDetailed } from "./config";
 
 interface RegistrationFingerprint {
@@ -60,16 +65,41 @@ function configFingerprint(paths: readonly string[]): string {
 		.join("|");
 }
 
-export function unregisterPiProjectEmbeddings(db: ContextDatabase): void {
-	for (const identity of registeredIdentitiesByDatabase.get(db) ?? [])
-		unregisterProjectEmbedding(identity);
+/**
+ * Unregister every project this database registered and dispose their
+ * providers. The registry is cleared at once; the returned promise settles when
+ * the providers are disposed, which for a local model means its worker thread
+ * has finished any running inference and exited.
+ */
+export function unregisterPiProjectEmbeddings(
+	db: ContextDatabase,
+): Promise<void> {
+	const disposals = [...(registeredIdentitiesByDatabase.get(db) ?? [])].map(
+		(identity) => unregisterProjectEmbedding(identity),
+	);
 	registeredIdentitiesByDatabase.delete(db);
 	registrationFingerprintsByDatabase.get(db)?.clear();
+	return Promise.all(disposals).then(() => {});
+}
+
+/**
+ * Unregister this database's projects and wait until every embedding provider
+ * disposal has settled, including providers that a configuration change or
+ * observation mode retired earlier and that no registration reaches any more.
+ */
+export function shutdownPiProjectEmbeddings(
+	db: ContextDatabase,
+): Promise<void> {
+	return Promise.all([
+		unregisterPiProjectEmbeddings(db),
+		awaitEmbeddingProviderDisposals(),
+	]).then(() => {});
 }
 
 export async function ensureProjectRegisteredFromPiDirectory(
 	directory: string,
 	db: ContextDatabase,
+	options: { preflightLocalPooling?: boolean } = {},
 ): Promise<void> {
 	const detailed = loadPiConfigDetailed({ cwd: directory });
 	const projectIdentity = resolveProjectIdentityForSession(
@@ -83,7 +113,12 @@ export async function ensureProjectRegisteredFromPiDirectory(
 		registrationFingerprintsByDatabase.set(db, registrationFingerprints);
 	}
 	const cached = registrationFingerprints.get(projectIdentity);
-	if (cached && configFingerprint(cached.paths) === cached.fingerprint) {
+	// Pooling metadata can become available without a configuration change.
+	if (
+		!options.preflightLocalPooling &&
+		cached &&
+		configFingerprint(cached.paths) === cached.fingerprint
+	) {
 		// Config caching must not cache away resumable database maintenance.
 		await drainProjectEmbeddingIdentityMaintenance(db, projectIdentity);
 		return;
@@ -107,6 +142,11 @@ export async function ensureProjectRegisteredFromPiDirectory(
 		memoryEnabled: detailed.config.memory.enabled,
 		gitCommitEnabled: detailed.config.memory.git_commit_indexing.enabled,
 	};
+	if (options.preflightLocalPooling && routing.primary.provider === "local") {
+		await preflightLocalEmbeddingPooling(
+			routing.primary.model ?? "Xenova/all-MiniLM-L6-v2",
+		);
+	}
 	let registered = registeredIdentitiesByDatabase.get(db);
 	if (!registered) {
 		registered = new Set();

@@ -10,7 +10,7 @@
  * shared context.db could name its sessions. The whole run lives under a
  * throwaway root; `lsof` on the host process shows which databases it holds.
  */
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../src/test-db";
 import { afterAll, describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
@@ -22,6 +22,7 @@ import { prepareContextDatabase } from "../src/prepare-context-db";
 
 let pi: PiTestHarness | null = null;
 const originalLogPath = process.env.MAGIC_CONTEXT_LOG_PATH;
+const BACKFILL_WATCHDOG_MS = 20 * 60_000;
 
 afterAll(async () => {
     await pi?.dispose();
@@ -63,7 +64,7 @@ describe("pi started in the home directory", () => {
             // waiting for their timestamps, which the boot backfill fills from
             // OpenCode's store. Only an OpenCode process may do that.
             prepareContextDatabase(dataDir);
-            const seed = new Database(join(dataDir, "cortexkit", "magic-context", "context.db"));
+            const seed = openTestDb(join(dataDir, "cortexkit", "magic-context", "context.db"));
             try {
                 const insertFts = seed.prepare(
                     "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, 'user', ?)",
@@ -80,6 +81,9 @@ describe("pi started in the home directory", () => {
                 // A fresh store marks the backfill done; reopen it for these rows.
                 seed.prepare(
                     "UPDATE message_time_backfill_state SET cursor_session_id = '', cursor_ordinal = 0, completed = 0",
+                ).run();
+                seed.prepare(
+                    "UPDATE message_fts_rowid_map_backfill_state SET watermark_rowid = 0, completed = 0 WHERE id = 1",
                 ).run();
             } finally {
                 seed.close();
@@ -105,26 +109,31 @@ describe("pi started in the home directory", () => {
             const pid = pi.hostPid;
             if (pid === undefined) throw new Error("Pi host pid unavailable");
 
-            const seenDatabases = new Set<string>();
-            const sample = () => {
-                for (const path of openDatabasePaths(pid)) seenDatabases.add(path);
-            };
-            sample();
+            const readRowidBackfill = pi.contextDb().prepare(
+                "SELECT completed FROM message_fts_rowid_map_backfill_state WHERE id = 1",
+            );
+            await pi.waitFor(() => {
+                const state = readRowidBackfill.get() as { completed: number } | null;
+                return state?.completed === 1;
+            }, { timeoutMs: BACKFILL_WATCHDOG_MS, label: "Pi startup rowid-map backfill committed" })
+                .catch((error: unknown) => {
+                    const tail = existsSync(logPath) ? readFileSync(logPath, "utf8").slice(-8000) : "(no plugin log)";
+                    throw new Error(`Watchdog waiting for Pi startup rowid-map backfill\n${tail}`, { cause: error });
+                });
+
+            pi.mock.setDefault({ text: "Home index milestone seen.", usage: { input_tokens: 100, output_tokens: 8 } });
             const turn = await pi.sendPrompt("please summarise what you can see here", {
                 timeoutMs: 120_000,
             });
             expect(turn.exitCode === null || turn.exitCode === 0).toBe(true);
-            sample();
-            // Background maintenance (the boot backfills, the dreamer startup
-            // tick) waits out a fixed 120-second boot-quiet period; sample
-            // until well past it so that work has run.
-            const quietEndsAt = Date.now() + 130_000;
-            while (Date.now() < quietEndsAt) {
-                await Bun.sleep(5_000);
-                sample();
-            }
+            expect(turn.stdout).toContain("Home index milestone seen.");
 
-            const databases = [...seenDatabases].sort();
+            // Inspect the real bundle after the common index backfill and one
+            // complete turn, when the import or backfill of an OpenCode store
+            // would normally have run. This snapshot cannot prove a file was never opened. The joined
+            // proof is "Pi startup maps FTS rows without importing or backfilling
+            // the OpenCode store" in startup-maintenance-policy.test.ts.
+            const databases = openDatabasePaths(pid).sort();
             console.log(`[lsof] Pi host ${pid} database files:\n  ${databases.join("\n  ")}`);
             // lsof works and sees the host's own store.
             expect(databases.some((path) => path.endsWith("context.db"))).toBe(true);
@@ -142,8 +151,14 @@ describe("pi started in the home directory", () => {
             expect(log).not.toContain("registered embedding config for project");
             expect(log).not.toContain("[dreamer] registered project");
 
-            const contextDb = new Database(pi.contextDbPath(), { readonly: true });
+            const contextDb = openTestDb(pi.contextDbPath(), { readonly: true });
             try {
+                expect(contextDb.prepare(
+                    "SELECT cursor_session_id, cursor_ordinal, completed FROM message_time_backfill_state WHERE id = 1",
+                ).get()).toEqual({ cursor_session_id: "", cursor_ordinal: 0, completed: 0 });
+                expect(contextDb.prepare(
+                    "SELECT COUNT(*) AS count FROM message_fts_rowid_map WHERE session_id = 'ses_other_project' AND message_time_ms IS NULL",
+                ).get()).toEqual({ count: 20 });
                 const blank = contextDb
                     .prepare("SELECT COUNT(*) AS count FROM session_projects WHERE TRIM(project_path) = ''")
                     .get() as { count: number };
@@ -152,6 +167,6 @@ describe("pi started in the home directory", () => {
                 contextDb.close();
             }
         },
-        300_000,
+        BACKFILL_WATCHDOG_MS + 180_000,
     );
 });

@@ -16,6 +16,34 @@ export interface RawMessage extends RawMessageParts {
     ordinal: number;
 }
 
+/**
+ * Rust's codec/opencode.rs:1627 is_synthetic_message and sidecar.rs:413
+ * is_synthetic_part classify non-empty, all-marked parts; historian_chunk.rs:584
+ * excludes meta.synthetic rows. Native decode tests the full parts array, while
+ * the OpenCode wire twin (module-wire.ts encodeOpenCodeMessagesToCk) ignores
+ * compaction markers first, as we do here. Neither checks role or content type.
+ * Synthetic content is model-visible, not ephemeral; this only classifies
+ * holes in existing Rust coverage, not what the TS historian should cover.
+ */
+export function areRustHistorianSyntheticParts(parts: readonly unknown[]): boolean {
+    const contentParts = parts.filter(
+        (part) =>
+            part === null ||
+            typeof part !== "object" ||
+            (part as Record<string, unknown>).type !== "compaction",
+    );
+    return (
+        contentParts.length > 0 &&
+        contentParts.every(
+            (part) =>
+                part !== null &&
+                typeof part === "object" &&
+                ((part as Record<string, unknown>).synthetic === true ||
+                    (part as Record<string, unknown>).syntheticTodoMarker === true),
+        )
+    );
+}
+
 /** Strictly classify rows that carry no user/assistant narrative and may fill a range gap. */
 export function isStrictGapHealingMessage(message: RawMessage): boolean {
     if (message.storeType === "synthetic") return true;
@@ -267,39 +295,67 @@ function readRawMessagePageRows(
     const pageSize = Math.min(Math.max(1, Math.floor(limit)), remaining);
     if (pageSize === 0) return [];
 
-    // The ordinal seek is needed only for the first page of a range. Later
-    // pages resume after the last filtered row, including timestamp ties. The
-    // redundant lower bound lets SQLite seek the session/time index before
-    // evaluating the tie-break and JSON filter.
-    const parameters: Array<string | number> = [sessionId];
-    if (after) parameters.push(after.timeCreated, after.timeCreated, after.timeCreated, after.id);
-    parameters.push(pageSize);
-    if (!after) parameters.push(Math.max(0, Math.floor(afterOrdinal)));
-    return db
-        .prepare(
-            `SELECT id, data, time_created, time_updated
-             FROM message
-             WHERE session_id = ?
-                ${after ? "AND time_created >= ? AND (time_created > ? OR (time_created = ? AND id > ?))" : ""}
-                AND NOT (
-                   CASE WHEN json_valid(data) = 1
-                        THEN COALESCE(json_extract(data, '$.summary'), 0)
-                        ELSE 0 END = 1
-                   AND CASE WHEN json_valid(data) = 1
-                            THEN COALESCE(json_extract(data, '$.finish'), '')
-                            ELSE '' END = 'stop'
-               )
-             ORDER BY time_created ASC, id ASC
-             LIMIT ? ${after ? "" : "OFFSET ?"}`,
-        )
-        .all(...parameters)
-        .filter(isRawMessageRow)
-        .map(
-            (row, index): PagedRawMessageRow => ({
-                ...row,
-                ordinal: Math.floor(afterOrdinal) + index + 1,
-            }),
-        );
+    return withReadSnapshot(db, () => {
+        const ordinal = Math.max(0, Math.floor(afterOrdinal));
+        // A restarted reconciler has an ordinal but no keyset anchor. Worker
+        // ranks let it start at the nearest page, not parse the entire prefix.
+        const points = currentOrdinalCheckpoints(db, sessionId)?.scan.checkpoints ?? [];
+        let low = 0;
+        let high = points.length;
+        while (low < high) {
+            const middle = Math.floor((low + high) / 2);
+            if (points[middle].ordinal <= ordinal) low = middle + 1;
+            else high = middle;
+        }
+        const floor = points[low - 1];
+        const useFloor = floor && (!after || compareOrdinalKeys(floor, after) > 0);
+        const anchor = useFloor ? floor : after;
+        const skip = anchor === after && after ? 0 : ordinal - (floor?.ordinal ?? 0);
+        if (skip > ORDINAL_LOOKUP_LIMIT) {
+            void prewarmRawSessionOrdinalsForDb(db, sessionId);
+            throw new RawOrdinalsNotReady();
+        }
+        // Limit index keys BEFORE touching JSON. Even a long run of excluded
+        // summaries cannot turn a small LIMIT into an unbounded table scan.
+        const rawLimit = skip + pageSize + ORDINAL_LOOKUP_LIMIT;
+        const rows = db
+            .prepare(`SELECT id, data, time_created, time_updated, ${EXCLUDED_ROW_SQL} AS excluded
+                FROM message WHERE id IN (
+                    SELECT id FROM message WHERE session_id = ?
+                    ${anchor ? "AND (time_created, id) > (?, ?)" : ""}
+                    ORDER BY time_created, id LIMIT ?)
+                ORDER BY time_created, id`)
+            .all(sessionId, ...(anchor ? [anchor.timeCreated, anchor.id] : []), rawLimit) as Array<
+            RawMessageRow & { excluded: number }
+        >;
+        rawMessagePageRowsVisited += rows.length;
+        const eligible = rows.filter((row) => row.excluded !== 1);
+        if (eligible.length <= skip && rows.length === rawLimit) {
+            void prewarmRawSessionOrdinalsForDb(db, sessionId);
+            throw new RawOrdinalsNotReady();
+        }
+        return eligible
+            .slice(skip, skip + pageSize)
+            .filter(isRawMessageRow)
+            .map(
+                (row, index): PagedRawMessageRow => ({
+                    ...row,
+                    ordinal: ordinal + index + 1,
+                }),
+            );
+    });
+}
+
+let rawMessagePageRowsVisited = 0;
+
+/** @internal Message rows examined by raw page reads, including excluded rows. */
+export function getRawMessagePageRowsVisitedForTest(): number {
+    return rawMessagePageRowsVisited;
+}
+
+/** @internal */
+export function resetRawMessagePageRowsVisitedForTest(): void {
+    rawMessagePageRowsVisited = 0;
 }
 
 function assembleRawMessagePage(
@@ -340,6 +396,7 @@ const RAW_SUMMARY_TOOL_INPUT_KEYS = [
     "symbol",
     "module",
     "action",
+    "command",
 ] as const;
 
 function summaryStringField(jsonPath: string): string {
@@ -440,6 +497,25 @@ export function countRawSessionMessageOrdinalsFromDb(db: Database, sessionId: st
     return typeof row?.count === "number" ? row.count : 0;
 }
 
+let exactOrdinalScansOnThisThread = 0;
+
+/**
+ * @internal Calls in this thread to the two readers whose cost grows with the
+ * whole session: {@link readRawSessionMessageIdOrdinalsFromDb} and
+ * {@link readRawSessionMessageIdOrdinalsForRangeFromDb}. A worker thread loads
+ * its own copy of this module, so reads it runs are not counted here; a test
+ * can use that to prove a read happened on a worker and not on the serving
+ * thread.
+ */
+export function getExactOrdinalScansOnThisThreadForTest(): number {
+    return exactOrdinalScansOnThisThread;
+}
+
+/** @internal */
+export function resetExactOrdinalScansOnThisThreadForTest(): void {
+    exactOrdinalScansOnThisThread = 0;
+}
+
 /**
  * Read the canonical raw-message ordinal space without loading or parsing part rows.
  * Keep the ordering, summary predicate, and malformed-message behavior identical to
@@ -449,6 +525,7 @@ export function readRawSessionMessageIdOrdinalsFromDb(
     db: Database,
     sessionId: string,
 ): Map<string, number> {
+    exactOrdinalScansOnThisThread += 1;
     const messageRows = db
         .prepare(
             "SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
@@ -476,6 +553,7 @@ export function readRawSessionMessageIdOrdinalsForRangeFromDb(
     const from = Math.max(1, Math.floor(fromOrdinal));
     const to = Math.floor(toOrdinal);
     if (to < from) return new Map();
+    exactOrdinalScansOnThisThread += 1;
     const rows = db
         .prepare(`
         SELECT id, data FROM message WHERE session_id = ?
@@ -492,6 +570,28 @@ export function readRawSessionMessageIdOrdinalsForRangeFromDb(
         if (parseJsonRecord(row.data)) result.set(row.id, from + index);
     }
     return result;
+}
+
+/**
+ * The message id at each requested ordinal, by the same exact single-ordinal read
+ * as `readRawSessionMessageIdOrdinalsForRangeFromDb(db, sessionId, n, n)`, all
+ * from one read snapshot. Null means no message, or a malformed row, holds that
+ * ordinal. Each read evaluates every preceding message's JSON, so on a long
+ * session this belongs on a worker thread, never on the serving thread.
+ */
+export function readRawSessionMessageIdsAtOrdinalsFromDb(
+    db: Database,
+    sessionId: string,
+    ordinals: readonly number[],
+): Array<[number, string | null]> {
+    return withReadSnapshot(db, () =>
+        ordinals.map((ordinal): [number, string | null] => [
+            ordinal,
+            readRawSessionMessageIdOrdinalsForRangeFromDb(db, sessionId, ordinal, ordinal)
+                .keys()
+                .next().value ?? null,
+        ]),
+    );
 }
 
 /** Read a keyset page used to incrementally maintain shadow message ordinals. */
@@ -1153,6 +1253,14 @@ export interface RawSessionSummaryScan {
     sessionRows: number;
     checkpoints?: Array<OrdinalKey & { ordinal: number; storedCount?: number }>;
     total?: number;
+    /**
+     * Highest `message` rowid the scan has observed (any session). Extension
+     * only trusts ranks taken at or below this mark: a row this session
+     * gains above it that sorts behind the newest checkpoint is a late
+     * commit the checkpoints missed (see hasLateCommitBehindCheckpoint).
+     * Absent on scans built before the mark existed; those skip the check.
+     */
+    maxRowid?: number;
 }
 
 interface OrdinalCheckpointState {
@@ -1164,6 +1272,44 @@ const ordinalSummarySeeds = new WeakMap<
     Database,
     Map<string, { epoch: number; scan: RawSessionSummaryScan }>
 >();
+/**
+ * Whether a late commit landed behind the newest checkpoint since the scan
+ * last observed the store: rows this session gained with a rowid above the
+ * scan's high-water mark that sort at or behind the checkpoint key. Such a
+ * row is invisible to checkpoint extension, so extending would bake a
+ * one-short drift into every later number. The rowid range seek touches only
+ * rows written after the high-water mark, and message JSON is read only for
+ * those rows to skip finished summaries (which never bear ordinals); with no
+ * late commit the check reads nothing, however large the session. Deletions
+ * behind the checkpoint are not visible here; they stay with the boundary
+ * validation backstop and the newest-checkpoint truncation below.
+ */
+function hasLateCommitBehindCheckpoint(
+    db: Database,
+    sessionId: string,
+    scan: RawSessionSummaryScan,
+): boolean {
+    const tail = scan.checkpoints?.at(-1);
+    if (!tail || scan.maxRowid === undefined) return false;
+    const row = db
+        .prepare(
+            `SELECT COUNT(*) AS count FROM message
+             WHERE rowid > ? AND +session_id = ?
+               AND (time_created, id) <= (?, ?)
+               AND NOT (${EXCLUDED_ROW_SQL})`,
+        )
+        .get(scan.maxRowid, sessionId, tail.timeCreated, tail.id) as {
+        count?: unknown;
+    } | null;
+    return typeof row?.count === "number" && row.count > 0;
+}
+
+/** Drop retained ranks and warm-up seeds without touching the summary epoch. */
+function discardRetainedOrdinalRanks(db: Database, sessionId: string): void {
+    ordinalCheckpoints.get(db)?.delete(sessionId);
+    ordinalSummarySeeds.get(db)?.delete(sessionId);
+}
+
 const ORDINAL_LOOKUP_LIMIT = 512;
 
 function currentOrdinalCheckpoints(
@@ -1180,7 +1326,10 @@ function currentOrdinalCheckpoints(
     });
 }
 
-/** Retain prefix ranks across commits; OpenCode reverts remove only a suffix. */
+/** Retain prefix ranks across commits; OpenCode reverts remove only a suffix. A
+ * late commit behind the newest checkpoint is invisible to extension, so when
+ * the check below finds one the retained ranks are dropped instead and the
+ * next warm-up scans from scratch. */
 function extendOrdinalCheckpoints(
     db: Database,
     sessionId: string,
@@ -1210,13 +1359,28 @@ function extendOrdinalCheckpoints(
     }
     const tail = points.at(-1);
     const rows = db
-        .prepare(`SELECT id, time_created AS timeCreated, ${EXCLUDED_ROW_SQL} AS excluded FROM message
+        .prepare(`SELECT id, time_created AS timeCreated, rowid AS rowid, ${EXCLUDED_ROW_SQL} AS excluded FROM message
         WHERE session_id=?${tail ? " AND (time_created,id) > (?,?)" : ""}
         ORDER BY time_created,id${limit === undefined ? "" : ` LIMIT ${limit + 1}`}`)
         .all(sessionId, ...(tail ? [tail.timeCreated, tail.id] : [])) as Array<
-        OrdinalKey & { excluded: number }
+        OrdinalKey & { excluded: number; rowid: number }
     >;
     ordinalJsonRowsRead += rows.length;
+    if (hasLateCommitBehindCheckpoint(db, sessionId, scan)) {
+        // A commit landed behind the newest checkpoint: the retained prefix
+        // ranks are short, and extending them would bake the drift into every
+        // later number. Drop them so the next warm-up scans from scratch,
+        // and report not-warm so callers defer and re-warm. The serving thread
+        // additionally bumps the summary epoch, rejecting a warm-up already
+        // in flight that was built from the drifted ranks. A worker never
+        // bumps it: its install carries the serving thread's epoch, and any
+        // install the bump would have rejected is caught by the next check
+        // instead — the store necessarily changed after those ranks were
+        // taken.
+        discardRetainedOrdinalRanks(db, sessionId);
+        if (isMainThread) forgetRawSessionSummaryRows(sessionId);
+        return false;
+    }
     if (limit !== undefined && rows.length > limit) return false;
     let total = scan.total ?? 0;
     // Only page boundaries and the current tail are retained, even after years
@@ -1232,6 +1396,13 @@ function extendOrdinalCheckpoints(
     scan.checkpoints = points;
     scan.sessionRows += rows.length;
     scan.total = total;
+    // The rows above are complete (the capped-page case returned early), so
+    // the highest rowid seen is the new high-water mark for the next check.
+    if (rows.length > 0) {
+        let maxRowid = scan.maxRowid ?? -1;
+        for (const row of rows) if (row.rowid > maxRowid) maxRowid = row.rowid;
+        scan.maxRowid = maxRowid;
+    }
     return true;
 }
 
@@ -1254,6 +1425,22 @@ export function rawOrdinalSummarySeed(
         ...seed.scan,
         ids: [...new Set([...seed.scan.ids, ...(writtenSummaryIds.get(sessionId) ?? [])])],
     };
+}
+
+/**
+ * Drop this connection's retained ordinal ranks for a session after an exact
+ * read proved them wrong (a row committed behind the newest checkpoint is
+ * invisible to checkpoint extension, so every later rank is one short).
+ * Deleting both the serving ranks and the warm-up seed forces the next
+ * warm-up to scan the session from scratch instead of extending the drifted
+ * ranks. The epoch bump additionally rejects a warm-up that is already in
+ * flight but was built from those ranks, so only a post-drop full scan can
+ * install. Callers re-warm with {@link prewarmRawSessionOrdinalsForDb} (see
+ * raw-ordinal-warmup.ts) and read nothing until it reports warm.
+ */
+export function dropRawSessionOrdinalCheckpoints(db: Database, sessionId: string): void {
+    discardRetainedOrdinalRanks(db, sessionId);
+    forgetRawSessionSummaryRows(sessionId);
 }
 
 function boundedOrdinalPrefix(db: Database, sessionId: string, through: OrdinalKey | null): number {
@@ -1298,10 +1485,12 @@ export function scanRawSessionSummaryRows(
     previous?: RawSessionSummaryScan,
 ): RawSessionSummaryScan {
     return withReadSnapshot(db, () => {
-        if (previous?.checkpoints) {
-            extendOrdinalCheckpoints(db, sessionId, previous);
+        if (previous?.checkpoints && extendOrdinalCheckpoints(db, sessionId, previous)) {
             return previous;
         }
+        // A retained checkpoint the store has moved behind (a late commit) is
+        // not extended: the full scan below rebuilds ranks from scratch
+        // instead of baking the drift in.
         if (previous) {
             const sessions = summaryCandidateSets.get(db) ?? new Map();
             sessions.set(sessionId, {
@@ -1339,13 +1528,16 @@ export function scanRawSessionSummaryRows(
         // construction therefore evaluates the current predicate for every row
         // on the worker snapshot, including IDs absent from the seed.
         const keys = db
-            .prepare(`SELECT id, time_created AS timeCreated, ${EXCLUDED_ROW_SQL} AS excluded FROM message WHERE session_id = ?
+            .prepare(`SELECT id, time_created AS timeCreated, rowid AS rowid, ${EXCLUDED_ROW_SQL} AS excluded FROM message WHERE session_id = ?
         ORDER BY time_created, id`)
-            .all(sessionId) as Array<OrdinalKey & { excluded: number }>;
+            .all(sessionId) as Array<OrdinalKey & { excluded: number; rowid: number }>;
         const checkpoints: Array<OrdinalKey & { ordinal: number; storedCount: number }> = [];
         let total = 0;
+        let maxRowid: number | undefined;
         for (let index = 0; index < keys.length; index++) {
             const key = keys[index];
+            if (typeof key.rowid === "number")
+                maxRowid = maxRowid === undefined ? key.rowid : Math.max(maxRowid, key.rowid);
             if (key.excluded !== 1) total++;
             if (index % 256 === 255 || index === keys.length - 1)
                 checkpoints.push({
@@ -1355,7 +1547,7 @@ export function scanRawSessionSummaryRows(
                     storedCount: index + 1,
                 });
         }
-        return { anchors, ids, sessionRows, checkpoints, total };
+        return { anchors, ids, sessionRows, checkpoints, total, maxRowid };
     });
 }
 
@@ -1814,4 +2006,215 @@ export function readRawSeedTailFromDb(
     if (boundaryId !== null && !messages.has(boundaryId))
         throw new Error("state_sync materialized boundary is missing from raw storage");
     return messages;
+}
+
+/**
+ * What compartment boundary resolution needs to know about one boundary
+ * message. `null` in the result map means the message is not servable (absent,
+ * unreadable, or a finished compaction summary), exactly the messages
+ * {@link readRawSessionMessagePartsByIdFromDb} returns null for.
+ */
+export interface RawBoundaryEndpoint {
+    /** Ordinal as {@link readRawSessionMessageIdOrdinalsForRangeFromDb} numbers it; null when it has none. */
+    ordinal: number | null;
+    createdAt: number;
+    /**
+     * Index of the message's last module block, the value
+     * `moduleRawBlockMappings(parts).at(-1)?.blockIndex ?? 0` yields. Only
+     * present when the caller asked for it.
+     */
+    lastBlockIndex?: number;
+}
+
+/**
+ * Ordinals of the requested ids. The numbering repeats
+ * {@link readRawSessionMessageIdOrdinalsForRangeFromDb} from ordinal 1: the
+ * same summary predicate and order, and a row whose id or data is not text
+ * takes no ordinal (that reader drops such rows before numbering). SQLite
+ * numbers the whole session, but only the requested ids come back.
+ */
+const BOUNDARY_ORDINAL_SQL = `
+    SELECT id, ordinal FROM (
+        SELECT id, ROW_NUMBER() OVER (ORDER BY time_created, id) AS ordinal
+        FROM message
+        WHERE session_id = ?
+          AND typeof(id) = 'text' AND typeof(data) = 'text'
+          AND CASE WHEN json_valid(data) THEN NOT (
+                COALESCE(json_type(data, '$.summary'), '') = 'true'
+                AND COALESCE(json_extract(data, '$.finish'), '') = 'stop'
+              ) ELSE 1 END
+    )
+    WHERE id IN (SELECT value FROM json_each(?))`;
+
+/**
+ * The requested rows themselves, by primary key (unary `+` keeps the planner
+ * off the session index), with their small info JSON.
+ */
+const BOUNDARY_MESSAGE_SQL = `
+    SELECT id, data, time_created FROM message
+    WHERE +session_id = ? AND id IN (SELECT value FROM json_each(?))`;
+
+/**
+ * Module blocks per message, computed inside SQLite so multi-MiB tool parts
+ * are never copied into JavaScript. The weights repeat `moduleRawBlockMappings`
+ * in module-wire.ts: a part that is not a JSON object adds nothing; a type
+ * that is not a string counts as "unknown"; ignored text and bookkeeping
+ * parts add nothing; a tool call adds one block, plus one for its result once
+ * the state is completed or errored; every other part adds one. Keep the two
+ * in step.
+ */
+const BOUNDARY_BLOCK_COUNT_SQL = `
+    SELECT message_id AS id, SUM(
+        CASE
+            WHEN NOT json_valid(data) OR json_type(data) <> 'object' THEN 0
+            ELSE CASE (CASE WHEN json_type(data, '$.type') = 'text'
+                            THEN json_extract(data, '$.type') ELSE 'unknown' END)
+                WHEN 'text' THEN CASE WHEN json_type(data, '$.ignored') = 'true' THEN 0 ELSE 1 END
+                WHEN 'reasoning' THEN 1
+                WHEN 'thinking' THEN 1
+                WHEN 'redacted_thinking' THEN 1
+                WHEN 'tool' THEN 1 + CASE
+                    WHEN json_type(data, '$.state') = 'object'
+                     AND json_type(data, '$.state.status') = 'text'
+                     AND json_extract(data, '$.state.status') IN ('completed', 'error')
+                    THEN 1 ELSE 0 END
+                WHEN 'compaction' THEN 0
+                WHEN 'step-finish' THEN 0
+                WHEN 'snapshot' THEN 0
+                WHEN 'patch' THEN 0
+                WHEN 'agent' THEN 0
+                WHEN 'retry' THEN 0
+                ELSE 1
+            END
+        END) AS blocks
+    FROM part
+    WHERE +session_id = ?
+      AND message_id IN (SELECT value FROM json_each(?))
+      AND typeof(message_id) = 'text' AND typeof(data) = 'text'
+    GROUP BY message_id`;
+
+interface BoundaryEndpointCache {
+    stamp: StoreStamp;
+    endpoints: Map<string, RawBoundaryEndpoint | null>;
+}
+
+/**
+ * Boundary facts per connection and session, valid only while the store stamp
+ * they were read under is unchanged: any write anywhere in the store moves the
+ * stamp, so a reused fact is one no write could have changed.
+ */
+const boundaryEndpointCaches = new WeakMap<Database, Map<string, BoundaryEndpointCache>>();
+/** Sessions kept per connection; a host process works on a handful at a time. */
+const BOUNDARY_ENDPOINT_CACHE_SESSIONS = 16;
+let boundaryEndpointRowsRead = 0;
+
+/** @internal Boundary message ids read from the store since the last reset. */
+export function getRawBoundaryEndpointRowsReadForTest(): number {
+    return boundaryEndpointRowsRead;
+}
+
+/** @internal */
+export function resetRawBoundaryEndpointRowsReadForTest(): void {
+    boundaryEndpointRowsRead = 0;
+}
+
+function readBoundaryEndpointRows(
+    db: Database,
+    sessionId: string,
+    ids: readonly string[],
+    blockIds: readonly string[],
+    into: Map<string, RawBoundaryEndpoint | null>,
+): void {
+    if (ids.length > 0) {
+        boundaryEndpointRowsRead += ids.length;
+        const wanted = JSON.stringify(ids);
+        const ordinals = new Map<string, number>();
+        for (const row of db.prepare(BOUNDARY_ORDINAL_SQL).all(sessionId, wanted) as Array<{
+            id: string;
+            ordinal: number;
+        }>) {
+            ordinals.set(row.id, row.ordinal);
+        }
+        const rows = db.prepare(BOUNDARY_MESSAGE_SQL).all(sessionId, wanted) as RawMessageRow[];
+        for (const id of ids) into.set(id, null);
+        for (const row of rows) {
+            // Skip rows readRawSessionMessagePartsByIdFromDb would return null for:
+            // non-text id or data, a non-numeric time_created, info that is not a
+            // JSON object, and finished compaction summaries.
+            if (!isRawMessageRow(row) || typeof row.time_created !== "number") continue;
+            const info = parseJsonRecord(row.data);
+            if (!info || isRawCompactionSummaryInfo(info)) continue;
+            into.set(row.id, {
+                ordinal: ordinals.get(row.id) ?? null,
+                createdAt: row.time_created,
+            });
+        }
+    }
+    const servable = blockIds.filter((id) => {
+        const endpoint = into.get(id);
+        return endpoint && endpoint.lastBlockIndex === undefined;
+    });
+    if (servable.length === 0) return;
+    const counts = new Map<string, number>();
+    for (const row of db
+        .prepare(BOUNDARY_BLOCK_COUNT_SQL)
+        .all(sessionId, JSON.stringify(servable)) as Array<{ id: string; blocks: number }>) {
+        counts.set(row.id, row.blocks);
+    }
+    for (const id of servable) {
+        const endpoint = into.get(id);
+        if (!endpoint) continue;
+        const blocks = counts.get(id) ?? 0;
+        into.set(id, { ...endpoint, lastBlockIndex: blocks > 0 ? blocks - 1 : 0 });
+    }
+}
+
+/**
+ * For each id, its ordinal and creation time, or null when it is not
+ * servable (see RawBoundaryEndpoint). Ids in `blockIds` also get
+ * `lastBlockIndex`, the index of the message's last module block. Message rows
+ * are read in two statements over just the requested ids, and block counts in
+ * one more, so no message JSON other than theirs reaches JavaScript. While the
+ * store is unchanged since an earlier call, ids answered then are not read
+ * again.
+ */
+export function readRawSessionBoundaryEndpointsFromDb(
+    db: Database,
+    sessionId: string,
+    ids: readonly string[],
+    blockIds: readonly string[] = [],
+): Map<string, RawBoundaryEndpoint | null> {
+    const wanted = [...new Set(ids)];
+    const wantedBlocks = [...new Set(blockIds)];
+    let sessions = boundaryEndpointCaches.get(db);
+    if (!sessions) {
+        sessions = new Map();
+        boundaryEndpointCaches.set(db, sessions);
+    }
+    for (let attempt = 1; ; attempt += 1) {
+        const before = readStoreStamp(db);
+        const cached = sessions.get(sessionId);
+        // The second attempt reads everything again, so the answer comes from
+        // one snapshot even when the store moved while the first was reading.
+        const reuse = attempt === 1 && cached && sameStoreStamp(cached.stamp, before);
+        const endpoints = new Map(reuse ? cached.endpoints : []);
+        const missing = wanted.filter((id) => !endpoints.has(id));
+        withReadSnapshot(db, () =>
+            readBoundaryEndpointRows(db, sessionId, missing, wantedBlocks, endpoints),
+        );
+        const unchanged = before !== null && sameStoreStamp(before, readStoreStamp(db));
+        if (unchanged) {
+            sessions.delete(sessionId);
+            sessions.set(sessionId, { stamp: before, endpoints });
+            while (sessions.size > BOUNDARY_ENDPOINT_CACHE_SESSIONS) {
+                const oldest = sessions.keys().next().value;
+                if (oldest === undefined) break;
+                sessions.delete(oldest);
+            }
+        } else if (reuse) {
+            // Cached facts and fresh reads may describe different store states.
+            continue;
+        }
+        return new Map(wanted.map((id) => [id, endpoints.get(id) ?? null]));
+    }
 }

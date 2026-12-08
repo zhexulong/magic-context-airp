@@ -1,10 +1,12 @@
-import { describe, expect, mock, spyOn, test } from "bun:test";
-import { withDreamerModelCooldown } from "../features/magic-context/dreamer/provider-output-failure";
+import { afterEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { recordedGeminiQuotaMessages } from "../features/magic-context/dreamer/provider-output-failure.test-support";
-
 import { HiddenAgentStepLimit } from "../v2/hooks/hidden-child";
+import { hiddenModelCooldowns } from "./hidden-model-cooldown";
 import {
     getPromptFailureDetail,
+    noteModelActivityMonitored,
+    noteModelOutputReceived,
+    notePromptSetupTimeout,
     promptSyncWithModelSuggestionRetry,
     promptSyncWithValidatedOutputRetry,
 } from "./model-suggestion-retry";
@@ -39,7 +41,46 @@ function createArgs(model?: { providerID: string; modelID: string }) {
     };
 }
 
+function pendingCarrier(onAbort: "resolve" | "reject" | "ignore") {
+    const entered = Promise.withResolvers<void>();
+    const carrier = ({ signal }: { signal?: AbortSignal }) => {
+        const reply = new Promise<void>((resolve, reject) => {
+            if (onAbort === "resolve") signal?.addEventListener("abort", () => resolve());
+            if (onAbort === "reject")
+                signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+        entered.resolve();
+        return reply;
+    };
+    return { carrier, entered: entered.promise };
+}
+
+function freezeTime() {
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+}
+
+async function advance(ms: number) {
+    jest.advanceTimersByTime(ms);
+    // Let the attempt's rejection and the next attempt's startup settle.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 describe("promptSyncWithModelSuggestionRetry", () => {
+    afterEach(() => jest.useRealTimers());
+
+    test("synchronous prompt completion retains await semantics with cancellation", async () => {
+        const prompt = mock(() => undefined);
+        const abort = mock(async () => ({}));
+
+        await promptSyncWithModelSuggestionRetry(createClient(prompt, abort), createArgs(), {
+            signal: new AbortController().signal,
+        });
+
+        expect(prompt).toHaveBeenCalledTimes(1);
+        expect(abort).not.toHaveBeenCalled();
+    });
+
     test("primary succeeds, no fallback iteration", async () => {
         const prompt = mock(async () => ({}));
         const client = createClient(prompt);
@@ -224,42 +265,44 @@ describe("promptSyncWithModelSuggestionRetry", () => {
     // session.abort — cancelling our client fetch alone leaves the child looping
     // the LLM past the timeout (uncancellable, only dies on process exit).
     test("timeout fires session.abort on the child session", async () => {
-        // A prompt that respects the AbortController by hanging until aborted,
-        // then throwing — mirrors a real in-flight request our timeout cancels.
-        const prompt = mock((opts: { signal?: AbortSignal }) => {
-            return new Promise((_resolve, reject) => {
-                opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-            });
-        });
+        freezeTime();
+        const { carrier, entered } = pendingCarrier("reject");
+        const prompt = mock(carrier);
         const abort = mock(async () => ({}));
-        const client = createClient(prompt as never, abort);
+        const client = createClient(prompt, abort);
 
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), { timeoutMs: 20 }),
-        ).rejects.toThrow(/timed out/);
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 20,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(19);
+        expect(abort).not.toHaveBeenCalled();
+        await advance(1);
         expect(abort).toHaveBeenCalledTimes(1);
         expect((abort.mock.calls[0]?.[0] as { path: { id: string } }).path.id).toBe("ses-test");
+        expect(await run).toEqual(new Error("prompt timed out after 20ms"));
     });
 
     test("timeout with a resolving transport still aborts the child", async () => {
+        freezeTime();
         const abort = mock(async () => ({}));
         const client = createClient(
             mock(async () => ({})),
             abort,
         );
-        const transport = Object.assign(
-            ({ signal }: { signal?: AbortSignal }) =>
-                new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve())),
-            { childSessionId: "child-test" },
-        );
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), {
-                timeoutMs: 10,
-                transport,
-            }),
-        ).rejects.toThrow("prompt timed out after 10ms");
+        const { carrier, entered } = pendingCarrier("resolve");
+        const transport = Object.assign(carrier, { childSessionId: "child-test" });
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 10,
+            transport,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(9);
+        expect(abort).not.toHaveBeenCalled();
+        await advance(1);
         expect(abort).toHaveBeenCalledTimes(1);
         expect((abort.mock.calls[0]?.[0] as { path: { id: string } }).path.id).toBe("child-test");
+        expect(await run).toEqual(new Error("prompt timed out after 10ms"));
     });
 
     test("external abort with a resolving transport still aborts the child", async () => {
@@ -269,57 +312,58 @@ describe("promptSyncWithModelSuggestionRetry", () => {
             mock(async () => ({})),
             abort,
         );
-        const transport = Object.assign(
-            ({ signal }: { signal?: AbortSignal }) =>
-                new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve())),
-            { childSessionId: "child-test" },
-        );
-        setTimeout(() => controller.abort(), 10);
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), {
-                signal: controller.signal,
-                transport,
-            }),
-        ).rejects.toThrow("prompt aborted by external signal");
+        const { carrier, entered } = pendingCarrier("resolve");
+        const transport = Object.assign(carrier, { childSessionId: "child-test" });
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            signal: controller.signal,
+            transport,
+        }).catch((error: unknown) => error);
+        await entered;
+        controller.abort();
+        await new Promise<void>((resolve) => setImmediate(resolve));
         expect(abort).toHaveBeenCalledTimes(1);
+        expect(await run).toEqual(new Error("prompt aborted by external signal"));
     });
 
     // External abort (e.g. dreamer lease loss) mid-flight must also stop the
     // server-side loop, not just our fetch.
     test("external abort fires session.abort on the child session", async () => {
         const controller = new AbortController();
-        const prompt = mock((opts: { signal?: AbortSignal }) => {
-            return new Promise((_resolve, reject) => {
-                opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-            });
-        });
+        const { carrier, entered } = pendingCarrier("reject");
+        const prompt = mock(carrier);
         const abort = mock(async () => ({}));
-        const client = createClient(prompt as never, abort);
+        const client = createClient(prompt, abort);
 
-        setTimeout(() => controller.abort(new Error("lease_lost: taken by holder-b")), 10);
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), { signal: controller.signal }),
-        ).rejects.toThrow("prompt aborted by external signal: lease_lost: taken by holder-b");
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            signal: controller.signal,
+        }).catch((error: unknown) => error);
+        await entered;
+        controller.abort(new Error("lease_lost: taken by holder-b"));
+        await new Promise<void>((resolve) => setImmediate(resolve));
         expect(abort).toHaveBeenCalledTimes(1);
         expect((abort.mock.calls[0]?.[0] as { path: { id: string } }).path.id).toBe("ses-test");
+        expect(await run).toEqual(
+            new Error("prompt aborted by external signal: lease_lost: taken by holder-b"),
+        );
     });
 
     // A failing session.abort must not mask the original timeout/abort error.
     test("session.abort failure does not mask the timeout error", async () => {
-        const prompt = mock((opts: { signal?: AbortSignal }) => {
-            return new Promise((_resolve, reject) => {
-                opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-            });
-        });
+        freezeTime();
+        const { carrier, entered } = pendingCarrier("reject");
+        const prompt = mock(carrier);
         const abort = mock(async () => {
             throw new Error("abort endpoint 500");
         });
-        const client = createClient(prompt as never, abort);
+        const client = createClient(prompt, abort);
 
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), { timeoutMs: 20 }),
-        ).rejects.toThrow(/timed out/);
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 20,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(20);
         expect(abort).toHaveBeenCalledTimes(1);
+        expect(await run).toEqual(new Error("prompt timed out after 20ms"));
     });
 
     test("suggestion retry within attempt succeeds", async () => {
@@ -408,104 +452,82 @@ describe("promptSyncWithModelSuggestionRetry", () => {
     });
 });
 
-describe("run-scoped primary quota cooldown", () => {
-    test("preserves fallback order, retries the primary after reset, and forgets it in a new run", async () => {
+describe("process-wide hidden model quota cooldown", () => {
+    test("structured refusal makes later runs start on the fallback, then expires", async () => {
         let now = 1791425104275;
         const clock = spyOn(Date, "now").mockImplementation(() => now);
         const models: string[] = [];
-        const primary = { providerID: "google", modelID: "antigravity-gemini-3.8-flash" };
-        let latestModel = "";
-        let primaryCalls = 0;
+        const primary = { providerID: "quota-test", modelID: "primary" };
         const client = createClient(
             mock(async (args: PromptCall) => {
-                latestModel = `${args.body.model?.providerID}/${args.body.model?.modelID}`;
-                models.push(latestModel);
-                if (latestModel.startsWith("google/")) primaryCalls++;
-                if (latestModel === "deepseek/first") throw new Error("fallback unavailable");
+                const model = `${args.body.model?.providerID}/${args.body.model?.modelID}`;
+                models.push(model);
+                if (model === "quota-test/primary" && models.length === 1)
+                    throw Object.assign(new Error("provider quota exhausted"), {
+                        statusCode: 412,
+                        responseHeaders: { "retry-after": "190000" },
+                    });
+                if (model === "quota-test/first") throw new Error("fallback unavailable");
                 return {};
             }),
         );
         const run = () =>
             promptSyncWithValidatedOutputRetry(client, createArgs(primary), {
-                fallbackModels: ["deepseek/first", "deepseek/second"],
-                fetchOutput: async () =>
-                    latestModel.startsWith("google/") && primaryCalls <= 2
-                        ? recordedGeminiQuotaMessages()
-                        : [
-                              {
-                                  info: { role: "assistant" },
-                                  parts: [{ type: "text", text: "valid" }],
-                              },
-                          ],
-                validateOutput: () => "valid",
+                fallbackModels: ["quota-test/first", "quota-test/second"],
+                fetchOutput: async () => "valid",
+                validateOutput: (output) => output,
             });
         try {
-            await withDreamerModelCooldown(async () => {
-                await run();
-                await run();
-            });
-            await withDreamerModelCooldown(async () => {
-                await run();
-                await run();
-                now += 5_700_000;
-                await run();
-            });
+            await run();
+            await run();
+            now += 190_000_000;
+            await run();
             expect(models).toEqual([
-                "google/antigravity-gemini-3.8-flash",
-                "deepseek/first",
-                "deepseek/second",
-                "deepseek/first",
-                "deepseek/second",
-                "google/antigravity-gemini-3.8-flash",
-                "deepseek/first",
-                "deepseek/second",
-                "deepseek/first",
-                "deepseek/second",
-                "google/antigravity-gemini-3.8-flash",
+                "quota-test/primary",
+                "quota-test/first",
+                "quota-test/second",
+                "quota-test/first",
+                "quota-test/second",
+                "quota-test/primary",
             ]);
         } finally {
+            hiddenModelCooldowns.succeeded("quota-test/primary");
             clock.mockRestore();
         }
     });
 
-    test("records primary quota exhaustion alongside a failing fallback, not a manifest error", async () => {
-        let model = "";
+    test("a prose quota notice still falls back but never creates a cooldown", async () => {
+        const models: string[] = [];
+        let latest = "";
         const client = createClient(
             mock(async (args: PromptCall) => {
-                model = args.body.model?.providerID ?? "";
-                if (model === "deepseek") throw new Error("SessionExecutionFence.Lost");
+                latest = `${args.body.model?.providerID}/${args.body.model?.modelID}`;
+                models.push(latest);
                 return {};
             }),
         );
-        let caught: unknown;
-        await withDreamerModelCooldown(async () => {
-            try {
-                await promptSyncWithValidatedOutputRetry(
-                    client,
-                    createArgs({ providerID: "google", modelID: "antigravity-gemini-3.8-flash" }),
-                    {
-                        fallbackModels: ["deepseek/deepseek-flash"],
-                        fetchOutput: async () => recordedGeminiQuotaMessages(),
-                        validateOutput: () => {
-                            throw new Error("verify manifest missing complete root element");
-                        },
-                    },
-                );
-            } catch (error) {
-                caught = error;
-            }
-        });
-        expect(String(caught)).toContain("primary quota exhausted until");
-        expect(String(caught)).toContain("SessionExecutionFence.Lost");
-        expect(String(caught)).not.toContain("manifest missing");
-        expect(getPromptFailureDetail(caught)).toMatchObject({
-            failureClass: "provider_error",
-            modelAttempted: "deepseek/deepseek-flash",
-            modelsTried: ["google/antigravity-gemini-3.8-flash", "deepseek/deepseek-flash"],
-        });
-        expect(getPromptFailureDetail(caught)?.providerError).toContain(
-            "primary quota exhausted until",
-        );
+        const run = () =>
+            promptSyncWithValidatedOutputRetry(
+                client,
+                createArgs({ providerID: "quota-prose", modelID: "primary" }),
+                {
+                    fallbackModels: ["quota-prose/fallback"],
+                    fetchOutput: async () =>
+                        latest.endsWith("/primary") ? recordedGeminiQuotaMessages() : [],
+                    validateOutput: () => "valid",
+                },
+            );
+        await run();
+        await run();
+        expect(models).toEqual([
+            "quota-prose/primary",
+            "quota-prose/fallback",
+            "quota-prose/primary",
+            "quota-prose/fallback",
+        ]);
+        expect(
+            hiddenModelCooldowns.live().some((entry) => entry.model === "quota-prose/primary"),
+        ).toBe(false);
     });
 });
 
@@ -691,6 +713,42 @@ function hostFetchTimeout(): Error {
 }
 
 describe("host fetch TimeoutError is a timeout", () => {
+    test.each([
+        "no setup callback",
+        "registered callback reports an already dispatched prompt",
+        "callback throws",
+    ])("the shared timer still reports a provider timeout when %s", async (caseName) => {
+        jest.useFakeTimers();
+        try {
+            const entered = Promise.withResolvers<void>();
+            const dispatched = true;
+            let read = 0;
+            const run = promptSyncWithValidatedOutputRetry(undefined, createArgs(), {
+                transport: ({ signal }) => {
+                    if (caseName !== "no setup callback")
+                        notePromptSetupTimeout(signal, () => {
+                            read++;
+                            if (caseName === "callback throws") throw new Error("bad diagnostic");
+                            if (dispatched) return undefined;
+                            throw new Error("the test transport never waits for setup");
+                        });
+                    entered.resolve();
+                    return new Promise(() => {});
+                },
+                timeoutMs: 50,
+                fetchOutput: async () => "unreachable",
+                validateOutput: (output) => output,
+            }).catch((error: unknown) => error);
+            await entered.promise;
+            jest.advanceTimersByTime(50);
+            const caught = await run;
+            expect((caught as Error).message).toBe("prompt timed out after 50ms");
+            expect(getPromptFailureDetail(caught)?.failureClass).toBe("provider_timeout");
+            expect(read).toBe(caseName === "no setup callback" ? 0 : 1);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
     test("validated retry stops the chain, aborts the child, and reports provider_timeout", async () => {
         const prompt = mock(async () => {
             throw hostFetchTimeout();
@@ -798,4 +856,238 @@ test("DeepSeek unsupported-model 400 preserves provider status and message rathe
     expect((caught as Error).message).toContain("status=400");
     expect((caught as Error).message).not.toContain("no output");
     expect(getPromptFailureDetail(caught)).toMatchObject({ failureClass: "provider_error" });
+});
+
+test("timeout rejects an uncooperative carrier and aborts its child", async () => {
+    freezeTime();
+    const abort = mock(async () => ({}));
+    const { carrier, entered } = pendingCarrier("ignore");
+    const client = createClient(mock(carrier), abort);
+    try {
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 10,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(9);
+        expect(abort).not.toHaveBeenCalled();
+        await advance(1);
+        expect(abort).toHaveBeenCalledTimes(1);
+        expect(await run).toEqual(new Error("prompt timed out after 10ms"));
+    } finally {
+        jest.useRealTimers();
+    }
+});
+
+describe("first-output deadline", () => {
+    const primary = { providerID: "opencode", modelID: "free-model" };
+    type Behaviour = "silent" | "partial" | "answer" | "unmonitored";
+
+    afterEach(() => jest.useRealTimers());
+
+    /**
+     * A transport double that behaves per model. "silent" watches the child but the
+     * model never answers; "partial" streams something and then hangs; "unmonitored"
+     * hangs without ever reporting whether the model answered (the Pi and OpenCode 2
+     * carriers); "answer" completes at once.
+     */
+    function modelTransport(behaviours: Record<string, Behaviour>) {
+        const calls: Array<{ model: string; startedAt: number }> = [];
+        const transport = Object.assign(
+            async (request: PromptCall & { signal?: AbortSignal }) => {
+                const model = request.body.model
+                    ? `${request.body.model.providerID}/${request.body.model.modelID}`
+                    : "primary";
+                calls.push({ model, startedAt: Date.now() });
+                const behaviour = behaviours[model] ?? "answer";
+                if (behaviour === "answer") return;
+                if (behaviour === "silent") noteModelActivityMonitored(request.signal);
+                if (behaviour === "partial") noteModelOutputReceived(request.signal);
+                await new Promise<void>((_resolve, reject) =>
+                    request.signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+                );
+            },
+            { childSessionId: "child-first-output" },
+        );
+        return { transport, calls };
+    }
+
+    async function run(
+        behaviours: Record<string, Behaviour>,
+        options: { timeoutMs: number; firstOutputTimeoutMs?: number; fallbackModels?: string[] },
+    ) {
+        const { transport, calls } = modelTransport(behaviours);
+        const startedAt = Date.now();
+        let caught: unknown;
+        let result: Awaited<ReturnType<typeof promptSyncWithValidatedOutputRetry>> | undefined;
+        try {
+            result = await promptSyncWithValidatedOutputRetry(
+                createClient(mock(async () => ({}))),
+                createArgs(primary),
+                {
+                    transport: transport as never,
+                    timeoutMs: options.timeoutMs,
+                    ...(options.firstOutputTimeoutMs !== undefined
+                        ? { firstOutputTimeoutMs: options.firstOutputTimeoutMs }
+                        : {}),
+                    fallbackModels: options.fallbackModels ?? ["anthropic/claude-sonnet-5-5"],
+                    fetchOutput: async () => "<classify></classify>",
+                    validateOutput: (output: string) => output,
+                },
+            );
+        } catch (error) {
+            caught = error;
+        }
+        return { result, caught, calls, elapsedMs: Date.now() - startedAt };
+    }
+
+    async function finishAtAttemptDeadline(pending: ReturnType<typeof run>, timeoutMs: number) {
+        let settled = false;
+        void pending.then(() => {
+            settled = true;
+        });
+        await advance(timeoutMs - 1);
+        expect(settled).toBe(false);
+        await advance(1);
+        expect(settled).toBe(true);
+        return pending;
+    }
+
+    test("a primary that streams nothing by the deadline moves on to the fallback", async () => {
+        freezeTime();
+        let settled = false;
+        const pending = run(
+            { "opencode/free-model": "silent" },
+            { timeoutMs: 2_000, firstOutputTimeoutMs: 40 },
+        ).then((outcome) => {
+            settled = true;
+            return outcome;
+        });
+        await advance(39);
+        expect(settled).toBe(false);
+        await advance(1);
+        expect(settled).toBe(true);
+        const outcome = await pending;
+        expect(outcome.caught).toBeUndefined();
+        expect(outcome.result?.attempt.label).toBe("anthropic/claude-sonnet-5-5");
+        expect(outcome.calls.map((call) => call.model)).toEqual([
+            "opencode/free-model",
+            "anthropic/claude-sonnet-5-5",
+        ]);
+        expect(outcome.elapsedMs).toBe(40);
+    });
+
+    test("the unvalidated chain also moves on from a silent primary", async () => {
+        freezeTime();
+        const { transport, calls } = modelTransport({ "opencode/free-model": "silent" });
+        const pending = promptSyncWithModelSuggestionRetry(
+            createClient(mock(async () => ({}))),
+            createArgs(primary),
+            {
+                transport: transport as never,
+                timeoutMs: 2_000,
+                firstOutputTimeoutMs: 40,
+                fallbackModels: ["anthropic/claude-sonnet-5-5"],
+            },
+        ).catch((error: unknown) => error);
+        await advance(39);
+        expect(calls.map((call) => call.model)).toEqual(["opencode/free-model"]);
+        await advance(1);
+        expect(calls.map((call) => call.model)).toEqual([
+            "opencode/free-model",
+            "anthropic/claude-sonnet-5-5",
+        ]);
+        expect(await pending).toBeUndefined();
+    });
+
+    test("a primary that produced output before timing out does not fall back", async () => {
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run({ "opencode/free-model": "partial" }, { timeoutMs: 120, firstOutputTimeoutMs: 20 }),
+            120,
+        );
+        expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
+        expect(outcome.calls).toHaveLength(1);
+        expect(getPromptFailureDetail(outcome.caught)?.failureClass).toBe("provider_timeout");
+    });
+
+    test("a silent primary's time comes out of the fallback's timeout", async () => {
+        // The fallback is the last model, so it gets no first-output cut of its own;
+        // its timeout is what the silent primary left of the overall 300 ms.
+        freezeTime();
+        let settled = false;
+        const pending = run(
+            { "opencode/free-model": "silent", "anthropic/claude-sonnet-5-5": "silent" },
+            { timeoutMs: 300, firstOutputTimeoutMs: 100 },
+        ).then((outcome) => {
+            settled = true;
+            return outcome;
+        });
+        await advance(100);
+        await advance(199);
+        expect(settled).toBe(false);
+        await advance(1);
+        expect(settled).toBe(true);
+        const outcome = await pending;
+        expect(outcome.calls).toHaveLength(2);
+        expect(outcome.calls[1]!.startedAt - outcome.calls[0]!.startedAt).toBe(100);
+        expect((outcome.caught as Error).message).toBe("prompt timed out after 200ms");
+        expect(outcome.elapsedMs).toBe(300);
+    });
+
+    test("the last model in the chain is never cut for silence", async () => {
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run(
+                { "opencode/free-model": "silent" },
+                { timeoutMs: 120, firstOutputTimeoutMs: 20, fallbackModels: [] },
+            ),
+            120,
+        );
+        expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
+        expect(outcome.calls).toHaveLength(1);
+    });
+
+    test("a transport that cannot see model output keeps the plain timeout", async () => {
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run(
+                { "opencode/free-model": "unmonitored" },
+                { timeoutMs: 120, firstOutputTimeoutMs: 20 },
+            ),
+            120,
+        );
+        expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
+        expect(outcome.calls).toHaveLength(1);
+    });
+
+    test("a caller without a first-output deadline keeps timeouts final", async () => {
+        // The historian passes no first-output deadline: a silent model still ends
+        // its chain at the timeout, exactly as before.
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run({ "opencode/free-model": "silent" }, { timeoutMs: 120 }),
+            120,
+        );
+        expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
+        expect(outcome.calls).toHaveLength(1);
+    });
+
+    test("a caller without a first-output deadline still falls back on a provider failure", async () => {
+        const prompt = mock(async (args: PromptCall) => {
+            if (args.body.model?.providerID === "opencode")
+                throw new Error("429 Too Many Requests: quota exceeded");
+            return {};
+        });
+        const result = await promptSyncWithValidatedOutputRetry(
+            createClient(prompt),
+            createArgs(primary),
+            {
+                fallbackModels: ["anthropic/claude-sonnet-5-5"],
+                fetchOutput: async () => "summary",
+                validateOutput: (output: string) => output,
+            },
+        );
+        expect(result.attempt.label).toBe("anthropic/claude-sonnet-5-5");
+        expect(prompt).toHaveBeenCalledTimes(2);
+    });
 });

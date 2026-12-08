@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-
+import { isCommitRetentionPaused } from "../config/commit-retention-recovery";
 import type { DreamerConfig } from "../config/schema/magic-context";
 import type { ClassifyModuleClient } from "../features/magic-context/dreamer/classify";
 import { acquireLease, releaseLease } from "../features/magic-context/dreamer/lease";
@@ -44,16 +44,15 @@ import {
     renewGitSweepLease,
 } from "../features/magic-context/git-commits";
 import type { MemoryDomain } from "../features/magic-context/memory/domain";
-import {
-    embedUnembeddedMemoriesForProject,
-    getProjectEmbeddingSnapshot,
-} from "../features/magic-context/memory/embedding";
 import { isUsableProjectIdentity } from "../features/magic-context/memory/project-identity";
-import { sweepOrphanedOpenCodeMessageIndexes } from "../features/magic-context/message-index";
+import { pruneMissingProjectIdentities } from "../features/magic-context/memory/project-identity-cache";
 import {
     drainCommitBacklogForProject,
     drainProjectEmbeddingIdentityMaintenance,
     drainStaleEmbeddingIdentitiesForProject,
+    type EmbedMemoriesOutcome,
+    embedUnembeddedMemoriesForProjectOutcome,
+    getProjectEmbeddingSnapshot,
 } from "../features/magic-context/project-embedding-registry";
 import { runDueCompiledSmartNoteChecks } from "../features/magic-context/smart-notes/runner";
 import {
@@ -105,6 +104,7 @@ interface ProjectRegistration {
      * When set, the executor uses it instead of `client`.
      */
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
+    shutdownSignal?: AbortSignal;
     /**
      * Finds the session a timer-started run's child session hangs under. A
      * timer run has no triggering session; see `DreamTaskExecutorDeps`.
@@ -238,6 +238,7 @@ function logEmptyIdentityRefusalOnce(directory: string): void {
 /** All projects that have called startDreamScheduleTimer in this process,
  *  keyed by directory so re-registration of the same directory is idempotent. */
 const registeredProjects = new Map<string, ProjectRegistration>();
+const lastMemoryEmbeddingSkip = new WeakMap<ProjectRegistration, string>();
 
 function stopDreamScheduleTimerIfIdle(): void {
     if (registeredProjects.size !== 0) return;
@@ -285,7 +286,7 @@ export async function startDreamScheduleTimer(
     const embeddingSweepEnabled = args.memoryEnabled === true;
     const commitIndexingEnabled = args.gitCommitIndexing?.enabled === true;
 
-    // The timer also owns global message-history privacy maintenance, so an
+    // The timer also retries explicitly requested session deletions, so an
     // enabled plugin registers even when project dream/embedding/git work is off.
 
     // Idempotent registration — re-registering the same directory replaces
@@ -300,6 +301,7 @@ export async function startDreamScheduleTimer(
         }
     }
     registeredProjects.set(args.directory, args);
+    if (previousRegistration !== args) lastMemoryEmbeddingSkip.delete(args);
 
     if (isNewRegistration) {
         log(
@@ -321,7 +323,9 @@ export async function startDreamScheduleTimer(
             runTick("startup");
         });
 
-        const timer = setInterval(() => runTick("interval"), DREAM_TIMER_INTERVAL_MS);
+        const timer = inRootAsyncContext(() =>
+            setInterval(() => runTick("interval"), DREAM_TIMER_INTERVAL_MS),
+        );
         if (typeof timer === "object" && "unref" in timer) {
             timer.unref();
         }
@@ -382,7 +386,7 @@ function runTick(origin: "startup" | "interval"): void {
     // One tick already covers every project, so do not start duplicate work.
     if (tickInFlight) return;
     tickInFlight = true;
-    log(`[dreamer] timer tick (${origin}) — projects=${registeredProjects.size}`);
+    log(`[magic-context] maintenance tick (${origin}) — projects=${registeredProjects.size}`);
     void (async () => {
         try {
             const db = openTimerDatabaseOrNull("maintenance tick");
@@ -449,6 +453,9 @@ function persistTickOutcome(db: Database, failure: DreamerTickFailure | null): v
 }
 
 async function runMessageHistoryMaintenance(db: Database): Promise<void> {
+    const prunedIdentities = await pruneMissingProjectIdentities();
+    if (prunedIdentities > 0)
+        log(`[magic-context] pruned ${prunedIdentities} missing project identities`);
     try {
         await drainStaleLkgSlots(db);
     } catch (error) {
@@ -481,14 +488,6 @@ async function runMessageHistoryMaintenance(db: Database): Promise<void> {
                 `[message-index] pending Rust session cleanup: cleared=${rustCleanup.cleared} failed=${rustCleanup.failedSessionIds.length}`,
             );
         }
-    }
-
-    const sweep = sweepOrphanedOpenCodeMessageIndexes(db, openOpenCodeDb);
-    if (sweep.reason) log(`[message-index] orphan sweep parked: ${sweep.reason}`);
-    if (sweep.deleted > 0) {
-        log(
-            `[message-index] orphan sweep: scanned=${sweep.scanned} deleted=${sweep.deleted} cursor=${sweep.cursor || "<complete>"}`,
-        );
     }
 }
 
@@ -539,23 +538,63 @@ async function runProjectMaintenance(
     const projectMaintenanceEnabled =
         Boolean(current.dreamerConfig && current.dreamerConfig.disable !== true) ||
         reg.memoryEnabled === true ||
-        reg.gitCommitIndexing?.enabled === true ||
+        current.gitCommitIndexing?.enabled === true ||
         reg.historianChildSweep !== undefined;
-    if (!projectMaintenanceEnabled) return;
+    if (!projectMaintenanceEnabled) {
+        logMemoryEmbeddingOutcome(reg, { kind: "disabled" });
+        return;
+    }
 
     await reg.ensureRegistered(reg.directory, db);
     const memorySnapshot = getProjectEmbeddingSnapshot(reg.projectIdentity);
-    if (memorySnapshot?.enabled) {
-        const embeddedCount = await embedUnembeddedMemoriesForProject(db, reg.projectIdentity);
-        if (embeddedCount > 0) {
-            log(
-                `[magic-context] proactively embedded ${embeddedCount} ${embeddedCount === 1 ? "memory" : "memories"} for project ${reg.projectIdentity}`,
-            );
+    // Embedding summarized session history stays demand-driven to avoid bursty
+    // requests to local embedding endpoints.
+    const outcome: EmbedMemoriesOutcome = memorySnapshot?.enabled
+        ? await embedUnembeddedMemoriesForProjectOutcome(db, reg.projectIdentity)
+        : { kind: "disabled" };
+    logMemoryEmbeddingOutcome(reg, outcome);
+    // Indexing commit text does not require an embedding provider. Only the
+    // optional vector backfill depends on the embedding snapshot.
+    await sweepProject(current, origin, db, current.gitCommitIndexing?.enabled === true);
+}
+
+function logMemoryEmbeddingOutcome(reg: ProjectRegistration, outcome: EmbedMemoriesOutcome): void {
+    let reason: string;
+    let missingCount: number | undefined;
+    switch (outcome.kind) {
+        case "done":
+            reason = "nothing missing";
+            break;
+        case "disabled":
+            reason = "embedding disabled";
+            break;
+        case "unavailable":
+            reason = outcome.reason === "busy" ? "a session is busy" : "provider unavailable";
+            missingCount = outcome.missingCount;
+            break;
+        case "embedded": {
+            const { count } = outcome;
+            if (count > 0) {
+                lastMemoryEmbeddingSkip.delete(reg);
+                log(
+                    `[magic-context] proactively embedded ${count} ${count === 1 ? "memory" : "memories"} for project ${reg.projectIdentity}`,
+                );
+                return;
+            }
+            reason = "no vectors saved";
+            missingCount = outcome.missingCount;
+            break;
         }
-        // Compartment-chunk backfill remains demand-driven to avoid bursty
-        // requests to local embedding endpoints.
+        case "failed":
+            // The embedder already logged the failure for this project.
+            lastMemoryEmbeddingSkip.delete(reg);
+            return;
     }
-    await sweepProject(current, origin, db);
+    const missing = missingCount === undefined ? "" : ` (${missingCount} missing at check)`;
+    const line = `[magic-context] proactive memory embedding skipped for project ${reg.projectIdentity}: ${reason}${missing}`;
+    if (line === lastMemoryEmbeddingSkip.get(reg)) return;
+    log(line);
+    lastMemoryEmbeddingSkip.set(reg, line);
 }
 
 /**
@@ -666,6 +705,7 @@ async function sweepProject(
         // executor runs in THIS registration's own checkout (not a sibling
         // worktree the shared git:<sha> identity might resolve to).
         const executor = createDreamTaskExecutor({
+            manualShutdown: reg.shutdownSignal,
             client: reg.client,
             hiddenCompletionExecutor: reg.hiddenCompletionExecutor,
             findParentSessionId: reg.findParentSessionId,
@@ -698,8 +738,10 @@ async function sweepProject(
             db,
             projectIdentity: reg.projectIdentity,
             tasks: runtimeConfigs,
+            signal: reg.shutdownSignal,
             executor,
             projectMemoryEnabled: reg.memoryEnabled !== false,
+            smartNotesEnabled: reg.smartNotesEnabled,
         });
         if (ran > 0) {
             log(`[dreamer] timer tick (${origin}) ${reg.projectIdentity} — ran ${ran} task(s)`);
@@ -745,6 +787,10 @@ async function sweepOrphanedInternalChildren(
 /** What the process-wide timer holds right now, for tests of host registration. */
 export function _getDreamTimerStateForTests(): { active: boolean; directories: string[] } {
     return { active: activeTimer !== null, directories: [...registeredProjects.keys()] };
+}
+
+export function _isDreamTimerTickInFlightForTests(): boolean {
+    return tickInFlight;
 }
 
 export function _resetDreamTimerForTests(): void {
@@ -804,22 +850,24 @@ function startGitSweepLeaseRenewal(
     projectIdentity: string,
     holderId: string,
 ): () => void {
-    const timer = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) {
-                log(`[git-commits] sweep lease renewal failed for ${projectIdentity}`);
+    const timer = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewGitSweepLease(db, projectIdentity, holderId)) {
+                    log(`[git-commits] sweep lease renewal failed for ${projectIdentity}`);
+                }
+            } catch (error) {
+                log(
+                    `[git-commits] sweep lease renewal errored for ${projectIdentity}: ${error instanceof Error ? error.message : String(error)}`,
+                );
             }
-        } catch (error) {
-            log(
-                `[git-commits] sweep lease renewal errored for ${projectIdentity}: ${error instanceof Error ? error.message : String(error)}`,
-            );
-        }
-    }, GIT_SWEEP_LEASE_RENEWAL_MS);
+        }, GIT_SWEEP_LEASE_RENEWAL_MS),
+    );
     (timer as { unref?: () => void }).unref?.();
     return () => clearInterval(timer);
 }
 
-async function sweepGitCommits(args: {
+export async function sweepGitCommits(args: {
     directory: string;
     projectIdentity: string;
     db: Database;
@@ -829,11 +877,20 @@ async function sweepGitCommits(args: {
     const holderId = crypto.randomUUID();
     const lease = acquireGitSweepLease(db, projectIdentity, holderId);
     if (!lease.acquired) {
-        const reason =
-            lease.reason === "cooldown_active"
-                ? `cooldown active until ${lease.nextAllowedAt}`
-                : `lease held by ${lease.leaseHolder ?? "another holder"} until ${lease.leaseExpiresAt ?? "unknown"}`;
+        if (lease.reason === "cooldown_active") return;
+        const reason = `lease held by ${lease.leaseHolder ?? "another holder"} until ${lease.leaseExpiresAt ?? "unknown"}`;
         log(`[git-commits] sweep skipped for ${projectIdentity}: ${reason}`);
+        return;
+    }
+
+    if (projectIdentity.startsWith("dir:")) {
+        if (parkGitSweepNonIndexable(db, projectIdentity, holderId)) {
+            log(
+                `[git-commits] sweep parked for ${projectIdentity}: directory identity has no commits`,
+            );
+        } else {
+            releaseGitSweepLease(db, projectIdentity, holderId);
+        }
         return;
     }
 
@@ -846,6 +903,7 @@ async function sweepGitCommits(args: {
         const result = await indexCommitsForProject(db, projectIdentity, directory, {
             sinceDays: gitCommitIndexing.since_days,
             maxCommits: gitCommitIndexing.max_commits,
+            skipRetention: isCommitRetentionPaused(gitCommitIndexing),
         });
         if (result.nonIndexable) {
             // Not a repo / repo with no commits: park on the long re-probe
@@ -898,3 +956,5 @@ async function sweepGitCommits(args: {
         stopRenewal();
     }
 }
+
+import { inRootAsyncContext } from "../shared/sqlite";

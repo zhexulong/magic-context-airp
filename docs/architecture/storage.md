@@ -31,6 +31,10 @@ Every connection sets a 5-second `busy_timeout` before its first schema read. Op
 
 Opening a database with pending migrations is itself guarded (`enforceMigrationOnOpenGuard`): if a live OpenCode server or Pi process that uses an older plugin build still holds the database, the migration is refused and logged, because migrating under a running old build would leave that build on a schema it does not understand. For the default shared database the check covers every live instance; for a non-default path, only processes using the same data directory. If the absence of a live server cannot be proven (an unreadable discovery file), the migration is refused too.
 
+The guard protects a store that an older build may still be using. A store that holds no tables (none at all, or only an empty migration ledger, as on a first install; SQLite's own `sqlite_` tables are ignored) has no schema an older build could be using, so it is created without the guard and without looking at other processes: the process check cannot tell whether a live session uses this store at all. The opener takes that reading while it holds the store's write lock, so tables another connection has created but not yet committed count too. If the store is busy at any step of that reading (another connection holds the lock for the opener's whole lock wait, or a read is refused while another connection finishes its commit), the store is treated as used, at the version already read: the guard decides as it does for any used store. The store's first version read comes before that reading, and a busy store there is reported unavailable, as it always was. On a store that looks new, an opener that finds the write lock held waits for it: at boot up to 5 seconds on the synchronous opener and up to 10 on the asynchronous one, which reads twice (before and after its process check); inside a transform pass (the preparation of one model request), only the pass's remaining wait. OpenCode 2 opens with no lock wait, so it does not wait there. A store that holds tables never takes or waits for this additional write lock; it pays only the unlocked reading (one catalog query on the synchronous opener, two on the asynchronous one). The lock covers the reading only, so a process that starts writing after the reading is outside this protection, exactly as one that arrives after the process check always was. Every other store below this build's version is guarded, whatever its version reads: a store written before the migration ledger existed, or one whose ledger holds only rows written by a fork or sibling plugin (versions 10,000 and above, see below), reads version 0 but holds tables.
+
+Two limits follow. Creating a store takes several transactions, so a process that arrives while another is creating it sees tables and a version below its own and treats the store as used; if the creator is a live Pi or Oh My Pi process, or an OpenCode server that has published its port record in the store's folder, the later process is refused once and opens on its next attempt after the creation finishes. A creation cut short by a crash leaves the same state, which stays guarded until no other host is alive. Separately, if an older and a newer build start in the same instant on a machine with no store, and the newer one writes a schema above the older build's fence, the older one refuses at its schema fence and asks for an update; builds with the same fence (every 0.49 build) simply both use the store.
+
 Versions below 10,000 belong to upstream Magic Context; forks and sibling plugins sharing `context.db` use 10,000 and above, which the fence ignores (`docs/migration-version-lanes.md`).
 
 ## Adding a migration
@@ -93,12 +97,9 @@ bound the recovery behavior, but they do not make the recent writes durable.
 
 ## Session-scoped tables
 
-`SESSION_SCOPED_TABLES` in `storage-session-tables.ts` lists every table keyed by session, and whether each is harness-scoped. Two consumers depend on it being complete:
+`SESSION_SCOPED_TABLES` in `storage-session-tables.ts` lists every table keyed by session, and whether each is harness-scoped. Session deletion (`clearSession` on the host's delete event) depends on this list being complete to remove the session's rows from every table. Startup and background maintenance do not infer session deletion from absence in a local host store.
 
-- **Session deletion** (`clearSession` on the host's delete event) removes the session's rows from every listed table.
-- **The orphan sweep** (`message-index.ts`, run from the dream timer) finds sessions with rows in any listed table that the host no longer knows about, and removes them.
-
-A deletion that also needs the Rust module to delete its rows is recorded in `pending_session_cleanup` (tagged as a Rust deletion) and retried on dream-timer ticks; the session's coordinates are protected from the sweep until the module acknowledges. A table missing from the list leaks rows forever.
+A deletion that also needs the Rust module to delete its rows is recorded in `pending_session_cleanup` (tagged as a Rust deletion) and retried on dream-timer ticks. The host-side session-to-project mapping is retained until the Rust module acknowledges deletion; removing it sooner would make the durable retry unreachable. A table missing from the list leaks rows forever.
 
 ## Clones
 
@@ -108,7 +109,6 @@ A deletion that also needs the Rust module to delete its rows is recorded in `pe
 
 Timestamp columns are epoch milliseconds. Most are written by TypeScript `Date.now()`; the schema comment `-- epoch ms (Date.now())` marks only columns where that is actually the writer. The exceptions to know:
 
-- `memories.created_at` and `updated_at` have a second writer: rows created by the Rust-module mirror are first inserted with `0` and then given the module snapshot's own epoch-ms stamps.
 - `workspaces` is written by the dashboard's Rust backend (`chrono` `timestamp_millis`).
 - Some writers accept a caller-supplied time (primers, primer candidates, compartment-chunk embeddings).
 - Clones copy `created_at` verbatim from the source rows rather than re-stamping.

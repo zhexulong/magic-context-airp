@@ -1,4 +1,5 @@
 pub mod dispatch;
+mod token_file;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -24,7 +25,10 @@ const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
 const SUBPROCESS_CONCURRENCY_LIMIT: usize = 2;
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+// `blob:` is the memory-mural image. A data URL of a full-size mural can exceed
+// the webview URL limit, so the page paints a blob URL with an image/png type.
+// `data:` remains allowed for that fallback. This is not a file-scope widening.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeOptions {
@@ -169,7 +173,18 @@ async fn run_async(options: ServeOptions) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|err| format!("Failed to bind {addr}: {err}"))?;
-    let token = generate_token()?;
+    let token_path = token_file::default_token_path();
+    if token_path.is_none() {
+        // A variable the user set but that cannot name an absolute directory:
+        // say so, or the file they just created looks silently ignored.
+        if let Some(reason) = token_file::default_token_path_warning() {
+            eprintln!(
+                "Warning: {reason}; {} is not read and this process uses a random token.",
+                token_file::TOKEN_FILE_NAME
+            );
+        }
+    }
+    let (token, stable_token_path) = resolve_token(token_path.as_deref())?;
     let url = launch_url(options.host, options.port, &token);
 
     if options.allow_remote && !options.host.is_loopback() {
@@ -179,13 +194,20 @@ async fn run_async(options: ServeOptions) -> Result<(), String> {
     }
 
     println!("Magic Context Dashboard serve mode listening on {addr}");
-    println!("Open this URL: {url}");
-
-    if has_gui_display() {
-        if let Err(err) = open::that(&url) {
-            eprintln!("Could not open the browser automatically: {err}");
-        }
-    }
+    announce_launch(
+        options.host,
+        options.port,
+        &url,
+        stable_token_path.as_deref(),
+        &mut std::io::stdout(),
+        |url| {
+            if has_gui_display() {
+                if let Err(err) = open::that(url) {
+                    eprintln!("Could not open the browser automatically: {err}");
+                }
+            }
+        },
+    );
 
     let app = build_router(Arc::new(AppState::new()), &options, token);
     axum::serve(listener, app)
@@ -220,7 +242,9 @@ async fn invoke_handler(
         None
     };
 
-    let outcome = if dispatch::uses_subprocess_or_network_probe(&payload.cmd) {
+    let outcome = if dispatch::uses_subprocess_or_network_probe(&payload.cmd)
+        || payload.cmd == "get_opencode_enrichment"
+    {
         dispatch::dispatch(&state.app_state, &payload.cmd, payload.args).await
     } else {
         // Every other command is synchronous SQLite or file work (with a 5 s
@@ -522,6 +546,70 @@ fn parse_port(value: &str) -> Result<u16, String> {
     Ok(port)
 }
 
+/// The stable token from `dashboard-token` when it passes every check, together
+/// with that file's path; otherwise a fresh per-process random token (the
+/// default when no file exists) and `None`.
+fn resolve_token(
+    path: Option<&std::path::Path>,
+) -> Result<(String, Option<std::path::PathBuf>), String> {
+    let Some(path) = path else {
+        return Ok((generate_token()?, None));
+    };
+    match token_file::read_token_file(path) {
+        token_file::TokenFile::Loaded(token) => Ok((token, Some(path.to_path_buf()))),
+        token_file::TokenFile::Missing => Ok((generate_token()?, None)),
+        token_file::TokenFile::Rejected(reason) => {
+            eprintln!(
+                "Warning: ignoring {} because {reason}; using a random per-process token instead.",
+                path.display()
+            );
+            Ok((generate_token()?, None))
+        }
+    }
+}
+
+/// Tells the user how to open the dashboard. With a stable token (`stable_path`
+/// set) only the address and the file are written and `launch` is never
+/// called: the token outlives the process, so it must not reach stdout (a
+/// service's stdout lands in journald or `docker logs`) nor the browser
+/// launcher (its argv is readable by other local users). With a per-process
+/// token the full URL is written and handed to `launch`. Separate from
+/// `run_async` so a test covers exactly what startup prints.
+fn announce_launch(
+    host: IpAddr,
+    port: u16,
+    url: &str,
+    stable_path: Option<&std::path::Path>,
+    out: &mut impl std::io::Write,
+    launch: impl FnOnce(&str),
+) {
+    match stable_path {
+        Some(path) => {
+            if let Err(err) = writeln!(out, "{}", stable_launch_hint(host, port, path)) {
+                // The URL is the only way in for a stable token, so a lost write
+                // must not be silent.
+                eprintln!("warning: could not print the dashboard address: {err}");
+            }
+        }
+        None => {
+            if let Err(err) = writeln!(out, "Open this URL: {url}") {
+                eprintln!("warning: could not print the dashboard address: {err}");
+            }
+            launch(url);
+        }
+    }
+}
+
+/// What to print instead of the URL when the token is stable: the address and
+/// where the token lives, never the token itself.
+fn stable_launch_hint(host: IpAddr, port: u16, path: &std::path::Path) -> String {
+    format!(
+        "Using the stable token from {}.\nOpen this URL with that file's contents as the token: {}",
+        path.display(),
+        launch_url(host, port, "<token>")
+    )
+}
+
 fn generate_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes)
@@ -746,6 +834,99 @@ mod tests {
     }
 
     #[test]
+    fn resolve_token_without_file_generates_random_token() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dashboard-token");
+        let (first, first_path) = resolve_token(Some(&path)).expect("token");
+        let (second, _) = resolve_token(Some(&path)).expect("token");
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        assert_eq!(first_path, None);
+
+        let (no_path, no_path_source) = resolve_token(None).expect("token");
+        assert_eq!(no_path.len(), 64);
+        assert_eq!(no_path_source, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_token_uses_owner_only_file_and_falls_back_otherwise() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dashboard-token");
+        let stable = "s".repeat(40);
+        std::fs::write(&path, format!("{stable}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            resolve_token(Some(&path)).unwrap(),
+            (stable.clone(), Some(path.clone()))
+        );
+        assert_eq!(resolve_token(Some(&path)).unwrap().0, stable);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (fallback, source) = resolve_token(Some(&path)).unwrap();
+        assert_ne!(fallback, stable);
+        assert_eq!(fallback.len(), 64);
+        assert_eq!(source, None);
+    }
+
+    #[test]
+    fn startup_with_a_stable_token_never_prints_it_or_launches() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dashboard-token");
+        let stable = "Abcdefghijklmnopqrstuvwxyz0123456789-._~";
+        std::fs::write(&path, format!("{stable}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (token, source) = resolve_token(Some(&path)).unwrap();
+        // The case is only meaningful if the file was actually loaded.
+        assert_eq!(
+            (token.as_str(), source.as_deref()),
+            (stable, Some(path.as_path()))
+        );
+
+        let url = launch_url(DEFAULT_HOST, 9077, &token);
+        let mut out = Vec::new();
+        let mut launched = false;
+        announce_launch(
+            DEFAULT_HOST,
+            9077,
+            &url,
+            source.as_deref(),
+            &mut out,
+            |_| launched = true,
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(!printed.contains(stable), "token printed:\n{printed}");
+        assert!(printed.contains("#token=<token>"));
+        assert!(!launched, "the browser launcher was called");
+    }
+
+    #[test]
+    fn startup_with_a_random_token_prints_and_launches_the_url() {
+        let url = launch_url(DEFAULT_HOST, 9077, "abc");
+        let mut out = Vec::new();
+        let mut launched = None;
+        announce_launch(DEFAULT_HOST, 9077, &url, None, &mut out, |u| {
+            launched = Some(u.to_string())
+        });
+        assert!(String::from_utf8(out).unwrap().contains(&url));
+        assert_eq!(launched.as_deref(), Some(url.as_str()));
+    }
+
+    #[test]
+    fn stable_launch_hint_never_contains_the_token() {
+        let path =
+            std::path::Path::new("/home/u/.local/share/cortexkit/magic-context/dashboard-token");
+        let hint = stable_launch_hint(DEFAULT_HOST, 9077, path);
+        assert!(hint.contains("http://127.0.0.1:9077/#token=<token>"));
+        assert!(hint.contains(&path.display().to_string()));
+    }
+
+    #[test]
     fn launch_url_uses_fragment_token() {
         let url = launch_url(DEFAULT_HOST, 9077, "abc");
         assert_eq!(url, "http://127.0.0.1:9077/#token=abc");
@@ -782,12 +963,17 @@ mod tests {
 
     static SLOW_RESOLVER_ENTERED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    static SLOW_RESOLVER_RELEASE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
     /// A database lookup that holds its thread like a SQLite call waiting on a
     /// busy lock.
     fn slow_resolver() -> Option<std::path::PathBuf> {
         SLOW_RESOLVER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        let (released, wake) = &SLOW_RESOLVER_RELEASE;
+        let _guard = wake
+            .wait_while(released.lock().unwrap(), |released| !*released)
+            .unwrap();
         None
     }
 
@@ -795,13 +981,29 @@ mod tests {
     // blocks its worker stalls the server and this test's own client with it.
     #[tokio::test]
     async fn a_slow_database_command_does_not_stall_other_requests() {
+        SLOW_RESOLVER_ENTERED.store(false, std::sync::atomic::Ordering::SeqCst);
+        *SLOW_RESOLVER_RELEASE.0.lock().unwrap() = false;
+        // An independent watchdog releases a blocked runtime so a regression fails
+        // instead of deadlocking the test's own HTTP client.
+        let watchdog = std::thread::spawn(|| {
+            let (released, wake) = &SLOW_RESOLVER_RELEASE;
+            let (mut released, timeout) = wake
+                .wait_timeout_while(
+                    released.lock().unwrap(),
+                    std::time::Duration::from_secs(10),
+                    |released| !*released,
+                )
+                .unwrap();
+            *released = true;
+            wake.notify_all();
+            timeout.timed_out()
+        });
         let server = spawn_test_server_with_state(
             AppState::with_resolver(slow_resolver),
             DEFAULT_HOST,
             false,
         )
         .await;
-        let started = std::time::Instant::now();
         let slow = {
             let base_url = server.base_url.clone();
             let token = server.token.clone();
@@ -821,10 +1023,13 @@ mod tests {
 
         let fast = invoke(&server, json!({ "cmd": "pi_config_path", "args": {} })).await;
         assert_eq!(fast.status(), StatusCode::OK);
-        let fast_elapsed = started.elapsed();
+        let completed_while_blocked = !*SLOW_RESOLVER_RELEASE.0.lock().unwrap();
+        *SLOW_RESOLVER_RELEASE.0.lock().unwrap() = true;
+        SLOW_RESOLVER_RELEASE.1.notify_all();
+        assert!(!watchdog.join().unwrap(), "slow resolver watchdog expired");
         assert!(
-            fast_elapsed < std::time::Duration::from_millis(500),
-            "a request unrelated to the slow command waited {fast_elapsed:?}"
+            completed_while_blocked,
+            "unrelated request waited for the slow resolver"
         );
 
         let slow = slow.await.expect("slow task");
@@ -986,6 +1191,18 @@ mod tests {
                 invoke(&server, json!({ "cmd": cmd, "args": { "program": "sh" } })).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn route_returns_no_enrichment_for_unknown_request() {
+        let server = spawn_test_server().await;
+        let response = invoke(
+            &server,
+            json!({ "cmd": "get_opencode_enrichment", "args": { "requestId": "999" } }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.json::<Value>().await.unwrap().is_null());
     }
 
     #[tokio::test]

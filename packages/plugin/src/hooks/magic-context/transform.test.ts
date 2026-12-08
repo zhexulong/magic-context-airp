@@ -2,7 +2,7 @@ import { drainNotifications, registerNotificationSink } from "../../shared/rpc-n
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +18,11 @@ import {
     __resetMessageIndexAsyncForTests,
     isSessionReconciled,
 } from "../../features/magic-context/message-index-async";
-import { createScheduler, type Scheduler } from "../../features/magic-context/scheduler";
+import {
+    computeHardCacheExpired,
+    createScheduler,
+    type Scheduler,
+} from "../../features/magic-context/scheduler";
 import { readSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
 import {
     clearPendingOps,
@@ -31,6 +35,7 @@ import {
     getOverflowState,
     getPendingCompactionMarkerState,
     getPendingOps,
+    getStrippedPlaceholderIds,
     getTagById,
     getTagsBySession,
     incrementHistorianFailure,
@@ -48,11 +53,15 @@ import {
     updateTagStatus,
 } from "../../features/magic-context/storage";
 import {
+    appendAutoSearchHintDecision,
     getEmergencyInputSample,
+    getMergedReasoningStrippedIds,
+    getNoteNudgeAnchors,
     type getPersistedCompactionMarkerState,
     setEmergencyDropSample,
     setPersistedCompactionMarkerState,
 } from "../../features/magic-context/storage-meta-persisted";
+import { addNote } from "../../features/magic-context/storage-notes";
 import { createTagger } from "../../features/magic-context/tagger";
 import { recordToolDefinition } from "../../features/magic-context/tool-definition-tokens";
 import {
@@ -70,7 +79,10 @@ import type { MarkerUpdateOutcome } from "./compaction-marker-manager";
 import { getActiveCompartmentRun, registerActiveCompartmentRun } from "./compartment-runner";
 import { createToolExecuteAfterHook } from "./hook-handlers";
 import { injectM0M1 } from "./inject-compartments";
-import { captureSlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
+import { loadPersistedLkgSlot } from "./lkg-persist";
+import { captureSlot, getInMemorySlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
+import { onNoteTrigger } from "./note-nudger";
+import { requestPendingMaterialization } from "./pending-materialization";
 import { __ignoredNotificationTest } from "./send-session-notification";
 import { clearMessageTokensCache, createTransform } from "./transform";
 
@@ -109,7 +121,138 @@ type TestMessage = {
     parts: TestPart[];
 };
 
+function userFlushSessions(sessionId: string): Set<string> {
+    const sessions = new Set<string>();
+    requestPendingMaterialization(sessions, sessionId, "user_flush");
+    return sessions;
+}
+
 const tempDirs: string[] = [];
+
+it("host checkpoint estimates enter the emergency band before scheduling without provider proof", async () => {
+    useTempDataHome("host-checkpoint-estimate-");
+    const db = openDatabase()!;
+    const sessionId = "host-checkpoint-estimate";
+    await refreshModelLimitsFromApi({
+        config: {
+            providers: async () => ({
+                data: {
+                    providers: [
+                        {
+                            id: "anthropic",
+                            models: { "checkpoint-model": { limit: { context: 200000 } } },
+                        },
+                    ],
+                },
+            }),
+        },
+    });
+    const scheduler = createScheduler({ executeThresholdPercentage: 65 });
+    const events: string[] = [];
+    const original = scheduler.shouldExecute.bind(scheduler);
+    const decide = spyOn(scheduler, "shouldExecute").mockImplementation((...args) => {
+        events.push("schedule");
+        return original(...args);
+    });
+    const usage = new Map([
+        [
+            sessionId,
+            {
+                usage: { inputTokens: 100, percentage: 0.05 },
+                hasUsageTokens: true,
+                updatedAt: Date.now(),
+            },
+        ],
+    ]);
+    let permission: boolean | undefined;
+    const transform = createTransform({
+        db,
+        tagger: createTagger(),
+        scheduler,
+        contextUsageMap: usage,
+        liveModelBySession: new Map([
+            [sessionId, { providerID: "anthropic", modelID: "checkpoint-model" }],
+        ]),
+        getModelKey: () => "anthropic/checkpoint-model",
+        historyRefreshSessions: new Set(),
+        pendingMaterializationSessions: new Set(),
+        lastHeuristicsTurnId: new Map(),
+        clearReasoningAge: 50,
+        protectedTokens: 0,
+        hostInputEstimate: () => {
+            events.push("estimate");
+            return { tokens: 240000, pressureTokens: 210000 };
+        },
+        onPassPermission: (_id, value) => {
+            permission = value;
+        },
+    });
+    try {
+        await transform(
+            {},
+            {
+                messages: [
+                    {
+                        info: { id: "u1", role: "user", sessionID: sessionId },
+                        parts: [{ type: "text", text: "Retain this user request." }],
+                    },
+                ],
+            },
+        );
+        expect(events.indexOf("estimate")).toBeLessThan(events.indexOf("schedule"));
+        expect(decide.mock.results.at(-1)?.value).toBe("execute");
+        expect(permission).toBe(true);
+        expect(getOverflowState(db, sessionId).detectedContextLimit).toBe(0);
+        expect(getOverflowState(db, sessionId).needsEmergencyRecovery).toBe(false);
+        for (const reading of usage.values()) expect(reading.usage.inputTokens).toBe(100);
+        expect(getOrCreateSessionMeta(db, sessionId).lastInputTokens ?? 0).toBeLessThanOrEqual(100);
+    } finally {
+        decide.mockRestore();
+    }
+});
+
+it("reports the final read-only pass permission after rendering and before returning to the host", async () => {
+    useTempDataHome("pass-permission-");
+    const db = openDatabase()!;
+    const sessionId = "permission-session";
+    const reports: boolean[] = [];
+    let output: { messages: TestMessage[] };
+    let returned = false;
+    const transform = createTransform({
+        db,
+        tagger: createTagger(),
+        scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+        contextUsageMap: new Map(),
+        liveModelBySession: new Map([[sessionId, { providerID: "anthropic", modelID: "opus" }]]),
+        historyRefreshSessions: new Set(),
+        pendingMaterializationSessions: new Set(),
+        lastHeuristicsTurnId: new Map(),
+        clearReasoningAge: 50,
+        protectedTokens: 0,
+        onPassPermission: (id, permission) => {
+            expect(id).toBe(sessionId);
+            expect(returned).toBe(false);
+            expect(JSON.stringify(output.messages)).toContain("§1§ question");
+            reports.push(permission);
+        },
+    });
+    for (let pass = 0; pass < 2; pass++) {
+        output = {
+            messages: [
+                {
+                    info: { id: "u1", role: "user", sessionID: sessionId },
+                    parts: [{ type: "text", text: "question" }],
+                },
+            ],
+        };
+        returned = false;
+        await transform({}, output);
+        returned = true;
+    }
+    expect(reports).toHaveLength(2);
+    expect(typeof reports[0]).toBe("boolean");
+    expect(reports[1]).toBe(false);
+});
 
 for (const generation of ["v1", "v2"] as const) {
     for (const configured of [true, false]) {
@@ -119,7 +262,11 @@ for (const generation of ["v1", "v2"] as const) {
             const sessionId = `ttl-${generation}-${configured}`;
             let ttl = configured ? "1h" : "5m";
             const scheduler = createScheduler({ executeThresholdPercentage: 65 });
-            const decide = spyOn(scheduler, "shouldExecute");
+            // Whether the pass's effective TTL counts the provider cache as expired.
+            const expired = () => {
+                const meta = getOrCreateSessionMeta(db, sessionId);
+                return computeHardCacheExpired(meta.cacheTtl, meta.lastResponseTime, Date.now());
+            };
             const refresh = new Set<string>();
             const materialize = new Set<string>();
             const transform = createTransform({
@@ -151,33 +298,27 @@ for (const generation of ["v1", "v2"] as const) {
                 await transform({}, { messages });
                 return JSON.stringify(messages);
             };
-            try {
+            await pass();
+            updateSessionMeta(db, sessionId, {
+                lastResponseTime: Date.now() - 2 * 60 * 60 * 1000,
+            });
+            ttl = configured ? "13h" : "10m";
+            const served = await pass();
+            expect(getOrCreateSessionMeta(db, sessionId).cacheTtl).toBe(configured ? "13h" : "5m");
+            expect(readSessionCacheTtl(db, sessionId)?.source).toBe(
+                configured ? "config" : "default",
+            );
+            expect(expired()).toBe(!configured);
+            expect(refresh.size).toBe(0);
+            expect(materialize.size).toBe(0);
+            updateSessionMeta(db, sessionId, { lastResponseTime: Date.now() });
+            if (configured) {
+                ttl = "1m";
+                expect(await pass()).toBe(served);
+                expect(expired()).toBe(false);
+                updateSessionMeta(db, sessionId, { lastResponseTime: Date.now() - 120_000 });
                 await pass();
-                updateSessionMeta(db, sessionId, {
-                    lastResponseTime: Date.now() - 2 * 60 * 60 * 1000,
-                });
-                ttl = configured ? "13h" : "10m";
-                const served = await pass();
-                expect(getOrCreateSessionMeta(db, sessionId).cacheTtl).toBe(
-                    configured ? "13h" : "5m",
-                );
-                expect(readSessionCacheTtl(db, sessionId)?.source).toBe(
-                    configured ? "config" : "default",
-                );
-                expect(decide.mock.results.at(-1)?.value).toBe(configured ? "defer" : "execute");
-                expect(refresh.size).toBe(0);
-                expect(materialize.size).toBe(0);
-                updateSessionMeta(db, sessionId, { lastResponseTime: Date.now() });
-                if (configured) {
-                    ttl = "1m";
-                    expect(await pass()).toBe(served);
-                    expect(decide.mock.results.at(-1)?.value).toBe("defer");
-                    updateSessionMeta(db, sessionId, { lastResponseTime: Date.now() - 120_000 });
-                    await pass();
-                    expect(decide.mock.results.at(-1)?.value).toBe("execute");
-                }
-            } finally {
-                decide.mockRestore();
+                expect(expired()).toBe(true);
             }
         });
     }
@@ -575,6 +716,8 @@ describe("createTransform", () => {
         sourceAlreadyHostTrimmed?: boolean;
         sourceBoundaryMissing?: boolean;
         applyOutcome?: "applied" | "retryable-failure" | "concurrent-winner";
+        /** Request /ctx-flush before the draining pass, for a pass whose m[1] does not change. */
+        flush?: boolean;
     }) {
         useTempDataHome(`context-transform-marker-boundary-${options.name}-`);
         const sessionId = `ses-marker-boundary-${options.name}`;
@@ -616,6 +759,8 @@ describe("createTransform", () => {
 
         let decision: "execute" | "defer" = "defer";
         const deferredHistoryRefreshSessions = new Set<string>();
+        const historyRefreshSessions = new Set<string>();
+        const pendingMaterializationSessions = new Set<string>();
         const reconciledStates: Array<ReturnType<typeof getPersistedCompactionMarkerState>> = [];
         const applyDeferred = mock(
             (
@@ -653,9 +798,9 @@ describe("createTransform", () => {
             directory,
             injectDocs: false,
             memoryConfig: { enabled: false, injectionBudgetTokens: 0, autoPromote: false },
-            historyRefreshSessions: new Set(),
+            historyRefreshSessions,
             deferredHistoryRefreshSessions,
-            pendingMaterializationSessions: new Set(),
+            pendingMaterializationSessions,
             lastHeuristicsTurnId: new Map(),
             clearReasoningAge: 1000,
             protectedTokens: 0,
@@ -725,6 +870,10 @@ describe("createTransform", () => {
         });
         deferredHistoryRefreshSessions.add(sessionId);
         decision = "execute";
+        if (options.flush) {
+            historyRefreshSessions.add(sessionId);
+            requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
+        }
         const messages = options.sourceAlreadyHostTrimmed
             ? [
                   {
@@ -768,9 +917,12 @@ describe("createTransform", () => {
     });
 
     it("accepts an already host-trimmed boundary only when the source carries its marker", async () => {
+        // Its history is already in m[0], so the execute pass alone changes no
+        // bytes and may not move the marker; /ctx-flush gives it permission.
         const result = await runMarkerBoundaryFixture({
             name: "already-host-trimmed",
             sourceAlreadyHostTrimmed: true,
+            flush: true,
         });
         expect(result.applyDeferred).toHaveBeenCalledTimes(1);
         expect(getPendingCompactionMarkerState(result.db, result.sessionId)).toBeNull();
@@ -918,15 +1070,62 @@ describe("createTransform", () => {
             b.messages.findIndex((m) => m.info.id === "msg_0bedb7d8f001FvFOQdZoGqywkr") + 1,
         );
     });
-    it("logs both nudge gate verdicts on every evaluable TypeScript pass", async () => {
-        useTempDataHome("context-transform-nudge-observability-");
-        const sessionId = "ses-nudge-observability";
-        const sessionLog = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+    it("logs incomplete final-wire part metadata once in each transform pass", async () => {
+        useTempDataHome("context-transform-incomplete-wire-");
+        const sessionId = "ses-incomplete-wire";
+        const log = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
         const transform = createTransform({
             tagger: createTagger(),
             scheduler: { shouldExecute: () => "defer" },
             contextUsageMap: new Map(),
             db: openDatabase(),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+            historianRunnable: false,
+            channel1StateBySession: new Map(),
+        });
+        const messages = [
+            {
+                info: { id: "wire-message", role: "user", sessionID: sessionId },
+                parts: [{ type: "audio", id: "wire-part", data: "SECRET AUDIO CONTENT" }],
+            },
+        ] as unknown as TestMessage[];
+        try {
+            for (let pass = 1; pass <= 2; pass++) {
+                await transform({}, { messages: structuredClone(messages) });
+                const lines = log.mock.calls.filter(
+                    (call) =>
+                        call[0] === sessionId &&
+                        String(call[1]).startsWith(
+                            "transform: final-wire untrusted incompleteParts=",
+                        ),
+                );
+                expect(lines).toHaveLength(pass);
+                const text = String(lines[pass - 1]?.[1]);
+                expect(text).toContain('"messageId":"wire-message"');
+                expect(text).toContain('"partId":"wire-part"');
+                expect(text).toContain('"type":"audio"');
+                expect(text).toContain('"missingFields":["supported type"]');
+                expect(text).not.toContain("SECRET");
+            }
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it("logs stable nudge verdicts and tag-floor fallback only once across TypeScript passes", async () => {
+        useTempDataHome("context-transform-nudge-observability-");
+        const sessionId = "ses-nudge-observability";
+        const sessionLog = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+        const db = openDatabase();
+        const transform = createTransform({
+            tagger: createTagger(),
+            scheduler: { shouldExecute: () => "defer" },
+            contextUsageMap: new Map(),
+            db,
             historyRefreshSessions: new Set(),
             pendingMaterializationSessions: new Set(),
             lastHeuristicsTurnId: new Map(),
@@ -962,8 +1161,9 @@ describe("createTransform", () => {
                 .map((call) => String(call[1]));
             const channel1 = lines.filter((line) => line.startsWith("channel1 evaluation:"));
             const channel2 = lines.filter((line) => line.startsWith("channel2 evaluation:"));
-            expect(channel1).toHaveLength(2);
-            expect(channel2).toHaveLength(2);
+            expect(channel1).toHaveLength(1);
+            expect(channel2).toHaveLength(1);
+            expect(lines.filter((line) => line.includes("(full-scan fallback)"))).toHaveLength(1);
             for (const line of [...channel1, ...channel2]) {
                 expect(line).toContain(" U=");
                 expect(line).toContain(" T=");
@@ -978,6 +1178,23 @@ describe("createTransform", () => {
             );
             expect(channel1.every((line) => line.includes("dampening="))).toBe(true);
             expect(channel2.every((line) => line.includes("lease="))).toBe(true);
+            db.prepare("UPDATE tags SET tag_number=tag_number+10000 WHERE session_id=?").run(
+                sessionId,
+            );
+            await transform({}, { messages: structuredClone(messages) });
+            expect(
+                sessionLog.mock.calls.filter(
+                    (call) => call[0] === sessionId && String(call[1]).includes("(scoped load)"),
+                ),
+            ).toHaveLength(1);
+            db.prepare("DELETE FROM tags WHERE session_id=?").run(sessionId);
+            await transform({}, { messages: structuredClone(messages) });
+            expect(
+                sessionLog.mock.calls.filter(
+                    (call) =>
+                        call[0] === sessionId && String(call[1]).includes("(full-scan fallback)"),
+                ),
+            ).toHaveLength(2);
         } finally {
             sessionLog.mockRestore();
         }
@@ -1156,7 +1373,7 @@ describe("createTransform", () => {
         const preparedSql: string[] = [];
         const tokenQueryIds: string[][] = [];
         const db = new Proxy(realDb, {
-            get(target, prop, receiver) {
+            get(target, prop) {
                 if (prop === "prepare") {
                     return (sql: string) => {
                         preparedSql.push(sql);
@@ -1181,7 +1398,7 @@ describe("createTransform", () => {
                         });
                     };
                 }
-                const value = Reflect.get(target, prop, receiver);
+                const value = Reflect.get(target, prop, target);
                 return typeof value === "function" ? value.bind(target) : value;
             },
         }) as typeof realDb;
@@ -1296,7 +1513,12 @@ describe("createTransform", () => {
     it("persists distinct TypeScript transform decision reasons from ordinary passes", async () => {
         useTempDataHome("context-transform-decision-fence-");
         const sessionId = "ses-transform-decision-fence";
-        const db = openDatabase();
+        // Decision rows are best-effort: the writer uses busy_timeout=0 and drops
+        // a row whenever another connection holds the write lock. A default-path
+        // open also starts the startup backfills, whose worker-thread writer can
+        // hold that lock while a row is written on a loaded machine. An explicit
+        // path skips those backfills, so this test sees only its own writes.
+        const db = openDatabase(join(process.env.XDG_DATA_HOME ?? "", "context.db"));
         const liveModelBySession = new Map([
             [sessionId, { providerID: "test-provider", modelID: "model-a" }],
         ]);
@@ -1324,26 +1546,31 @@ describe("createTransform", () => {
                 parts: [{ type: "text", text: "record this pass" }],
             },
         ];
-        const bindDecision = async (messageId: string): Promise<void> => {
-            expect(
-                scheduleOpenCodeTransformDecisionWrite({
-                    db,
-                    sessionId,
-                    messageId,
-                    inputTokens: 40_000,
-                }),
-            ).toBe(true);
-            await new Promise((resolve) => setTimeout(resolve, 5));
+        const bindDecision = (messageId: string): void => {
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            try {
+                expect(
+                    scheduleOpenCodeTransformDecisionWrite({
+                        db,
+                        sessionId,
+                        messageId,
+                        inputTokens: 40_000,
+                    }),
+                ).toBe(true);
+                jest.advanceTimersByTime(0);
+            } finally {
+                jest.useRealTimers();
+            }
         };
 
         await transform({}, { messages: messages() });
-        await bindDecision("decision-response-a");
+        bindDecision("decision-response-a");
         liveModelBySession.set(sessionId, {
             providerID: "test-provider",
             modelID: "model-b",
         });
         await transform({}, { messages: messages() });
-        await bindDecision("decision-response-b");
+        bindDecision("decision-response-b");
 
         const rows = db
             .prepare(
@@ -1370,6 +1597,42 @@ describe("createTransform", () => {
             },
         ]);
         expect(rows[0]?.materialize_reason).not.toBe(rows[1]?.materialize_reason);
+    });
+
+    it("a pass that captures after the last-good drain still gets its ordinary save", async () => {
+        useTempDataHome("last-good-after-drain-");
+        const db = openDatabase()!;
+        const sessionId = "last-good-after-drain";
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            contextUsageMap: new Map(),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+            trackLastGoodForDispose: true,
+        });
+        // The transform's drain must not suppress a deferred save if a pass
+        // reaches capture after the drain has run.
+        transform.disposeLastGood();
+        await transform(
+            {},
+            {
+                messages: [
+                    {
+                        info: { id: "late-user", role: "user", sessionID: sessionId },
+                        parts: [{ type: "text", text: "A request served after the drain." }],
+                    },
+                ],
+            },
+        );
+        const capture = getInMemorySlot(sessionId);
+        expect(capture?.lastInputMessageId).toBe("late-user");
+        await new Promise<void>((done) => setImmediate(done));
+        expect(loadPersistedLkgSlot(db, sessionId)).toEqual(capture);
     });
 
     it("captures distinct LKG prefixes and token telemetry consumed by sidebar snapshots", async () => {
@@ -1518,14 +1781,25 @@ describe("createTransform", () => {
             },
         ];
 
+        // Reconciliation runs in the background, so wait for its own completion
+        // flag instead of a fixed number of timer ticks: a loaded runner can need
+        // more than two ticks. The bound still fails the test if it never runs.
+        const waitForReconciled = async (sessionId: string): Promise<void> => {
+            const deadline = Date.now() + 5_000;
+            while (!isSessionReconciled(sessionId)) {
+                if (Date.now() > deadline) {
+                    throw new Error(`session ${sessionId} was never reconciled within 5 s`);
+                }
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+        };
+
         await transform({}, { messages });
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await waitForReconciled("ses-reconcile");
         expect(isSessionReconciled("ses-reconcile")).toBe(true);
 
         await transform({}, { messages });
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await waitForReconciled("ses-reconcile");
         expect(isSessionReconciled("ses-reconcile")).toBe(true);
     });
 
@@ -1753,7 +2027,7 @@ describe("createTransform", () => {
         // postprocess `isExplicitFlush`) — that's what gates heuristic
         // execution and `isCacheBustingPass`.
         const flushedHistory = new Set<string>(["ses-compartment-dropped-carrier"]);
-        const flushedMaterialization = new Set<string>(["ses-compartment-dropped-carrier"]);
+        const flushedMaterialization = userFlushSessions("ses-compartment-dropped-carrier");
         replaceAllCompartments(db, "ses-compartment-dropped-carrier", [
             {
                 sequence: 0,
@@ -1928,12 +2202,11 @@ describe("createTransform", () => {
         useTempDataHome("context-transform-force-materialize-");
         const scheduler: Scheduler = { shouldExecute: mock(() => "defer" as const) };
         const db = openDatabase();
-        // Realistic ~200KB tool output (~50k tokens). NOT a single repeated char:
-        // BPE tokenizes "x".repeat(200k) pathologically slowly (~17s) AND yields
-        // only ~6k tokens, so it never matched the "~50k tokens" intent. Real
-        // content of the same size tokenizes in ~7ms and hits the real token mass.
+        // Give the served tail enough mass that the fixed overhead stays below
+        // the 130k ceiling; a smaller tail would correctly skip impossible reclaim.
+        // Repeated source lines tokenize quickly unlike a single repeated character.
         const bigOutput = "const value = compute(input, options); // step output line\n".repeat(
-            3400,
+            14000,
         );
         const transform = createTransform({
             tagger: createTagger(),
@@ -2219,7 +2492,7 @@ describe("createTransform", () => {
             ]),
             db: openDatabase(),
             historyRefreshSessions: new Set<string>(),
-            pendingMaterializationSessions: new Set<string>([sessionId]),
+            pendingMaterializationSessions: userFlushSessions(sessionId),
             lastHeuristicsTurnId: new Map<string, string>(),
             clearReasoningAge: 50,
             protectedTokens: 0,
@@ -2316,9 +2589,9 @@ describe("createTransform", () => {
             });
         }
         queuePendingOp(db, "ses-1", 1, "drop");
-        pendingMaterializationSessions.add("ses-1");
+        requestPendingMaterialization(pendingMaterializationSessions, "ses-1", "user_flush");
         queuePendingOp(db, "ses-1", 2, "drop");
-        pendingMaterializationSessions.add("ses-1");
+        requestPendingMaterialization(pendingMaterializationSessions, "ses-1", "user_flush");
         shouldExecute.mockImplementation(() => "execute");
 
         const secondPass: TestMessage[] = [
@@ -2402,7 +2675,7 @@ describe("createTransform", () => {
         // Three-set refactor: flush simulation now seeds the persistent
         // pending-materialization signal (read by postprocess as
         // isExplicitFlush) plus history-refresh (consumed by transform).
-        pendingMaterializationSessions.add("ses-1");
+        requestPendingMaterialization(pendingMaterializationSessions, "ses-1", "user_flush");
         historyRefreshSessions.add("ses-1");
 
         const secondPass: TestMessage[] = [
@@ -2700,7 +2973,7 @@ describe("createTransform", () => {
 
         await transform({}, { messages: firstPass });
         queuePendingOp(db, "ses-sub-drop", 2, "drop", Date.now());
-        pendingMaterializationSessions.add("ses-sub-drop");
+        requestPendingMaterialization(pendingMaterializationSessions, "ses-sub-drop", "user_flush");
 
         const secondPass: TestMessage[] = [
             {
@@ -2989,7 +3262,7 @@ describe("createTransform", () => {
         );
         expect(firstTag?.tagNumber).toBe(1);
         queuePendingOp(db, sessionId, 1, "drop");
-        pendingMaterializationSessions.add(sessionId);
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
 
         decision = "execute";
         await transform({}, { messages });
@@ -3022,7 +3295,7 @@ describe("createTransform", () => {
             ]),
             db,
             historyRefreshSessions: new Set<string>(),
-            pendingMaterializationSessions: new Set<string>(["ses-primary-once"]),
+            pendingMaterializationSessions: userFlushSessions("ses-primary-once"),
             lastHeuristicsTurnId,
             clearReasoningAge: 50,
             protectedTokens: 0,
@@ -3175,7 +3448,7 @@ describe("createTransform", () => {
 
         const db = openDatabase();
         queuePendingOp(db, "ses-multi", 1, "drop");
-        pendingMaterializationSessions.add("ses-multi");
+        requestPendingMaterialization(pendingMaterializationSessions, "ses-multi", "user_flush");
 
         const secondPass: TestMessage[] = [
             {
@@ -3241,7 +3514,7 @@ describe("createTransform", () => {
         const db = openDatabase();
         const assistantTextTag = 2;
         queuePendingOp(db, "ses-think", assistantTextTag, "drop");
-        pendingMaterializationSessions.add("ses-think");
+        requestPendingMaterialization(pendingMaterializationSessions, "ses-think", "user_flush");
         shouldExecute.mockImplementation(() => "execute");
 
         const secondPass: TestMessage[] = [
@@ -3751,6 +4024,21 @@ describe("createTransform protected tail", () => {
 });
 
 describe("createTransform shrinking model-switch overflow pre-arm", () => {
+    async function expectNoProactiveArm(runPass: () => Promise<unknown>): Promise<void> {
+        const log = spyOn(loggerModule, "sessionLog");
+        try {
+            await runPass();
+            // A tiny fixture can clear an erroneous arm in the same pass.
+            expect(
+                log.mock.calls.some(([, message]) =>
+                    String(message).includes("arming overflow recovery proactively"),
+                ),
+            ).toBe(false);
+        } finally {
+            log.mockRestore();
+        }
+    }
+
     const OLD_MODEL = { providerID: "anthropic", modelID: "claude-big-512k" };
     const NEW_MODEL = { providerID: "openai", modelID: "gpt-5.5" };
     const NEW_KEY = "openai/gpt-5.5";
@@ -3855,16 +4143,37 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 58,
             inputTokens: 300_000,
         });
-        await transform({}, { messages: switchTurnMessages("ses-shrink") });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        const log = spyOn(loggerModule, "sessionLog");
+        try {
+            await transform({}, { messages: switchTurnMessages("ses-shrink") });
+            const lines = log.mock.calls.map(([, text]) => String(text));
+            // Armed THIS pass so the existing bump-to-95% compacts before the
+            // oversized request is sent (not one pass late from the provider error).
+            expect(
+                lines.some((line) =>
+                    line.includes("arming overflow recovery proactively for the shrinking switch"),
+                ),
+            ).toBe(true);
+            expect(
+                lines.some((line) => line.includes("bumping percentage to 95% due to overflow")),
+            ).toBe(true);
+            // The request this fixture sends is tiny, so the recovery check
+            // admits it and that ends the proactive recovery on the same pass.
+            expect(
+                lines.some((line) =>
+                    /recovery request admitted: .*; proactive_model_shrink recovery ends/.test(
+                        line,
+                    ),
+                ),
+            ).toBe(true);
+        } finally {
+            log.mockRestore();
+        }
 
         const overflow = getOverflowState(db, "ses-shrink");
-        // Armed THIS pass so the existing bump-to-95% compacts before the
-        // oversized request is sent (not one pass late from the provider error).
-        expect(overflow.needsEmergencyRecovery).toBe(true);
+        expect(overflow.needsEmergencyRecovery).toBe(false);
         // Flag-only: no catalog/auth limit pinned into detected_context_limit.
         expect(overflow.detectedContextLimit).toBe(0);
-        expect(overflow.emergencyRecoveryOrigin).toBe("proactive_model_shrink");
         expect(abort).not.toHaveBeenCalled();
     });
 
@@ -3950,24 +4259,9 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 73,
             inputTokens: 200_000,
         });
-        await transform(
-            {},
-            {
-                messages: [
-                    {
-                        info: {
-                            id: "m-user-1",
-                            role: "user",
-                            sessionID: "ses-fits",
-                            model: NEW_MODEL,
-                        },
-                        parts: [{ type: "text", text: "continue" }],
-                    },
-                ],
-            },
+        await expectNoProactiveArm(() =>
+            transform({}, { messages: switchTurnMessages("ses-fits").slice(-1) }),
         );
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(getOverflowState(db, "ses-fits").needsEmergencyRecovery).toBe(false);
     });
 
@@ -3992,24 +4286,9 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 90,
             inputTokens: 300_000,
         });
-        await transform(
-            {},
-            {
-                messages: [
-                    {
-                        info: {
-                            id: "m-user-1",
-                            role: "user",
-                            sessionID: "ses-same",
-                            model: NEW_MODEL,
-                        },
-                        parts: [{ type: "text", text: "continue" }],
-                    },
-                ],
-            },
+        await expectNoProactiveArm(() =>
+            transform({}, { messages: switchTurnMessages("ses-same").slice(-1) }),
         );
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(getOverflowState(db, "ses-same").needsEmergencyRecovery).toBe(false);
     });
 
@@ -4032,9 +4311,9 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 58,
             inputTokens: 300_000,
         });
-        await transform({}, { messages: switchTurnMessages("ses-shrink-sub") });
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
+        await expectNoProactiveArm(() =>
+            transform({}, { messages: switchTurnMessages("ses-shrink-sub") }),
+        );
         expect(getOverflowState(db, "ses-shrink-sub").needsEmergencyRecovery).toBe(false);
     });
 
@@ -4060,31 +4339,48 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 58,
             inputTokens: 300_000,
         });
-        await transform(
-            {},
-            {
-                messages: [
-                    {
-                        info: {
-                            id: "m-assistant-old",
-                            role: "assistant",
-                            sessionID: "ses-nomodel",
-                            providerID: OLD_MODEL.providerID,
-                            modelID: OLD_MODEL.modelID,
+        const log = spyOn(loggerModule, "sessionLog");
+        try {
+            await transform(
+                {},
+                {
+                    messages: [
+                        {
+                            info: {
+                                id: "m-assistant-old",
+                                role: "assistant",
+                                sessionID: "ses-nomodel",
+                                providerID: OLD_MODEL.providerID,
+                                modelID: OLD_MODEL.modelID,
+                            },
+                            parts: [{ type: "text", text: "old model reply" }],
                         },
-                        parts: [{ type: "text", text: "old model reply" }],
-                    },
-                    {
-                        // newest user, no info.model
-                        info: { id: "m-user-1", role: "user", sessionID: "ses-nomodel" },
-                        parts: [{ type: "text", text: "continue" }],
-                    },
-                ],
-            },
-        );
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        expect(getOverflowState(db, "ses-nomodel").needsEmergencyRecovery).toBe(true);
+                        {
+                            // newest user, no info.model
+                            info: { id: "m-user-1", role: "user", sessionID: "ses-nomodel" },
+                            parts: [{ type: "text", text: "continue" }],
+                        },
+                    ],
+                },
+            );
+            // The arm fired; the tiny request this fixture sends is then
+            // admitted, which ends the recovery on the same pass.
+            const lines = log.mock.calls.map(([, text]) => String(text));
+            expect(
+                lines.some((line) =>
+                    line.includes("arming overflow recovery proactively for the shrinking switch"),
+                ),
+            ).toBe(true);
+            expect(
+                lines.some((line) =>
+                    /recovery request admitted: .*; proactive_model_shrink recovery ends/.test(
+                        line,
+                    ),
+                ),
+            ).toBe(true);
+        } finally {
+            log.mockRestore();
+        }
     });
 });
 
@@ -4138,8 +4434,6 @@ describe("createTransform historian failure handling", () => {
                 },
             );
         }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(abort).toHaveBeenCalledTimes(2);
         expect(loadProtectedTailMeta(db, "ses-empty-head-escape").recoveryNoEligibleHeadCount).toBe(
             2,
@@ -4196,8 +4490,6 @@ describe("createTransform historian failure handling", () => {
                 },
             );
         }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(abort).toHaveBeenCalledTimes(3);
         expect(
             loadProtectedTailMeta(db, "ses-empty-head-escape-95").recoveryNoEligibleHeadCount,
@@ -4271,21 +4563,22 @@ describe("createTransform historian failure handling", () => {
         });
 
         try {
-            await expect(
-                transform(
-                    {},
-                    {
-                        messages: [
-                            {
-                                info: { id: "m-user", role: "user", sessionID: sessionId },
-                                parts: [{ type: "text", text: "continue" }],
-                            },
-                        ],
-                    },
-                ),
-            ).rejects.toThrow(
-                "historian did not complete within 0.005 s: background historian is still running",
+            const refusal = transform(
+                {},
+                {
+                    messages: [
+                        {
+                            info: { id: "m-user", role: "user", sessionID: sessionId },
+                            parts: [{ type: "text", text: "continue" }],
+                        },
+                    ],
+                },
             );
+            await expect(refusal).rejects.toThrow(
+                "This turn was not sent: context is at 96% of the window, and Magic Context waited 0.005 s for a history summary that did not finish in time. The summary run is still running after",
+            );
+            // No failure is recorded, so none is quoted.
+            await expect(refusal).rejects.not.toThrow(/failed/);
         } finally {
             finishHistorian();
         }
@@ -4357,7 +4650,6 @@ describe("createTransform historian failure handling", () => {
         await transform({}, { messages: secondPass });
         incrementHistorianFailure(db, "ses-emergency", "503 overloaded");
         await transform({}, { messages: thirdPass });
-        await new Promise((resolve) => setTimeout(resolve, 0));
 
         const emergencyNotifications = (
             prompt.mock.calls as unknown as Array<
@@ -4633,8 +4925,14 @@ describe("createTransform historian failure handling", () => {
         });
         const createSession = mock(async () => ({ data: { id: "ses-recovery-child" } }));
         const prompt = mock(async () => ({}));
+        const runner = await import("./compartment-runner");
+        const realStart = runner.startCompartmentAgent;
+        const start = spyOn(runner, "startCompartmentAgent").mockImplementation((...args) =>
+            realStart(...args),
+        );
         const transform = createTransform({
             historianModel: "test/recovery-producer",
+            language: "zh",
             tagger: createTagger(),
             scheduler: { shouldExecute: mock(() => "defer" as const) },
             contextUsageMap: new Map([
@@ -4695,8 +4993,10 @@ describe("createTransform historian failure handling", () => {
         ];
 
         await transform({}, { messages: firstPass });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await getActiveCompartmentRun("ses-recovery")?.promise;
 
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(start.mock.calls[0]?.[0]?.language).toBe("zh");
         expect(createSession).toHaveBeenCalledTimes(1);
         expect(
             drainNotifications(0, "ses-recovery").some((notice) =>
@@ -4710,9 +5010,10 @@ describe("createTransform historian failure handling", () => {
         });
 
         await transform({}, { messages: secondPass });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(getActiveCompartmentRun("ses-recovery")).toBeUndefined();
 
         expect(createSession).toHaveBeenCalledTimes(1);
+        start.mockRestore();
     });
 });
 
@@ -4793,7 +5094,7 @@ describe("live transform protected-token window", () => {
             ]),
             db,
             historyRefreshSessions: new Set<string>(),
-            pendingMaterializationSessions: new Set([options.sessionId]),
+            pendingMaterializationSessions: userFlushSessions(options.sessionId),
             lastHeuristicsTurnId: new Map<string, string>(),
             clearReasoningAge: 50,
             protectedTokens: options.protectedTokens,
@@ -4943,7 +5244,11 @@ describe("Channel 1 reminder copy changes", () => {
 });
 
 for (const generation of ["v1", "v2"] as const) {
-    it(`${generation} Anthropic task queues reductions for the whole thinking turn, including force`, async () => {
+    // Earlier revisions held the queued reduction for the whole signed turn,
+    // through the force band. The bounded hold ends at the cap (65% + 10), so the
+    // first bust above it applies the reduction mid-turn and strips every signed
+    // block of the turn.
+    it(`${generation} Anthropic task applies queued reductions mid-turn above the hold cap`, async () => {
         useTempDataHome(`latest-turn-${generation}-`);
         const db = openDatabase()!;
         const sessionId = `latest-turn-${generation}`;
@@ -5006,29 +5311,29 @@ for (const generation of ["v1", "v2"] as const) {
             )!;
             expect(tag).toBeDefined();
             queuePendingOp(db, sessionId, tag.tagNumber, "drop");
-            for (const percentage of [76, 85]) {
-                usage.set(sessionId, {
-                    usage: { percentage, inputTokens: percentage * 1000 },
-                    updatedAt: Date.now(),
-                    hasUsageTokens: true,
-                });
-                expect(JSON.stringify(await pass())).toBe(JSON.stringify(baseline));
-                expect(getPendingOps(db, sessionId).map((op) => op.tagId)).toContain(tag.tagNumber);
-                expect(
-                    getTagsBySession(db, sessionId).find((t) => t.tagNumber === tag.tagNumber)
-                        ?.status,
-                ).toBe("active");
-            }
+            usage.set(sessionId, {
+                usage: { percentage: 76, inputTokens: 76_000 },
+                updatedAt: Date.now(),
+                hasUsageTokens: true,
+            });
+            const busted = await pass();
+            expect(JSON.stringify(busted)).not.toBe(JSON.stringify(baseline));
+            expect(getPendingOps(db, sessionId)).toHaveLength(0);
+            expect(
+                getTagsBySession(db, sessionId).find((t) => t.tagNumber === tag.tagNumber)?.status,
+            ).toBe("dropped");
+            expect(
+                busted
+                    .flatMap((message) => message.parts)
+                    .filter((part) => part.type === "reasoning"),
+            ).toHaveLength(0);
             usage.set(sessionId, {
                 usage: { percentage: 95, inputTokens: 95_000 },
                 updatedAt: Date.now(),
                 hasUsageTokens: true,
             });
-            // The trailing output was legally reclaimable at 95%. A later
-            // signed block now freezes that output too, leaving no safe drop.
-            // Holding the unsafe drop never refuses the turn on its own: the
-            // unchanged turn is served, because only a proven final-wire
-            // overflow refuses a request.
+            // A newer step's thinking is kept until the next bust; the 95% wall
+            // strips it again.
             raw.push({
                 info: {
                     id: "last-thought",
@@ -5040,9 +5345,11 @@ for (const generation of ["v1", "v2"] as const) {
                 parts: [{ type: "reasoning", text: "last immutable thought" }],
             });
             const held = await pass();
-            expect(JSON.stringify(held.slice(0, baseline.length))).toBe(JSON.stringify(baseline));
-            expect(held.at(-1)?.parts).toEqual(raw.at(-1)?.parts);
-            expect(getPendingOps(db, sessionId).map((op) => op.tagId)).toContain(tag.tagNumber);
+            expect(
+                held
+                    .flatMap((message) => message.parts)
+                    .filter((part) => part.type === "reasoning"),
+            ).toHaveLength(0);
             raw.push({
                 info: { id: "next", role: "user", sessionID: sessionId },
                 parts: [{ type: "text", text: "Next real user" }],
@@ -5063,6 +5370,10 @@ for (const generation of ["v1", "v2"] as const) {
 for (const { modelID, prefixBound } of [
     { modelID: "claude-sonnet-5", prefixBound: false },
     { modelID: "claude-sonnet-5-5", prefixBound: true },
+    // Fable 5.2 and Mythos 5.1/5.2 run the same prefix check, so they get the same hold.
+    { modelID: "claude-fable-5-2", prefixBound: true },
+    { modelID: "claude-mythos-5-1", prefixBound: true },
+    { modelID: "claude-mythos-5-2", prefixBound: true },
 ]) {
     it(`primary ${modelID} tool loop applies queued drops only where active-turn thinking stays byte-identical`, async () => {
         useTempDataHome(`latest-turn-primary-${modelID}-`);
@@ -5077,6 +5388,7 @@ for (const { modelID, prefixBound } of [
         const pendingMaterializationSessions = new Set<string>();
         const transform = createTransform({
             db,
+            directory: makeTempDir("primary-thinking-hold-"),
             tagger: createTagger(),
             scheduler: createScheduler({ executeThresholdPercentage: 65 }),
             liveModelBySession: new Map([[sessionId, model]]),
@@ -5087,8 +5399,16 @@ for (const { modelID, prefixBound } of [
             pendingMaterializationSessions,
             lastHeuristicsTurnId: new Map(),
         });
+        // Heavy steps (1,600 reasoning tokens): on the prefix-bound model the
+        // bounded hold keeps the turn's prefix below the cap (65% + 10).
         const step = (id: string, n: number, output: string): TestMessage => ({
-            info: { id, role: "assistant", sessionID: sessionId, ...model },
+            info: {
+                id,
+                role: "assistant",
+                sessionID: sessionId,
+                ...model,
+                tokens: { input: 0, output: 1_600, reasoning: 1_600 },
+            },
             parts: [
                 { type: "reasoning", text: `signed thinking ${n}` },
                 {
@@ -5133,8 +5453,12 @@ for (const { modelID, prefixBound } of [
             );
         const status = (tag: number) =>
             getTagsBySession(db, sessionId).find((t) => t.tagNumber === tag)?.status;
+        const logs = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
         try {
+            // Cache m[0]/m[1] before signed thinking enters the tool loop.
+            await transform({}, { messages: structuredClone(raw.slice(0, 1)) });
             const baseline = await pass();
+            expect(getOrCreateSessionMeta(db, sessionId).cachedM0Bytes).not.toBeNull();
             const tools = getTagsBySession(db, sessionId)
                 .filter((t) => t.type === "tool")
                 .sort((a, b) => a.tagNumber - b.tagNumber);
@@ -5142,21 +5466,28 @@ for (const { modelID, prefixBound } of [
             const [oldTag, activeTag] = [tools[0]!.tagNumber, tools[1]!.tagNumber];
             queuePendingOp(db, sessionId, oldTag, "drop");
             queuePendingOp(db, sessionId, activeTag, "drop");
+            updateSessionMeta(db, sessionId, { systemPromptHash: "system-after-held-execute" });
             usage.set(sessionId, {
-                usage: { percentage: 76, inputTokens: 76_000 },
+                usage: { percentage: 66, inputTokens: 66_000 },
                 updatedAt: Date.now(),
                 hasUsageTokens: true,
             });
             // A primary applies queued drops on a cache-busting pass; request one.
-            pendingMaterializationSessions.add(sessionId);
+            requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
             const executed = await pass();
             // Either way, the active turn's thinking reaches the provider unchanged.
             expect(activeThinking(executed)).toBe(activeThinking(baseline));
             if (prefixBound) {
-                // Any earlier output edit would invalidate the later signed blocks of
-                // the active turn on this model, so every queued drop waits. (The
-                // busting pass may still trim the oldest thinking gap-free, which
-                // leaves the active blocks valid; that existing behavior is unchanged.)
+                // At 66%, below the cap, the turn held for its heavy reasoning
+                // postpones every prefix edit, including old thinking removal.
+                expect(JSON.stringify(executed)).toBe(JSON.stringify(baseline));
+                expect(JSON.stringify(await pass())).toBe(JSON.stringify(baseline));
+                const holds = logs.mock.calls.filter((call) =>
+                    String(call[1]).includes("m[0]/m[1] frozen:"),
+                );
+                expect(holds.map((call) => call[1])).toEqual([
+                    "m[0]/m[1] frozen: recent heavy reasoning in the active thinking turn (prefix-bound model); replaying the frozen prefix and deferring any rebuild",
+                ]);
                 expect(JSON.stringify(executed)).toContain("OLD-SPENT");
                 expect(JSON.stringify(executed)).toContain("ACTIVE-SPENT");
                 expect(
@@ -5177,12 +5508,34 @@ for (const { modelID, prefixBound } of [
                 info: { id: "prompt-3", role: "user", sessionID: sessionId },
                 parts: [{ type: "text", text: "third task" }],
             });
-            pendingMaterializationSessions.add(sessionId);
+            requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
             const released = await pass();
             expect(JSON.stringify(released)).not.toContain("OLD-SPENT");
             expect(JSON.stringify(released)).not.toContain("ACTIVE-SPENT");
             expect(getPendingOps(db, sessionId)).toHaveLength(0);
+            expect(getOrCreateSessionMeta(db, sessionId).cachedM0SystemHash).toBe(
+                "system-after-held-execute",
+            );
+            if (prefixBound) {
+                raw.push(step("next-turn-thinking", 6, "NEW"));
+                await pass();
+                await pass();
+                expect(
+                    logs.mock.calls.filter((call) => String(call[1]).includes("m[0]/m[1] frozen:")),
+                ).toHaveLength(2);
+                await transform.clearRustSession(sessionId);
+                await pass();
+                expect(
+                    logs.mock.calls.filter((call) => String(call[1]).includes("m[0]/m[1] frozen:")),
+                ).toHaveLength(3);
+                transform.clearSessionLogState(sessionId);
+                await pass();
+                expect(
+                    logs.mock.calls.filter((call) => String(call[1]).includes("m[0]/m[1] frozen:")),
+                ).toHaveLength(4);
+            }
         } finally {
+            logs.mockRestore();
             closeQuietly(db);
         }
     });
@@ -5249,4 +5602,627 @@ it("OpenCode spent drain budget keeps served defer bytes unchanged without histo
     } finally {
         start.mockRestore();
     }
+});
+
+it("a flush in a held signed turn is parked through execute and defer passes and consumed by one release bust", async () => {
+    useTempDataHome("held-flush-standing-permission-");
+    const db = openDatabase();
+    const sessionId = "held-flush-live-sequence";
+    getOrCreateSessionMeta(db, sessionId);
+    updateSessionMeta(db, sessionId, {
+        systemPromptHash: "before",
+        lastResponseTime: Date.now(),
+        cacheTtl: "13h",
+    });
+    const flush = new Set<string>();
+    const usage = new Map([
+        [
+            sessionId,
+            {
+                usage: { percentage: 20, inputTokens: 40000 },
+                updatedAt: Date.now(),
+                hasUsageTokens: true,
+            },
+        ],
+    ]);
+    const transform = createTransform({
+        db,
+        tagger: createTagger(),
+        directory: makeTempDir("held-flush-project-"),
+        scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+        contextUsageMap: usage,
+        liveModelBySession: new Map([
+            [sessionId, { providerID: "anthropic", modelID: "claude-opus-5-5" }],
+        ]),
+        historyRefreshSessions: new Set(),
+        pendingMaterializationSessions: flush,
+        lastHeuristicsTurnId: new Map(),
+        protectedTokens: 4000,
+        clearReasoningAge: 1,
+        keepReasoningTokens: 1,
+        historianRunnable: false,
+    });
+    const source: TestMessage[] = [
+        {
+            info: { id: "old-user", role: "user", sessionID: sessionId },
+            parts: [{ type: "text", text: "old work" }],
+        },
+    ];
+    const serve = async () => {
+        const messages = structuredClone(source);
+        await transform({}, { messages });
+        return messages;
+    };
+    const logs = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+    try {
+        await serve();
+        for (let n = 0; n < 402; n++)
+            source.push({
+                info: {
+                    id: `old-${n}`,
+                    role: "assistant",
+                    sessionID: sessionId,
+                    providerID: "anthropic",
+                    modelID: "claude-opus-5-5",
+                },
+                parts: [
+                    { type: "reasoning", text: `old signed reasoning ${n}` },
+                    { type: "text", text: `OLD_BODY_${n} `.repeat(4) },
+                ],
+            });
+        source.push(
+            {
+                info: { id: "held-placeholder", role: "assistant", sessionID: sessionId },
+                parts: [{ type: "text", text: "[dropped §903§]" }],
+            },
+            {
+                info: { id: "active-user", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "continue" }],
+            },
+            {
+                info: {
+                    id: "active-signed",
+                    role: "assistant",
+                    sessionID: sessionId,
+                    providerID: "anthropic",
+                    modelID: "claude-opus-5-5",
+                    // A heavy step: the bounded hold keeps the turn below the cap.
+                    tokens: { input: 0, output: 1_600, reasoning: 1_600 },
+                },
+                parts: [
+                    { type: "reasoning", text: "kept signed thinking" },
+                    { type: "text", text: "current work" },
+                ],
+            },
+        );
+        const baseline = JSON.stringify(await serve());
+        const old = getTagsBySession(db, sessionId).filter(
+            (tag) =>
+                tag.type === "message" &&
+                tag.messageId.startsWith("old-") &&
+                !tag.messageId.startsWith("old-user"),
+        );
+        expect(old).toHaveLength(402);
+        for (const tag of old.slice(0, 33)) queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+        // The placeholder is visible but has no persisted neutralization. Both
+        // held execute and a later explicit-flush defer must leave it that way.
+        expect(getStrippedPlaceholderIds(db, sessionId).has("held-placeholder")).toBe(false);
+        const start = logs.mock.calls.length;
+        // Execute, and just below the hold cap (65% + 10).
+        usage.set(sessionId, {
+            usage: { percentage: 74.9, inputTokens: 149800 },
+            updatedAt: Date.now(),
+            hasUsageTokens: true,
+        });
+        expect(JSON.stringify(await serve())).toBe(baseline);
+        expect(getPendingOps(db, sessionId)).toHaveLength(33);
+        expect(
+            getTagsBySession(db, sessionId)
+                .filter((tag) =>
+                    old.slice(0, 33).some((pending) => pending.tagNumber === tag.tagNumber),
+                )
+                .filter((tag) => tag.status === "active"),
+        ).toHaveLength(33);
+        expect(getStrippedPlaceholderIds(db, sessionId).has("held-placeholder")).toBe(false);
+        requestPendingMaterialization(flush, sessionId, "user_flush");
+        updateSessionMeta(db, sessionId, { systemPromptHash: "after" });
+        expect(JSON.stringify(await serve())).toBe(baseline);
+        expect(getPendingOps(db, sessionId)).toHaveLength(33);
+        for (const tag of old.slice(33, 401)) queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+        usage.set(sessionId, {
+            usage: { percentage: 40, inputTokens: 80000 },
+            updatedAt: Date.now(),
+            hasUsageTokens: true,
+        });
+        for (let pass = 0; pass < 3; pass++) {
+            expect(JSON.stringify(await serve())).toBe(baseline);
+            expect(getPendingOps(db, sessionId)).toHaveLength(401);
+            expect(getStrippedPlaceholderIds(db, sessionId).has("held-placeholder")).toBe(false);
+        }
+        expect(flush.has(sessionId)).toBe(true);
+        const heldLogs = logs.mock.calls.slice(start).map((args) => String(args[1]));
+        expect(
+            heldLogs.some((line) =>
+                /WILL APPLY|WILL RUN|reasoning removal: froze|proactive thinking strip:|neutralized \d+ dropped/.test(
+                    line,
+                ),
+            ),
+        ).toBe(false);
+        expect(
+            logs.mock.calls.filter((args) =>
+                String(args[1]).includes(
+                    "m[0]/m[1] frozen: recent heavy reasoning in the active thinking turn",
+                ),
+            ),
+        ).toHaveLength(1);
+        source.push({
+            info: { id: "next-user", role: "user", sessionID: sessionId },
+            parts: [{ type: "text", text: "next task" }],
+        });
+        const released = JSON.stringify(await serve());
+        expect(released).not.toBe(baseline);
+        expect(getPendingOps(db, sessionId)).toHaveLength(0);
+        expect(flush.has(sessionId)).toBe(false);
+        expect(getStrippedPlaceholderIds(db, sessionId).has("held-placeholder")).toBe(true);
+        for (let pass = 0; pass < 3; pass++) expect(JSON.stringify(await serve())).toBe(released);
+        expect(
+            logs.mock.calls
+                .slice(start)
+                .filter((args) =>
+                    String(args[1]).includes(
+                        "pending ops WILL APPLY — reason=pending_materialization",
+                    ),
+                ),
+        ).toHaveLength(1);
+    } finally {
+        logs.mockRestore();
+        db.close();
+    }
+}, 30_000);
+
+// "final fit" runs on a held pass just below the 75% cap: the final-fit retry
+// strips the held turn's signed thinking before the emergency reclaim and
+// refuses when the request is still too large. It is the one path that still
+// releases a held turn for fit. A 95% wall release once did the same for a held
+// pass at 96% under a 90% threshold (cap 100%); it can no longer be reached,
+// because the hold ends where the force band begins (92% at a 90% threshold)
+// and compaction off, which keeps holding, has no tool tags to reclaim.
+// "force-band wall" is that 96% pass now: it is unheld, so it strips and
+// reclaims like any unheld bust, and a request still over the window is sent,
+// as at the default threshold; only a held turn refuses on an estimated
+// overflow (see the signed-fit refusal in transform.ts).
+for (const trigger of ["force-band wall", "final fit"] as const)
+    for (const outcome of ["fits", "still too large"] as const) {
+        const name =
+            trigger === "force-band wall"
+                ? `OpenCode force-band wall is unheld: it strips kept thinking, reclaims, and ${outcome === "fits" ? "fits" : "is sent still too large"}`
+                : `OpenCode ${trigger} strips kept thinking before emergency reclaim and ${outcome}`;
+        it(name, async () => {
+            const fitModel = "unit-opus-5-5";
+            const wall = trigger !== "final fit";
+            const logs = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+            useTempDataHome("signed-emergency-fit-");
+            const db = openDatabase();
+            const sessionId = `signed-fit-${trigger.replaceAll(" ", "-")}-${outcome}`;
+            getOrCreateSessionMeta(db, sessionId);
+            updateSessionMeta(db, sessionId, { cacheTtl: "13h", lastResponseTime: Date.now() });
+            const usage = new Map([
+                [
+                    sessionId,
+                    {
+                        usage: { percentage: 20, inputTokens: 20000 },
+                        updatedAt: Date.now(),
+                        hasUsageTokens: true,
+                    },
+                ],
+            ]);
+            const source: TestMessage[] = [
+                {
+                    info: { id: "u0", role: "user", sessionID: sessionId },
+                    parts: [{ type: "text", text: "start" }],
+                },
+            ];
+            const transform = createTransform({
+                db,
+                tagger: createTagger(),
+                directory: makeTempDir("signed-fit-dir-"),
+                // The wall case reads 96% under a 90% threshold: below the
+                // hold's cap (100%), inside the force band (from 92%).
+                ...(wall ? { executeThresholdPercentage: 90 } : {}),
+                scheduler: createScheduler({
+                    executeThresholdPercentage: wall ? 90 : 65,
+                }),
+                contextUsageMap: usage,
+                historyRefreshSessions: new Set(),
+                pendingMaterializationSessions: new Set(),
+                lastHeuristicsTurnId: new Map(),
+                liveModelBySession: new Map([
+                    [sessionId, { providerID: "anthropic", modelID: fitModel }],
+                ]),
+                clearReasoningAge: 999,
+                protectedTokens: 4000,
+                protectedTools: { read: 0 },
+                historianRunnable: false,
+            });
+            const serve = async () => {
+                const messages = structuredClone(source);
+                await transform({}, { messages });
+                return messages;
+            };
+            try {
+                await serve();
+                source.push({
+                    info: {
+                        id: "old-tool",
+                        role: "assistant",
+                        sessionID: sessionId,
+                        providerID: "anthropic",
+                        modelID: fitModel,
+                    },
+                    parts: [
+                        {
+                            type: "tool",
+                            tool: "read",
+                            callID: "old-call",
+                            state: { status: "completed", output: "small result" },
+                        },
+                    ],
+                });
+                await serve();
+                const tag = getTagsBySession(db, sessionId).find((tag) => tag.type === "tool")!;
+                (source[1].parts[0] as ToolPart).state.output = "RECLAIMABLE ".repeat(60000);
+                // Add newer results so recency no longer protects the queued
+                // old result; reclaim then needs no synthetic 95% window yield.
+                for (let n = 0; n < 3; n++) {
+                    source.push({
+                        info: { id: `filler-${n}`, role: "assistant", sessionID: sessionId },
+                        parts: [
+                            {
+                                type: "tool",
+                                tool: "read",
+                                callID: `filler-${n}`,
+                                state: {
+                                    status: "completed",
+                                    output: "filler words ".repeat(1000),
+                                },
+                            },
+                        ],
+                    });
+                }
+                source.push(
+                    {
+                        info: { id: "active-user", role: "user", sessionID: sessionId },
+                        parts: [
+                            {
+                                type: "text",
+                                text:
+                                    outcome === "fits"
+                                        ? "continue"
+                                        : "MANDATORY_USER ".repeat(90000),
+                            },
+                        ],
+                    },
+                    {
+                        info: {
+                            id: "active",
+                            role: "assistant",
+                            sessionID: sessionId,
+                            providerID: "anthropic",
+                            modelID: fitModel,
+                            // A heavy step: below the cap the bounded hold keeps it.
+                            tokens: { input: 0, output: 1_600, reasoning: 1_600 },
+                        },
+                        parts: [{ type: "reasoning", text: "kept signed thinking" }],
+                    },
+                );
+                queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+                const percentage = wall ? 96 : 74;
+                usage.set(sessionId, {
+                    usage: { percentage, inputTokens: percentage * 1000 },
+                    updatedAt: Date.now(),
+                    hasUsageTokens: true,
+                });
+                const before = logs.mock.calls.length;
+                if (outcome === "fits" || trigger === "force-band wall") {
+                    const output = await serve();
+                    expect(JSON.stringify(output)).not.toContain("kept signed thinking");
+                    expect(JSON.stringify(output)).not.toContain("RECLAIMABLE");
+                } else
+                    await expect(serve()).rejects.toMatchObject({
+                        name: "EmergencyFailClosedError",
+                    });
+                const passLogs = logs.mock.calls.slice(before).map((args) => String(args[1]));
+                if (trigger === "force-band wall") {
+                    expect(
+                        passLogs.some((line) =>
+                            line.startsWith("signed thinking hold: held=false reason=force_band"),
+                        ),
+                    ).toBe(true);
+                    // Sent, not refused: no signed-fit refusal is remembered.
+                    expect(
+                        getMergedReasoningStrippedIds(db, sessionId).has("signed_fit:refused:v1"),
+                    ).toBe(false);
+                } else if (outcome === "still too large")
+                    expect(
+                        getMergedReasoningStrippedIds(db, sessionId).has("signed_fit:refused:v1"),
+                    ).toBe(true);
+                expect(getPendingOps(db, sessionId)).toHaveLength(0);
+                expect(
+                    getTagsBySession(db, sessionId).find((row) => row.tagNumber === tag.tagNumber)
+                        ?.status,
+                ).toBe("dropped");
+            } finally {
+                logs.mockRestore();
+                db.close();
+            }
+        }, 30_000);
+    }
+
+describe("sticky nudge request-byte stability", () => {
+    async function fixture(sessionId: string) {
+        useTempDataHome(`sticky-bytes-${sessionId}-`);
+        const db = openDatabase()!;
+        getOrCreateSessionMeta(db, sessionId);
+        const usage = new Map<
+            string,
+            { usage: ContextUsage; updatedAt: number; hasUsageTokens: boolean }
+        >();
+        const directory = makeTempDir("sticky-bytes-project-");
+        const pendingMaterializationSessions = new Set<string>();
+        const transform = createTransform({
+            db,
+            directory,
+            memoryConfig: { enabled: true, injectionBudgetTokens: 500, autoPromote: true },
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            liveModelBySession: new Map([
+                [sessionId, { providerID: "anthropic", modelID: "claude-opus-5-5" }],
+            ]),
+            contextUsageMap: usage,
+            clearReasoningAge: 1000,
+            protectedTokens: 0,
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions,
+            lastHeuristicsTurnId: new Map(),
+        });
+        const raw: TestMessage[] = [
+            {
+                info: { id: "warm-user", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "Warm the cached prefix" }],
+            },
+        ];
+        const serve = async () => {
+            const messages = structuredClone(raw);
+            await transform({}, { messages });
+            return messages;
+        };
+        await serve();
+        const anchor = "turn-user";
+        raw.push({
+            info: { id: anchor, role: "user", sessionID: sessionId },
+            parts: [{ type: "text", text: "Continue the long task" }],
+        });
+        const hint = "\n\n<ctx-search-hint>saved related fragments</ctx-search-hint>";
+        const saveHint = () =>
+            appendAutoSearchHintDecision(db, sessionId, {
+                messageId: anchor,
+                decision: "hint",
+                text: hint,
+            });
+        const trigger = () => {
+            addNote(db, "session", { sessionId, content: "Resume deferred phone work" });
+            onNoteTrigger(db, sessionId, "historian_complete");
+        };
+        const force = (percentage = 85.2, inputTokens = 742989) =>
+            usage.set(sessionId, {
+                usage: { percentage, inputTokens },
+                updatedAt: Date.now(),
+                hasUsageTokens: true,
+            });
+        return {
+            db,
+            raw,
+            anchor,
+            serve,
+            saveHint,
+            trigger,
+            force,
+            directory,
+            pendingMaterializationSessions,
+        };
+    }
+
+    // Earlier versions held all 224 drops through the force band. With the
+    // bounded hold (it ends at 65% + 10), the force-band pass applies them,
+    // strips every signed block once, and the next pass replays the result
+    // byte for byte.
+    it("force pass above the hold cap applies 224 queued drops mid-turn, strips signed thinking once and is replayed", async () => {
+        const f = await fixture("held-nudge-prefix");
+        const logs = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+        try {
+            f.saveHint();
+            await f.serve();
+            for (let n = 0; n < 150; n++) {
+                f.raw.push({
+                    info: {
+                        id: `loop-${n}`,
+                        role: "assistant",
+                        sessionID: "held-nudge-prefix",
+                        providerID: "anthropic",
+                        modelID: "claude-opus-5-5",
+                    },
+                    parts: [
+                        {
+                            type: "reasoning",
+                            text: `signed thinking ${n}`,
+                            ...{ metadata: { anthropic: { signature: `signature-${n}` } } },
+                        },
+                        ...Array.from({ length: n < 74 ? 2 : 1 }, (_, k) => ({
+                            type: "text" as const,
+                            text: `distinct output ${n}-${k}`,
+                        })),
+                        {
+                            type: "tool",
+                            tool: "read",
+                            callID: `call-${n}`,
+                            state: { status: "completed", output: `result ${n}` },
+                        },
+                    ],
+                });
+            }
+            const baseline = await f.serve();
+            const tools = getTagsBySession(f.db, "held-nudge-prefix").filter(
+                (t) => t.type === "message" && t.messageId.startsWith("loop-"),
+            );
+            expect(tools).toHaveLength(224);
+            for (const tag of tools)
+                queuePendingOp(f.db, "held-nudge-prefix", tag.tagNumber, "drop");
+            for (let note = 0; note < 12; note++)
+                addNote(f.db, "session", {
+                    sessionId: "held-nudge-prefix",
+                    content: `Other deferred item ${note}`,
+                });
+            f.trigger();
+            f.force();
+            const first = await f.serve();
+            f.force(78.6, 685633);
+            const second = await f.serve();
+            expect(getPendingOps(f.db, "held-nudge-prefix")).toHaveLength(0);
+            expect(JSON.stringify(first)).not.toBe(JSON.stringify(baseline));
+            expect(
+                first.flatMap((m) => m.parts).filter((part) => part.type === "reasoning"),
+            ).toHaveLength(0);
+            expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+        } finally {
+            logs.mockRestore();
+            closeQuietly(f.db);
+        }
+    });
+
+    it("first delivery and replay share one order when a hint already occupies the anchor", async () => {
+        const f = await fixture("same-anchor-order");
+        try {
+            f.saveHint();
+            f.trigger();
+            const first = await f.serve();
+            expect(JSON.stringify(first)).toContain("deferred_notes");
+            expect(JSON.stringify(first)).toContain("ctx-search-hint");
+            expect(JSON.stringify(await f.serve())).toBe(JSON.stringify(first));
+        } finally {
+            closeQuietly(f.db);
+        }
+    });
+
+    it("an empty force opportunity cannot rewrite an older user even without signed thinking", async () => {
+        const f = await fixture("empty-force-note");
+        try {
+            f.saveHint();
+            f.raw.push({
+                info: { id: "unsigned-step", role: "assistant", sessionID: "empty-force-note" },
+                parts: [{ type: "text", text: "Still working" }],
+            });
+            const baseline = await f.serve();
+            f.trigger();
+            f.force();
+            expect(JSON.stringify(await f.serve())).toBe(JSON.stringify(baseline));
+            expect(JSON.stringify(await f.serve())).toBe(JSON.stringify(baseline));
+            expect(getNoteNudgeAnchors(f.db, "empty-force-note")).toHaveLength(0);
+        } finally {
+            closeQuietly(f.db);
+        }
+    });
+
+    it("an actual head rewrite can carry a late nudge on an already-served anchor", async () => {
+        const f = await fixture("rewritten-head-note");
+        try {
+            f.saveHint();
+            const baseline = await f.serve();
+            f.trigger();
+            replaceAllCompartments(f.db, "rewritten-head-note", [
+                {
+                    sequence: 0,
+                    startMessage: 0,
+                    endMessage: 0,
+                    startMessageId: "",
+                    endMessageId: "",
+                    title: "Published history",
+                    content: "Newly published context",
+                },
+            ]);
+            insertMemory(f.db, {
+                projectPath: resolveProjectIdentity(f.directory),
+                category: "USER_DIRECTIVES",
+                content: "Distinct newly published project directive",
+            });
+            updateSessionMeta(f.db, "rewritten-head-note", {
+                lastResponseTime: Date.now() - 2 * 60 * 60 * 1000,
+                cacheTtl: "5m",
+            });
+            requestPendingMaterialization(
+                f.pendingMaterializationSessions,
+                "rewritten-head-note",
+                "user_flush",
+            );
+            f.force();
+            const rewritten = await f.serve();
+            expect(JSON.stringify(rewritten[0])).toContain(
+                "Distinct newly published project directive",
+            );
+            expect(rewritten[0]).not.toEqual(baseline[0]);
+            expect(JSON.stringify(rewritten.find((m) => m.info.id === f.anchor))).toContain(
+                "deferred_notes",
+            );
+            expect(JSON.stringify(await f.serve())).toBe(JSON.stringify(rewritten));
+        } finally {
+            closeQuietly(f.db);
+        }
+    });
+
+    it("seeded differential keeps repeated nudge and hint requests byte-identical", async () => {
+        let seed = 0x5eed;
+        const next = () => {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return seed >>> 8;
+        };
+        for (let sample = 0; sample < 12; sample++) {
+            const f = await fixture(`random-sticky-${sample}`);
+            try {
+                if (next() % 3 !== 0) f.saveHint();
+                else
+                    appendAutoSearchHintDecision(f.db, `random-sticky-${sample}`, {
+                        messageId: f.anchor,
+                        decision: "no-hint",
+                        reason: "below-threshold",
+                    });
+                f.trigger();
+                const first = await f.serve();
+                expect(JSON.stringify(first)).toContain("deferred_notes");
+                const steps = 1 + (next() % 8);
+                for (let n = 0; n < steps; n++)
+                    f.raw.push({
+                        info: {
+                            id: `random-${n}`,
+                            role: "assistant",
+                            sessionID: `random-sticky-${sample}`,
+                            providerID: "anthropic",
+                            modelID: "claude-opus-5-5",
+                        },
+                        parts: [
+                            { type: "reasoning", text: `signed ${next()}` },
+                            { type: "text", text: `step ${next()}` },
+                        ],
+                    });
+                if (next() % 2) f.force();
+                const grown = await f.serve();
+                expect(grown.find((m) => m.info.id === f.anchor)).toEqual(
+                    first.find((m) => m.info.id === f.anchor),
+                );
+                for (let replay = 0; replay < 3; replay++) {
+                    expect(JSON.stringify(await f.serve())).toBe(JSON.stringify(grown));
+                }
+            } finally {
+                closeQuietly(f.db);
+            }
+        }
+    }, 30000);
 });

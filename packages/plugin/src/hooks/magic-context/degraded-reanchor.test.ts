@@ -21,7 +21,7 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
  * stay byte-identical.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,6 +34,7 @@ import {
     setPersistedCompactionMarkerState,
 } from "../../features/magic-context/storage-meta-persisted";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
+import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
@@ -252,7 +253,7 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
         };
         setPersistedCompactionMarkerState(db, SESSION_ID, owned);
 
-        const result = reconcileForkOrphanedCompactionMarkers(db, SESSION_ID);
+        const result = reconcileForkOrphanedCompactionMarkers(db, SESSION_ID, true);
         expect(result.removed).toBe(1);
         expect(result.failed).toBe(false);
 
@@ -306,7 +307,7 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
         };
         setPersistedCompactionMarkerState(db, SESSION_ID, owned);
 
-        const result = reconcileForkOrphanedCompactionMarkers(db, SESSION_ID);
+        const result = reconcileForkOrphanedCompactionMarkers(db, SESSION_ID, true);
         expect(result.removed).toBe(0);
 
         const remaining = listSessionCompactionMarkers(SESSION_ID);
@@ -396,7 +397,7 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
         const reversed = listSessionCompactionMarkers(SESSION_ID);
         expect(normalizedMarkerSet(reversed)).toEqual(normalizedMarkerSet(legacy));
 
-        const result = reconcileForkOrphanedCompactionMarkers(db, SESSION_ID);
+        const result = reconcileForkOrphanedCompactionMarkers(db, SESSION_ID, true);
         expect(result).toEqual({ removed: 1, failed: false });
         expect(
             normalizedMarkerSet(listSessionCompactionMarkers(SESSION_ID)).some((key) =>
@@ -444,7 +445,7 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
             BEFORE DELETE ON part WHEN OLD.id = 'prt_failing_compaction'
             BEGIN SELECT RAISE(ABORT, 'simulated removal failure'); END`);
 
-        expect(reconcileForkOrphanedCompactionMarkers(db, SESSION_ID)).toEqual({
+        expect(reconcileForkOrphanedCompactionMarkers(db, SESSION_ID, true)).toEqual({
             removed: 0,
             failed: true,
         });
@@ -495,6 +496,23 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
             targetEndMessageId: "msg_comp_end",
         });
 
+        db.prepare(`UPDATE session_meta SET cached_m0_bytes = ?, cached_m1_bytes = ?,
+            cached_m0_last_baseline_end_message_id = 'msg_comp_end' WHERE session_id = ?`).run(
+            Buffer.from("<session-history>frozen baseline</session-history>"),
+            Buffer.from("<session-history>frozen delta</session-history>"),
+            SESSION_ID,
+        );
+        const beforeDefer = listSessionCompactionMarkers(SESSION_ID);
+        prepareCompartmentInjection(
+            db,
+            SESSION_ID,
+            [userMessage("msg_later_1", "later one")],
+            false,
+            [],
+        );
+        expect(listSessionCompactionMarkers(SESSION_ID)).toEqual(beforeDefer);
+        clearInjectionCache(SESSION_ID);
+
         // Pass 1: the orphan cuts the window above our boundary, so the visible
         // array does NOT contain msg_comp_end. Injection degrades and runs hygiene.
         const pass1Messages: MessageLike[] = [
@@ -502,7 +520,7 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
             userMessage("msg_later_1", "later one"),
             userMessage("msg_later_2", "later two"),
         ];
-        const pass1 = prepareCompartmentInjection(db, SESSION_ID, pass1Messages, true);
+        const pass1 = prepareCompartmentInjection(db, SESSION_ID, pass1Messages, true, []);
         expect(pass1?.compartmentEndMessageId).toBeNull();
         // Hygiene removed the orphan during this degraded pass.
         const remaining = listSessionCompactionMarkers(SESSION_ID);
@@ -517,7 +535,7 @@ describe("Layer A — fork-orphan marker hygiene (#263)", () => {
             userMessage("msg_comp_end", "compartment end"),
             userMessage("msg_later_1", "later one"),
         ];
-        const pass2 = prepareCompartmentInjection(db, SESSION_ID, pass2Messages, true);
+        const pass2 = prepareCompartmentInjection(db, SESSION_ID, pass2Messages, true, []);
         expect(pass2?.compartmentEndMessageId).toBe("msg_comp_end");
         expect(pass2?.skippedVisibleMessages).toBe(2);
         expect(pass2Messages.length).toBe(1);
@@ -565,14 +583,14 @@ describe("Layer B — degraded-mode re-anchor (#264)", () => {
 
         // Pass 1 (bust): first degraded detection — hygiene no-ops (no marker
         // state), count=1, no re-anchor yet.
-        const pass1 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true);
+        const pass1 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
         expect(pass1?.compartmentEndMessageId).toBeNull();
         expect(pass1?.skippedVisibleMessages).toBe(0);
 
         // Pass 2 (bust): count reaches the threshold — re-anchor splices at the
         // visible msg_c1_end boundary instead of looping.
         const pass2Messages = makeVisible();
-        const pass2 = prepareCompartmentInjection(db, SESSION_ID, pass2Messages, true);
+        const pass2 = prepareCompartmentInjection(db, SESSION_ID, pass2Messages, true, []);
         expect(pass2?.compartmentEndMessageId).toBe("msg_c1_end");
         expect(pass2?.compartmentEndMessage).toBe(5);
         expect(pass2?.skippedVisibleMessages).toBe(1);
@@ -593,7 +611,7 @@ describe("Layer B — degraded-mode re-anchor (#264)", () => {
 
         // Store A: one degraded bust pass (count = 1, below the threshold).
         seedTwoCompartments();
-        const storeAPass = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true);
+        const storeAPass = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
         expect(storeAPass?.compartmentEndMessageId).toBeNull();
 
         // Store B: independent database, same session id, its FIRST degraded pass.
@@ -603,7 +621,7 @@ describe("Layer B — degraded-mode re-anchor (#264)", () => {
             db = storeB;
             seedTwoCompartments();
             const messages = makeVisible();
-            const storeBPass = prepareCompartmentInjection(storeB, SESSION_ID, messages, true);
+            const storeBPass = prepareCompartmentInjection(storeB, SESSION_ID, messages, true, []);
             // Still pass 1 for THIS store: no re-anchor, nothing spliced.
             expect(storeBPass?.compartmentEndMessageId).toBeNull();
             expect(storeBPass?.skippedVisibleMessages).toBe(0);
@@ -621,7 +639,7 @@ describe("Layer B — degraded-mode re-anchor (#264)", () => {
             userMessage("msg_x", "x"),
         ];
         // A single degraded bust pass must stay degraded (no premature re-anchor).
-        const pass1 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true);
+        const pass1 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
         expect(pass1?.compartmentEndMessageId).toBeNull();
         expect(pass1?.skippedVisibleMessages).toBe(0);
     });
@@ -632,10 +650,23 @@ describe("Layer B — degraded-mode re-anchor (#264)", () => {
             userMessage("msg_unrelated", "unrelated"),
             userMessage("msg_x", "x"),
         ];
-        prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true);
-        const pass2 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true);
-        expect(pass2?.compartmentEndMessageId).toBeNull();
-        expect(pass2?.needsFreshMaterialization).toBe(true);
+        const log = spyOn(logger, "sessionLog");
+        try {
+            prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
+            const pass2 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
+            expect(pass2?.compartmentEndMessageId).toBeNull();
+            expect(pass2?.needsFreshMaterialization).toBe(true);
+            expect(log.mock.calls).toContainEqual([
+                SESSION_ID,
+                "compartment injection entering degraded mode: boundary msg_c2_end not in visible messages (consecutive degraded passes: 1)",
+            ]);
+            expect(log.mock.calls).toContainEqual([
+                SESSION_ID,
+                "compartment injection degraded: boundary msg_c2_end not visible for 2 passes and no compartment boundary is visible; requesting fresh materialization to re-cut the baseline",
+            ]);
+        } finally {
+            log.mockRestore();
+        }
     });
 });
 
@@ -672,16 +703,16 @@ describe("Byte stability — defer passes during degraded mode", () => {
         ];
 
         // Bust pass establishes the degraded cache (count=1).
-        const bust = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true);
+        const bust = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
         expect(bust?.compartmentEndMessageId).toBeNull();
 
         // Two defer passes: degraded cache forces a rebuild each time, but the
         // re-anchor must NOT first-apply on a defer pass, and the rendered block
         // must stay byte-identical.
         const defer1Messages = makeVisible();
-        const defer1 = prepareCompartmentInjection(db, SESSION_ID, defer1Messages, false);
+        const defer1 = prepareCompartmentInjection(db, SESSION_ID, defer1Messages, false, []);
         const defer2Messages = makeVisible();
-        const defer2 = prepareCompartmentInjection(db, SESSION_ID, defer2Messages, false);
+        const defer2 = prepareCompartmentInjection(db, SESSION_ID, defer2Messages, false, []);
 
         expect(defer1?.block).toBe(bust?.block);
         expect(defer2?.block).toBe(bust?.block);

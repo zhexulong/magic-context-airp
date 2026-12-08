@@ -11,11 +11,11 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # package.json's packageManager pin, spelled out for the same reason ci.yml
-  # spells it out: one toolchain, one version. A release built by whichever Bun
-  # happened to be `latest` that day is not reproducible from the commit that
-  # produced it.
-  BUN_VERSION: 1.4.4
+  # static.rust-lang.org and crates.io downloads fail now and then on hosted
+  # runners (a toolchain sync failure turned a whole master run red). rustup
+  # and cargo retry each download this many times before giving up.
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_NET_RETRY: "10"
 
 # Pipeline shape:
 #
@@ -50,15 +50,33 @@ env:
 # (workflow_dispatch only) for re-announcements and external releases.
 
 jobs:
+  slow-unit:
+    name: Slow unit (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, assertions]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+      - run: bun run build
+      - name: Require full corpora and isolated timing checks on the release candidate
+        env:
+          UNIT_MODE: ${{ matrix.mode }}
+        run: |
+          if [[ "$UNIT_MODE" == assertions ]]; then export MAGIC_CONTEXT_DEBUG_ASSERTIONS=1; fi
+          bun packages/e2e-tests/scripts/run-slow-unit-tests.ts
+
   test:
     name: Test (plugin)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       # node:sqlite (Pi / OpenCode-Desktop backend) is only reachable under
       # Node; Node 24 also strips the smoke script's inline TS.
@@ -67,7 +85,7 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: TypeScript typecheck
         run: bun run typecheck
@@ -116,12 +134,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: TypeScript typecheck
         run: bun run --cwd packages/pi-plugin typecheck
@@ -141,12 +157,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: TypeScript typecheck
         run: bun run --cwd packages/cli typecheck
@@ -167,12 +181,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - name: Build OpenCode plugin
         run: bun run --cwd packages/plugin build
@@ -200,12 +212,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - name: Build Pi plugin
         run: bun run --cwd packages/pi-plugin build
@@ -238,12 +248,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # Install opencode the same way the Docker image does — the host
       # suite spawns `opencode serve` from PATH.
@@ -251,7 +259,7 @@ jobs:
         # Float to LATEST (the version users run). See ci.yml for the rationale
         # + re-pin escape hatch for known-bad upstream builds.
         run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
+          bash scripts/ci/install-opencode1.sh latest
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Verify opencode on PATH
@@ -289,15 +297,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       # Pi tests resolve the Pi binary via createRequire against
       # @earendil-works/pi-coding-agent, which is a workspace dep of
       # packages/pi-plugin.
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # pi-cross-harness.test.ts spawns BOTH a Pi runner and an OpenCode
       # serve to verify cross-harness memory sharing, so this job needs
@@ -305,7 +311,7 @@ jobs:
       # (see ci.yml for the rationale + re-pin escape hatch).
       - name: Install opencode
         run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
+          bash scripts/ci/install-opencode1.sh latest
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Verify opencode on PATH
@@ -335,7 +341,6 @@ jobs:
 
   e2e-rust-hermetic-build:
     name: E2E (Rust hermetic build)
-    if: ${{ vars.RELEASE_SKIP_RUST_E2E != github.ref_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -343,9 +348,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
       - name: Resolve Cargo.lock crate pins
         id: cargo-pins
         shell: bash
@@ -420,7 +423,6 @@ jobs:
 
   e2e-rust-hermetic:
     name: E2E (Rust hermetic ${{ matrix.shard }}/4)
-    if: ${{ vars.RELEASE_SKIP_RUST_E2E != github.ref_name }}
     runs-on: ubuntu-latest
     needs: [e2e-rust-hermetic-build]
     timeout-minutes: 60
@@ -430,23 +432,27 @@ jobs:
         shard: [0, 1, 2, 3]
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@v4
-        with:
-          name: rust-hermetic-binaries
-          path: packages/e2e-tests/.cache/prebuilt
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+      - name: Download hermetic binaries (retry transient failures and verify digest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/download-ci-artifact.py --artifact-name rust-hermetic-binaries --path packages/e2e-tests/.cache/prebuilt
       - name: Make downloaded binaries executable
-        run: chmod +x packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault packages/e2e-tests/.cache/prebuilt/ckdev-subc
+        run: |
+          if [[ ! -f packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e || ! -f packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault || ! -f packages/e2e-tests/.cache/prebuilt/ckdev-subc ]]; then
+            echo "::error::artifact not downloaded: missing one or more hermetic binaries" >&2
+            exit 1
+          fi
+          chmod +x packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault packages/e2e-tests/.cache/prebuilt/ckdev-subc
       - name: Install pinned OpenCode
         run: |
-          OPENCODE_VERSION=1.18.32 bash tests/docker/install-opencode.sh
+          bash scripts/ci/install-opencode1.sh 1.18.32
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
       - name: Build host plugins
         run: |
@@ -465,20 +471,20 @@ jobs:
     # Publishes are gated on the full e2e suite (OpenCode + Pi) so a tag
     # push can never produce a published npm package whose runtime fails
     # the install + first-turn smoke test.
-    needs: [test, test-pi, test-cli, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, e2e-rust-hermetic-build, e2e-rust-hermetic]
-    # Every Rust shard must pass; a tag-scoped operator skip skips the build
-    # and every shard together.
+    needs: [test, test-pi, test-cli, slow-unit, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, e2e-rust-hermetic-build, e2e-rust-hermetic]
+    # Every Rust shard must pass before publishing.
     if: >-
       always() &&
       needs.test.result == 'success' &&
       needs.test-pi.result == 'success' &&
       needs.test-cli.result == 'success' &&
+      needs.slow-unit.result == 'success' &&
       needs.e2e-opencode.result == 'success' &&
       needs.e2e-pi.result == 'success' &&
       needs.e2e-host-opencode.result == 'success' &&
       needs.e2e-host-pi.result == 'success' &&
-      ((needs.e2e-rust-hermetic-build.result == 'success' && needs.e2e-rust-hermetic.result == 'success') ||
-      (vars.RELEASE_SKIP_RUST_E2E == github.ref_name && needs.e2e-rust-hermetic-build.result == 'skipped' && needs.e2e-rust-hermetic.result == 'skipped'))
+      needs.e2e-rust-hermetic-build.result == 'success' &&
+      needs.e2e-rust-hermetic.result == 'success'
     steps:
       - uses: actions/checkout@v5
 
@@ -488,14 +494,12 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
+        run: bash scripts/ci/install-publishing-npm.sh
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
@@ -517,20 +521,20 @@ jobs:
   publish-npm-pi:
     name: Publish pi-plugin to npm
     runs-on: ubuntu-latest
-    needs: [test, test-pi, test-cli, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, e2e-rust-hermetic-build, e2e-rust-hermetic]
-    # Every Rust shard must pass; a tag-scoped operator skip skips the build
-    # and every shard together.
+    needs: [test, test-pi, test-cli, slow-unit, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, e2e-rust-hermetic-build, e2e-rust-hermetic]
+    # Every Rust shard must pass before publishing.
     if: >-
       always() &&
       needs.test.result == 'success' &&
       needs.test-pi.result == 'success' &&
       needs.test-cli.result == 'success' &&
+      needs.slow-unit.result == 'success' &&
       needs.e2e-opencode.result == 'success' &&
       needs.e2e-pi.result == 'success' &&
       needs.e2e-host-opencode.result == 'success' &&
       needs.e2e-host-pi.result == 'success' &&
-      ((needs.e2e-rust-hermetic-build.result == 'success' && needs.e2e-rust-hermetic.result == 'success') ||
-      (vars.RELEASE_SKIP_RUST_E2E == github.ref_name && needs.e2e-rust-hermetic-build.result == 'skipped' && needs.e2e-rust-hermetic.result == 'skipped'))
+      needs.e2e-rust-hermetic-build.result == 'success' &&
+      needs.e2e-rust-hermetic.result == 'success'
     steps:
       - uses: actions/checkout@v5
 
@@ -540,14 +544,12 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
+        run: bash scripts/ci/install-publishing-npm.sh
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
@@ -564,20 +566,20 @@ jobs:
   publish-npm-cli:
     name: Publish unified CLI to npm
     runs-on: ubuntu-latest
-    needs: [test, test-pi, test-cli, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, e2e-rust-hermetic-build, e2e-rust-hermetic]
-    # Every Rust shard must pass; a tag-scoped operator skip skips the build
-    # and every shard together.
+    needs: [test, test-pi, test-cli, slow-unit, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, e2e-rust-hermetic-build, e2e-rust-hermetic]
+    # Every Rust shard must pass before publishing.
     if: >-
       always() &&
       needs.test.result == 'success' &&
       needs.test-pi.result == 'success' &&
       needs.test-cli.result == 'success' &&
+      needs.slow-unit.result == 'success' &&
       needs.e2e-opencode.result == 'success' &&
       needs.e2e-pi.result == 'success' &&
       needs.e2e-host-opencode.result == 'success' &&
       needs.e2e-host-pi.result == 'success' &&
-      ((needs.e2e-rust-hermetic-build.result == 'success' && needs.e2e-rust-hermetic.result == 'success') ||
-      (vars.RELEASE_SKIP_RUST_E2E == github.ref_name && needs.e2e-rust-hermetic-build.result == 'skipped' && needs.e2e-rust-hermetic.result == 'skipped'))
+      needs.e2e-rust-hermetic-build.result == 'success' &&
+      needs.e2e-rust-hermetic.result == 'success'
     steps:
       - uses: actions/checkout@v5
 
@@ -587,20 +589,21 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
+        run: bash scripts/ci/install-publishing-npm.sh
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
 
       - name: Build cli
         run: bun run --cwd packages/cli build
+
+      - name: Copy README for npm package
+        run: cp README.md packages/cli/README.md
 
       # Uses npm Trusted Publishing (OIDC) — must be configured on npmjs.com
       # for @cortexkit/magic-context before first release.
@@ -616,7 +619,7 @@ jobs:
     # publish timeout or registry failure could leave a published release
     # page on GitHub while one of the @cortexkit/* packages was missing
     # from npm.
-    needs: [test, test-pi, test-cli, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, publish-npm, publish-npm-pi, publish-npm-cli]
+    needs: [test, test-pi, test-cli, slow-unit, e2e-opencode, e2e-pi, e2e-host-opencode, e2e-host-pi, publish-npm, publish-npm-pi, publish-npm-cli]
     # Explicit per-need conditions instead of the default success(): the default
     # evaluates the TRANSITIVE needs chain. This keeps the release job governed by
     # the results of its direct needs, including the publish jobs' explicit
@@ -626,6 +629,7 @@ jobs:
       needs.test.result == 'success' &&
       needs.test-pi.result == 'success' &&
       needs.test-cli.result == 'success' &&
+      needs.slow-unit.result == 'success' &&
       needs.e2e-opencode.result == 'success' &&
       needs.e2e-pi.result == 'success' &&
       needs.e2e-host-opencode.result == 'success' &&
@@ -637,16 +641,23 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Verify curated release notes exist
-        # `.cortexkit/alfonso/release-notes/<tag>.md` is the source of truth for the
-        # release body AND the Discord post. .cortexkit/alfonso/ is gitignored except
-        # for the release-notes/ subdirectory — see .gitignore. Fail loudly
+        # `.cortexkit/release-notes/<tag>.md` is the source of truth for the
+        # release body AND the Discord post. Only public release notes, skills,
+        # and rules are tracked under .cortexkit/ — see .gitignore. Fail loudly
         # if the file is missing so we don't ship a release with the bare
         # `**Full Changelog**: ...` GitHub auto-generated body.
         run: |
-          notes_file=".cortexkit/alfonso/release-notes/${GITHUB_REF_NAME}.md"
+          notes_file=".cortexkit/release-notes/${GITHUB_REF_NAME}.md"
           if [ ! -f "$notes_file" ]; then
             echo "::error::Curated release notes missing: $notes_file"
-            echo "Draft them under .cortexkit/alfonso/release-notes/ before tagging the release."
+            echo "Draft them under .cortexkit/release-notes/ before tagging the release."
+            exit 1
+          fi
+          # Release-note drafts are often checked against the code in an audit
+          # appendix. That audit is for the maintainer; it must never become
+          # the public release body (it did once, in v0.49.0).
+          if grep -n -i -E '^#{1,6} .*(appendix|commit audit)' "$notes_file"; then
+            echo "::error::$notes_file contains an internal audit section. Remove it before tagging."
             exit 1
           fi
           echo "Using $notes_file as the release body."
@@ -660,7 +671,7 @@ jobs:
         run: |
           python3 - "$GITHUB_REF_NAME" <<'PY'
           import re, sys
-          path = f".cortexkit/alfonso/release-notes/{sys.argv[1]}.md"
+          path = f".cortexkit/release-notes/{sys.argv[1]}.md"
           src = open(path).read()
           out, in_fence = [], False
           for line in src.splitlines():
@@ -674,9 +685,11 @@ jobs:
                   or not s.strip()
                   or s.startswith("#")
                   or re.match(r"^\s*([-*+]|\d+\.)\s", s)
+                  or s.lstrip().startswith("|")
               )
               if structural or not out or not out[-1].strip() \
-                      or out[-1].startswith("#") or out[-1].lstrip().startswith("```"):
+                      or out[-1].startswith("#") or out[-1].lstrip().startswith("```") \
+                      or out[-1].lstrip().startswith("|"):
                   out.append(s)
               else:
                   out[-1] = out[-1].rstrip() + " " + s.strip()
@@ -686,7 +699,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          body_path: .cortexkit/alfonso/release-notes/${{ github.ref_name }}.md
+          body_path: .cortexkit/release-notes/${{ github.ref_name }}.md
 
   # Announce on Discord after the GitHub release is created.
   #
@@ -714,7 +727,7 @@ jobs:
       - name: Read curated release notes
         id: notes
         run: |
-          notes_file=".cortexkit/alfonso/release-notes/${GITHUB_REF_NAME}.md"
+          notes_file=".cortexkit/release-notes/${GITHUB_REF_NAME}.md"
           if [ ! -f "$notes_file" ]; then
             echo "::error::Curated release notes missing: $notes_file"
             exit 1

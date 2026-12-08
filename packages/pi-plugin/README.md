@@ -6,6 +6,10 @@ Based on upstream Magic Context `v0.41.0` (`bcd2f7051e501478110660c3ce52a1a48675
 
 Requires Pi `0.84.4` or OMP `>= 17.1.7`.
 
+If you sign in to Oh My Pi with ChatGPT (Codex), use Oh My Pi 18.4.4 or newer for WebSocket follow-ups. On an older supported version, turn off WebSockets with `omp config set providers.openaiWebsockets off`.
+
+On Oh My Pi older than 18.3.2, spawned task agents are managed as full sessions, because the host does not tell extensions which sessions it spawned; update Oh My Pi to avoid the extra summaries.
+
 ---
 
 ## What it does

@@ -18,37 +18,29 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
 
+permissions:
+  contents: read
+  actions: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # The one Bun every job installs: the setup-bun steps below read this value
-  # instead of each naming a version. It is package.json's `packageManager` pin
-  # (`bun@1.4.4`), the repository's declared toolchain - mutations.yml,
-  # release.yml, dashboard-release.yml, smoke-opencode-linux.yml and
-  # tests/docker/Dockerfile.e2e-host read the same pin, for the same reason -
-  # so move them together.
-  #
-  # The pin exists because it pinned nothing before: every job asked for
-  # `latest`, which moved 1.4.2 to 1.4.4 between two consecutive runs and
-  # changed behaviour with no commit to point at. Bun 1.4.4 provides
-  # `createFunction`, that lit a capability branch in migration 55, and the
-  # migration then emitted a trigger calling an unregistered UDF - "no such
-  # function: mc_privileged_writer" - on every connection that did not register
-  # it. The same suite passed on one run and failed on the next, and nothing in
-  # the repository said which version it was meant to run.
-  #
-  # So the pin names 1.4.4, not 1.4.2. 1.4.2 is the release that hid the defect;
-  # retreating to it would keep the suite green and lose the observation that
-  # found it. The migration is fixed on its merits and the toolchain stays on
-  # the release where the defect became visible.
-  BUN_VERSION: 1.4.4
+  # static.rust-lang.org and crates.io downloads fail now and then on hosted
+  # runners (a toolchain sync failure turned a whole master run red). rustup
+  # and cargo retry each download this many times before giving up.
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_NET_RETRY: "10"
 
 # Pipeline shape on every push to master/main:
 #
-#   check-plugin (plugin, CLI, retina), check-pi-plugin     (unit tests + lint + typecheck, parallel)
-#                  ↓
-#   e2e-opencode, e2e-opencode2, e2e-pi, e2e-omp           (Docker install + smoke, parallel — gated by unit)
-#   e2e-host-opencode, e2e-host-opencode2, e2e-host-pi, e2e-host-omp (host-behavior lanes from the mode manifest)
-#                  ↓
+#   Consumers check out/install immediately, then wait for verified same-attempt artifacts.
+#   preflight publishes complete dists before independent checks
+#        ├─ unit suites and packaging smokes
+#        ├─ Docker install smokes (independent of unit/host results)
+#   ├─ host behavior (OpenCode 1: four whole-file shards; OpenCode 2: three)
+#   Rust clippy and lib archive → lib partitions start immediately.
+#   Rust integration/doctests/remaining crates consume dists.
+#   Hermetic build → shards runs independently of preflight checks.
+#   ci-summary always checks every required leg, including cancelled/skipped jobs.
 #
 # Two e2e layers cover different concerns:
 #   - Docker e2e: fresh-install smoke (plugin loads, doctor clean, one mock turn writes DB rows
@@ -59,28 +51,98 @@ env:
 #     Catches cache-stability + correctness regressions that the smoke layer cannot see.
 #
 # Docker e2e was previously in a separate workflow (e2e-docker.yml). Folding it here means
-# every master/main push exercises the full unit → Docker → host gauntlet. The
+# every master/main push exercises all unit, Docker and host proofs. The
 # Rust jobs run on every push and scheduled run. Pushes use Cargo.lock-pinned crates;
 # the scheduled hermetic build additionally probes the subconscious default branch:
 #
-#   rust-crates          cargo fmt / clippy --all-targets / cargo test, including every
-#                        integration target under crates/*/tests
-#   e2e-rust-hermetic-build → e2e-rust-hermetic (4 shards)
+#   rust-crates          legacy-named aggregate for clippy, lib, integration,
+#                        binary, doctest and remaining-workspace targets
+#   e2e-rust-hermetic-build → e2e-rust-hermetic (9 shards)
 #
 # The mc-module integration tests always build ck-subc from its Cargo.lock revision.
 # Hermetic push builds use that same revision; the nightly build intentionally builds
 # subconscious default-branch HEAD and reports it as drift in the job summary.
 
 jobs:
-  check-plugin:
-    name: Check (plugin)
+  preflight:
+    name: Preflight (checks and dists)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install dependencies
+        uses: ./.github/actions/install-workspace
+        with:
+          save-cache: "true"
+      - name: Build complete dists
+        run: bash scripts/ci/preflight-build-complete-dists.sh
+      - name: Check compiled contracts
+        run: bash scripts/ci/preflight-check-compiled-contracts.sh
+      - name: Package same-commit dists
+        run: |
+          tar -czf ci-dists.tar.gz packages/plugin/dist packages/pi-plugin/dist packages/cli/dist packages/retina-local-fs/dist packages/dashboard/dist tests/docker/.generated
+          sha256sum ci-dists.tar.gz > ci-dists.sha256
+          printf '%s\n' "$GITHUB_SHA" > ci-dists.commit
+      - name: Publish CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-dists-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ci-dists.tar.gz
+            ci-dists.sha256
+            ci-dists.commit
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      # Consumers verify these same-commit dists, but need not wait for unrelated
+      # checks. CI (required) still rejects any failed preflight check.
+      - name: Layout, manifest and shard contracts
+        if: ${{ !cancelled() }}
+        env:
+          GATE_PREFLIGHT_PHASE: independent
+        run: bash scripts/ci/preflight-layout-manifest-and-shard-contracts.sh
+      - name: Pins and lockfiles
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/preflight-pins-and-lockfiles.sh
+      - name: Format check
+        if: ${{ !cancelled() }}
+        env:
+          GATE_PREFLIGHT_PHASE: independent
+        run: bash scripts/ci/preflight-format-check.sh
+      - name: TypeScript typecheck
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/preflight-typescript-typecheck.sh
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/preflight-lint.sh
+  check-docs-layout:
+    name: Check (public documentation layout)
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reject tracked ignored CortexKit files
+        run: bash scripts/check-cortexkit-layout.sh
+      - name: Reject internal documentation in docs
+        run: bash scripts/check-docs-layout.sh
+      - name: Exercise planted layout violations
+        run: bash scripts/check-docs-layout.test.sh
+
+  check-plugin-compat:
+    name: Check (CLI, retina and packaging)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       # node:sqlite (the Pi / OpenCode-Desktop SQLite backend) is only reachable
       # under Node, not Bun. Node 24 also strips the smoke script's inline TS.
@@ -89,404 +151,293 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
-      - name: TypeScript typecheck
-        run: |
-          bun run --cwd packages/plugin typecheck
-          bun run --cwd packages/cli typecheck
-          bun run --cwd packages/retina-local-fs typecheck
+      - uses: ./.github/actions/restore-ci-dists
+        id: dists
 
-      - name: Lint
-        run: |
-          bun run --cwd packages/plugin lint
-          bun run --cwd packages/cli lint
-          bun run --cwd packages/retina-local-fs lint
-
-      - name: Build
-        id: build
-        run: |
-          bun run --cwd packages/plugin build
-          bun run --cwd packages/cli build
-          # Plugin tests load the Pi worker bundles from packages/pi-plugin/dist.
-          bun run --cwd packages/pi-plugin build
-
-      - name: Check compiled TUI freshness
-        run: bun run --cwd packages/plugin check:tui-compiled
-
-      # The historian prompt golden is the byte-parity contract between the
-      # TypeScript historian renderer and the Rust mc-module port. The Rust
-      # golden test pins the committed file from the Rust side, but only this
-      # regeneration check catches a TypeScript renderer change whose golden
-      # was never regenerated.
-      - name: Historian prompt golden drift check
-        run: bun crates/mc-module/gen/gen-historian-prompt-golden.ts --check
-
-      - name: Test
-        id: test
-        # A failing gate above must not make this suite disappear. Across four
-        # consecutive runs the job stopped three times at the golden-drift step
-        # and once at Lint, so the job reported "failure" while not one
-        # assertion of packages/plugin ran, and "no test failures reported"
-        # read as "tests pass". `!cancelled()` (not `always()`) keeps the suite
-        # running after any earlier failure without spending a runner on a run
-        # that is being cancelled.
-        if: ${{ !cancelled() }}
-        # Keep CLI and retina coverage here, but let check-pi-plugin own Pi's
-        # normal/assertion pair rather than fanning out through the root script.
-        run: |
-          bun run --cwd packages/plugin test
-          bun run --cwd packages/cli test
-          bun run --cwd packages/retina-local-fs test
-
-      - name: Test (debug assertions)
-        id: test_assertions
-        # A red normal lane must not suppress the assertion lane's own verdict.
-        if: ${{ !cancelled() }}
-        env:
-          MAGIC_CONTEXT_DEBUG_ASSERTIONS: "1"
-        # Keep each package's existing assertion-lane timeout; the root command
-        # previously forwarded --timeout=60000 only to the final retina suite.
-        run: |
-          bun run --cwd packages/plugin test
-          bun run --cwd packages/cli test
-          bun run --cwd packages/retina-local-fs test --timeout=60000
-
+      - name: Test (CLI and retina, normal and debug assertions)
+        # Bun has no --no-fail-fast flag. Collect package/mode statuses explicitly;
+        # each package wrapper still owns its preload, JSC flags and timeout.
+        run: bash scripts/ci/check-plugin-compat-test-cli-and-retina-normal-and-debug-assertions.sh
       # Exercise the node:sqlite branch of shared/sqlite.ts under REAL Node —
       # bun test only covers the bun:sqlite branch, so the transaction() shim,
       # readonly→readOnly mapping, and the array-bind normalization (#151) would
       # otherwise ship unverified on Pi/Desktop.
       - name: Smoke (node:sqlite backend)
-        run: node packages/plugin/scripts/smoke-node-sqlite.ts
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        run: bash scripts/ci/check-plugin-compat-smoke-node-sqlite-backend.sh
 
       # The smart-note QuickJS sandbox loads a ~1MB WASM. `bun test` runs it from
       # src (wasm resolves via node_modules), so it cannot catch a BUNDLING break
       # where the wasm isn't embedded in dist. This bundles sandbox-runner exactly
       # like the package build and runs a real check against the bundle.
       - name: Smoke (smart-note wasm bundle)
-        run: bun packages/plugin/scripts/smoke-smartnote-wasm.ts
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        run: bash scripts/ci/check-plugin-compat-smoke-smart-note-wasm-bundle.sh
 
       # The raw-TSX ./tui entry imports @opentui/solid's JSX runtime. `bun test`
       # never imports it, so a missing/mismatched OpenTUI or Solid dep (as broke
       # on OpenCode 1.17.10's OpenTUI 0.4.2 bump) ships a TUI that won't load.
       # Import the entry the way OpenCode loads the ./tui export to catch it.
       - name: Smoke (TUI entry import)
-        run: bun packages/plugin/scripts/smoke-tui-import.ts
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        run: bash scripts/ci/check-plugin-compat-smoke-tui-entry-import.sh
 
       # The dev-path import above cannot catch packaging breaks: OpenTUI's Solid
       # transform skips node_modules sources, so only a packed PROD install
       # exercises the resolution path OpenCode's plugin cache uses (v0.31.1
       # shipped without runtime deps and passed every dev-path check).
       - name: Smoke (TUI packaged install import)
-        run: bun packages/plugin/scripts/smoke-tui-pack-install.ts --skip-build
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        run: bash scripts/ci/check-plugin-compat-smoke-tui-packaged-install-import.sh
 
       # Tokenizer loading is lazy, so an import-only smoke misses resolution
       # failures. Pack + npm-install prod deps, then exercise an estimate from a
       # compiled Bun host matching OpenCode's /$bunfs/root runtime.
       - name: Smoke (tokenizer packaged install estimate)
-        run: bun packages/plugin/scripts/smoke-tokenizer-pack-install.ts --skip-build
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        run: bash scripts/ci/check-plugin-compat-smoke-tokenizer-packaged-install-estimate.sh
 
-      # The two suites above are immune to a failing gate; this makes their
-      # outcome readable from the run summary itself, because "the job said
-      # failure" is what let a never-run suite read as a passing one for four
-      # consecutive runs. `steps.<id>.outcome` is empty for a step that never
-      # started, so an absent suite prints "did not run" rather than a blank
-      # cell, and a skipped one prints "skipped".
-      - name: Record suite outcomes
-        if: always()
+  unit-plugin:
+    name: Unit (plugin ${{ matrix.mode }} ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, assertions]
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-workspace
+
+      - uses: ./.github/actions/restore-ci-dists
+      - name: Run whole-file plugin shard
+        id: unit-shard
         env:
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
-          TEST_OUTCOME: ${{ steps.test.outcome }}
-          ASSERTIONS_OUTCOME: ${{ steps.test_assertions.outcome }}
-        run: |
-          {
-            echo "### Check (plugin) - suite outcomes"
-            echo
-            echo "| step | outcome |"
-            echo "| --- | --- |"
-            echo "| Build | ${BUILD_OUTCOME:-did not run} |"
-            echo "| Test | ${TEST_OUTCOME:-did not run} |"
-            echo "| Test (debug assertions) | ${ASSERTIONS_OUTCOME:-did not run} |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          UNIT_MODE: ${{ matrix.mode }}
+        run: bash scripts/ci/unit-plugin-run-whole-file-plugin-shard.sh "${{ matrix.shard }}"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
+        with:
+          name: unit-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-junit.xml
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && steps.unit-shard.outcome == 'failure' }}
+        # The report only diagnoses the test failure; an upload error must not
+        # change the result already determined by the shard.
+        continue-on-error: true
+        with:
+          name: unit-plugin-hang-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-hang-report.txt
+          if-no-files-found: ignore
 
-      # Enforces the property the two suites rely on: a suite that did not run is
-      # not a pass. Unreachable while they carry `!cancelled()`; if a later edit
-      # re-gates a suite behind an earlier step, this fails with a named cause
-      # instead of leaving the job to say "failure" with no suite result at all.
-      - name: A suite that did not run is not a pass
-        if: ${{ !cancelled() && (steps.test.outcome == '' || steps.test.outcome == 'skipped' || steps.test_assertions.outcome == '' || steps.test_assertions.outcome == 'skipped') }}
-        run: |
-          echo "::error::a Test step did not run in this job; 'failure' with no suite result must never read as 'the suite passed'"
-          exit 1
+  slow-unit:
+    name: Slow unit (${{ matrix.mode }})
+    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/train/check-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, assertions]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - uses: ./.github/actions/install-workspace
+      - uses: ./.github/actions/restore-ci-dists
+      - name: Run full corpora and isolated timing checks once per mode
+        env:
+          UNIT_MODE: ${{ matrix.mode }}
+        run: bash scripts/ci/slow-unit-run-full-corpora-and-isolated-timing-checks-once-per-mode.sh
+  unit-pi-plugin:
+    name: Unit (pi-plugin ${{ matrix.mode }} ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, assertions]
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - name: Install dependencies
+        uses: ./.github/actions/install-workspace
+      - uses: ./.github/actions/restore-ci-dists
+      - name: Run whole-file Pi shard
+        id: unit-shard
+        env:
+          UNIT_MODE: ${{ matrix.mode }}
+        # Assertion shards keep one worker and the existing 60-second timeout.
+        run: bash scripts/ci/unit-pi-plugin-run-whole-file-pi-shard.sh "${{ matrix.shard }}"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
+        with:
+          name: unit-pi-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-junit.xml
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && steps.unit-shard.outcome == 'failure' }}
+        # The report only diagnoses the test failure; an upload error must not
+        # change the result already determined by the shard.
+        continue-on-error: true
+        with:
+          name: unit-pi-plugin-hang-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-hang-report.txt
+          if-no-files-found: ignore
+
+  check-plugin:
+    name: Check (plugin)
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs: [unit-plugin, check-plugin-compat]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - name: Require plugin unit and packaging legs
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: bun packages/e2e-tests/scripts/check-ci-results.ts check-plugin
 
   check-pi-plugin:
     name: Check (pi-plugin)
     runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs: [unit-pi-plugin]
     steps:
       - uses: actions/checkout@v5
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: TypeScript typecheck
-        run: bun run --cwd packages/pi-plugin typecheck
-
-      - name: Lint
-        run: bun run --cwd packages/pi-plugin lint
-
-      - name: Build
-        id: build
-        run: bun run --cwd packages/pi-plugin build
-
-      - name: Test
-        id: test
-        # A failing typecheck, lint or build above must not make the suite
-        # disappear; see Check (plugin) for how that read for four runs.
-        if: ${{ !cancelled() }}
-        run: bun run --cwd packages/pi-plugin test
-
-      - name: Test (debug assertions)
-        id: test_assertions
-        # A red normal lane must not suppress the assertion lane's own verdict.
-        if: ${{ !cancelled() }}
+      - uses: ./.github/actions/setup-bun
+      - name: Require Pi unit legs
         env:
-          MAGIC_CONTEXT_DEBUG_ASSERTIONS: "1"
-        # Run serially so full-content assertion walks do not compete with Pi's
-        # full-runtime tests, whose existing per-test budgets remain 15 seconds.
-        run: bun run --cwd packages/pi-plugin test --parallel=1 --timeout=60000
-
-      # Visible suite outcome, for the reason given in Check (plugin).
-      - name: Record suite outcomes
-        if: always()
-        env:
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
-          TEST_OUTCOME: ${{ steps.test.outcome }}
-          ASSERTIONS_OUTCOME: ${{ steps.test_assertions.outcome }}
-        run: |
-          {
-            echo "### Check (pi-plugin) - suite outcomes"
-            echo
-            echo "| step | outcome |"
-            echo "| --- | --- |"
-            echo "| Build | ${BUILD_OUTCOME:-did not run} |"
-            echo "| Test | ${TEST_OUTCOME:-did not run} |"
-            echo "| Test (debug assertions) | ${ASSERTIONS_OUTCOME:-did not run} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # Enforces the property the two suites rely on: unreachable while they
-      # carry `!cancelled()`, loud if a later edit re-gates one of them.
-      - name: A suite that did not run is not a pass
-        if: ${{ !cancelled() && (steps.test.outcome == '' || steps.test.outcome == 'skipped' || steps.test_assertions.outcome == '' || steps.test_assertions.outcome == 'skipped') }}
-        run: |
-          echo "::error::a Test step did not run in this job; 'failure' with no suite result must never read as 'the suite passed'"
-          exit 1
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: bun packages/e2e-tests/scripts/check-ci-results.ts check-pi-plugin
 
   check-dashboard:
     name: Check (dashboard)
     runs-on: ubuntu-latest
+    needs: [preflight]
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # Frontend-only checks (no Rust/Tauri needed). The key gate is the test
       # step, which runs config-parity.test.ts — it fails the build if the
       # plugin config schema gains/renames/removes a field the dashboard's
       # ConfigEditor coverage manifest doesn't account for, so the form can't
       # silently drift out of sync with the schema again.
-      - name: TypeScript typecheck
-        id: typecheck
-        run: bun run --cwd packages/dashboard typecheck
-
-      - name: Lint
-        id: lint
-        run: bun run --cwd packages/dashboard lint
-
       - name: Test
-        id: test
-        # The schema-parity gate below is this job's point, and a typecheck or
-        # lint failure above used to skip it: the job then said "failure" and
-        # nothing in the run named whether config-parity ran at all.
-        if: ${{ !cancelled() }}
-        run: bun run --cwd packages/dashboard test
-
-      - name: Build (frontend)
-        run: bun run --cwd packages/dashboard build
-
-      # Visible suite outcome, for the reason given in Check (plugin).
-      - name: Record suite outcomes
-        if: always()
-        env:
-          TYPECHECK_OUTCOME: ${{ steps.typecheck.outcome }}
-          LINT_OUTCOME: ${{ steps.lint.outcome }}
-          TEST_OUTCOME: ${{ steps.test.outcome }}
-        run: |
-          {
-            echo "### Check (dashboard) - suite outcomes"
-            echo
-            echo "| step | outcome |"
-            echo "| --- | --- |"
-            echo "| TypeScript typecheck | ${TYPECHECK_OUTCOME:-did not run} |"
-            echo "| Lint | ${LINT_OUTCOME:-did not run} |"
-            echo "| Test | ${TEST_OUTCOME:-did not run} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # Enforces the property the suite relies on: unreachable while it carries
-      # `!cancelled()`, loud if a later edit re-gates it.
-      - name: A suite that did not run is not a pass
-        if: ${{ !cancelled() && (steps.test.outcome == '' || steps.test.outcome == 'skipped') }}
-        run: |
-          echo "::error::the dashboard test suite did not run in this job; 'failure' with no suite result must never read as 'the suite passed'"
-          exit 1
+        run: bash scripts/ci/check-dashboard-test.sh
 
   e2e-opencode:
     name: E2E (OpenCode, Docker)
     runs-on: ubuntu-latest
-    needs: [check-plugin]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
-      - name: Build OpenCode plugin
-        run: bun run --cwd packages/plugin build
-
-      - name: Build CLI
-        # The CLI is its own package (@cortexkit/magic-context) since
-        # v0.16.1; Dockerfile.opencode COPYs packages/cli/dist/ in.
-        run: bun run --cwd packages/cli build
+      - uses: ./.github/actions/restore-ci-dists
 
       - name: Build E2E image
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            -f tests/docker/Dockerfile.opencode \
-            -t mc-e2e-opencode \
-            .
-
+        run: bash scripts/ci/e2e-opencode-build-e2e-image.sh
       - name: Run E2E
-        run: docker run --rm --platform linux/amd64 mc-e2e-opencode
+        run: bash scripts/ci/e2e-opencode-run-e2e.sh
 
   e2e-opencode2:
     name: E2E (OpenCode 2.0.22, Docker)
     runs-on: ubuntu-latest
-    needs: [check-plugin]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
+
+      - uses: ./.github/actions/restore-ci-dists
 
       # The wrapper is the single local/CI entrypoint. It builds the publishable
       # plugin, fails if Docker or opencode2 is missing, and runs the exact-pinned
       # GA host through a real transform, host fold, database check, and TUI boot.
       - name: Run pinned OpenCode 2 container lane
-        run: tests/docker/opencode2/run.sh
+        run: bash scripts/ci/e2e-opencode2-run-pinned-opencode-2-container-lane.sh
 
   e2e-pi:
     name: E2E (Pi, Docker)
     runs-on: ubuntu-latest
-    needs: [check-pi-plugin]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
-      - name: Build Pi plugin
-        run: bun run --cwd packages/pi-plugin build
-
-      - name: Build CLI
-        # The CLI moved to its own package (@cortexkit/magic-context) in
-        # v0.16.1. Dockerfile.pi COPYs packages/cli/dist/ in for the
-        # `magic-context doctor --harness pi` test invocation.
-        run: bun run --cwd packages/cli build
+      - uses: ./.github/actions/restore-ci-dists
 
       - name: Build E2E image
         # The Pi Dockerfile installs runtime deps fresh inside the image
         # (better-sqlite3 builds against linux/amd64), so no host-side
         # `npm install` is needed.
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            -f tests/docker/Dockerfile.pi \
-            -t mc-e2e-pi \
-            .
-
+        run: bash scripts/ci/e2e-pi-build-e2e-image.sh
       - name: Run E2E
-        run: docker run --rm --platform linux/amd64 mc-e2e-pi
+        run: bash scripts/ci/e2e-pi-run-e2e.sh
 
   e2e-omp:
     name: E2E (Oh My Pi, real Docker)
     runs-on: ubuntu-latest
-    needs: [check-pi-plugin]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
-      - name: Build Pi-compatible plugin and OMP argv renderer
-        run: |
-          bun run --cwd packages/pi-plugin build
-          bun run --cwd packages/pi-plugin build:e2e-argv
-
-      - name: Build CLI
-        run: bun run --cwd packages/cli build
+      - uses: ./.github/actions/restore-ci-dists
 
       - name: Build real OMP E2E image
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            -f tests/docker/Dockerfile.omp \
-            -t mc-e2e-omp \
-            .
-
+        run: bash scripts/ci/e2e-omp-build-real-omp-e2e-image.sh
       - name: Run real OMP install and session smoke
-        run: docker run --rm --platform linux/amd64 mc-e2e-omp
+        run: bash scripts/ci/e2e-omp-run-real-omp-install-and-session-smoke.sh
 
   e2e-host-opencode:
-    name: E2E (OpenCode, host behavior)
+    name: E2E (OpenCode, host behavior ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # Gated on Docker e2e: no point exercising the deep behavior suite if
-    # the simpler install+smoke path is broken.
-    needs: [e2e-opencode]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # Install opencode the same way the Docker image does — the host
       # suite spawns `opencode serve` from PATH.
@@ -499,85 +450,69 @@ jobs:
         # known-bad upstream release can turn CI red for unrelated PRs — if that
         # happens, temporarily re-pin with `--version X.Y.Z` here until it's
         # resolved upstream.
-        run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-
+        run: bash scripts/ci/e2e-host-opencode-install-opencode.sh
       - name: Verify opencode on PATH
-        run: opencode --version
+        run: bash scripts/ci/e2e-host-opencode-verify-opencode-on-path.sh
 
-      - name: Build OpenCode plugin
-        # Host tests spawn `opencode serve` with a file:// plugin
-        # specifier pointing at packages/plugin/, so dist must exist.
-        run: bun run --cwd packages/plugin build
+      - uses: ./.github/actions/restore-ci-dists
+        id: dists
 
       # Strip inherited NODE_ENV=test so the spawned opencode subprocess
       # gets the same logging + runtime behavior as a normal local run
       # (documented in CONTRIBUTING / project memory).
-      #
-      # Per-test (and per-hook) timeout bumped to 300s: the first test file
-      # Bun loads on a cold GitHub-hosted runner pays the dependency-resolution
-      # + opencode-binary cold-start cost in its `beforeAll(TestHarness.create)`,
-      # which can exceed Bun's 120s default. Subsequent files run in 5-10s.
       - name: Run host e2e suite (OpenCode tests only)
         env:
           NODE_ENV: ""
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode
-        run: |
-          # The mode validator independently checks tests/**/*.test.ts and
-          # derives this OpenCode list. Rust coverage runs in the dedicated crate
-          # and hermetic jobs below, including on pushes.
-          cd packages/e2e-tests
-          # A validator failure must fail the job, never fall through to an empty
-          # list: `bun test` with no files runs every file in the package.
-          set -o pipefail
-          files=$(bun scripts/validate-mode-manifest.ts --mode ts --harness opencode | tr '\n' ' ')
-          if [ -z "${files// /}" ]; then echo 'mode manifest selected no files'; exit 1; fi
-           echo "Running OpenCode host tests from mode manifest: $files"
-           # shellcheck disable=SC2086 # The repository-controlled file list must expand into Bun arguments.
-           bun test --timeout 600000 $files
-          # This oracle is outside the manifest's tests/**/*.test.ts inventory.
-          bun test --timeout 600000 src/cache-analysis.test.ts
+        run: bash scripts/ci/e2e-host-opencode-run-host-e2e-suite-opencode-tests-only.sh "${{ matrix.shard }}"
+      # This oracle is outside tests/**/*.test.ts and runs once even if a host suite fails.
+      - name: Cache analysis oracle
+        if: ${{ !cancelled() && matrix.shard == 0 && steps.dists.outcome == 'success' }}
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: opencode
+        run: bash scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh
+      - name: Run pinned source-only degraded-pass regressions
+        if: ${{ !cancelled() && matrix.shard == 0 && steps.dists.outcome == 'success' }}
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: opencode
+        run: bash scripts/ci/e2e-host-opencode-run-pinned-degraded-pass.sh
 
   e2e-host-pi:
-    name: E2E (Pi, host behavior)
+    name: E2E (Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
-    needs: [e2e-pi]
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [0.87.1, 1.8.0]
+    env:
+      MC_E2E_PI_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
-      # Pi tests resolve the Pi binary via createRequire against
-      # @earendil-works/pi-coding-agent, which is a workspace dep of
-      # packages/pi-plugin. `bun install` brings it in.
+      # The host resolver selects the exact matrix version from the
+      # pi-plugin workspace aliases installed by Bun.
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # pi-cross-harness.test.ts spawns BOTH a Pi runner and an OpenCode
       # serve to verify cross-harness memory sharing, so this job needs
       # opencode on PATH too. Float to LATEST like the OpenCode host job
       # (see that step for the rationale + re-pin escape hatch).
       - name: Install opencode
-        run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-
+        run: bash scripts/ci/e2e-host-pi-install-opencode.sh
       - name: Verify opencode on PATH
-        run: opencode --version
+        run: bash scripts/ci/e2e-host-pi-verify-opencode-on-path.sh
 
-      - name: Build Pi plugin
-        run: bun run --cwd packages/pi-plugin build
-
-      # pi-cross-harness also instantiates the OpenCode harness, which
-      # spawns `opencode serve` with a file:// plugin specifier pointing
-      # at packages/plugin/. That dist must exist.
-      - name: Build OpenCode plugin
-        run: bun run --cwd packages/plugin build
+      - uses: ./.github/actions/restore-ci-dists
+        id: dists
 
       # Per-test timeout bumped to 300s for the same cold-start reason as
       # the OpenCode host job. Pi historian publish path also crosses an
@@ -588,34 +523,35 @@ jobs:
           NODE_ENV: ""
           MC_E2E_MODE: ts
           MC_E2E_HOST: pi
-        run: |
-          cd packages/e2e-tests
-          # A validator failure must fail the job, never fall through to an empty
-          # list: `bun test` with no files runs every file in the package.
-          set -o pipefail
-          files=$(bun scripts/validate-mode-manifest.ts --mode ts --harness pi | tr '\n' ' ')
-          if [ -z "${files// /}" ]; then echo 'mode manifest selected no files'; exit 1; fi
-           echo "Running Pi host tests from mode manifest: $files"
-           # shellcheck disable=SC2086 # The repository-controlled file list must expand into Bun arguments.
-           bun test --timeout 600000 $files
-
+        run: bash scripts/ci/e2e-host-pi-run-host-e2e-suite-pi-tests-from-mode-manifest.sh
+      - name: Run Pi mapper step-cap regression in a private home
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: pi
+        run: bash scripts/ci/e2e-host-pi-run-mapper-step-cap.sh
   e2e-host-opencode2:
-    name: E2E (OpenCode 2.0.22, host behavior)
+    name: E2E (OpenCode ${{ matrix.version }}, host behavior ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    needs: [e2e-opencode2]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6]
+    env:
+      MC_E2E_OPENCODE2_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       # The OpenCode 2 harness spawns the real GA host from @opencode/cli, a
       # workspace dev dependency whose postinstall unpacks the platform binary
       # (trustedDependencies at the workspace root lets bun run it).
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # The conversion regression boots both generations and doctor probes the
       # v1 CLI on PATH; the v2 binary comes from the pinned workspace dependency.
@@ -623,123 +559,94 @@ jobs:
       # and can exit 0 without installing; the repo's installer pins, retries and
       # asserts the binary runs.
       - name: Install OpenCode 1 for conversion coverage
-        run: |
-          OPENCODE_VERSION=1.18.31 bash tests/docker/install-opencode.sh
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-
+        run: bash scripts/ci/e2e-host-opencode2-install-opencode-1-for-conversion-coverage.sh
+      - name: Install the selected exact host
+        run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "${{ matrix.version }}"
       - name: Verify the GA host binary
-        run: bun -e "const { CLI } = await import('./packages/e2e-tests/src/opencode2-runner/spawn.ts'); const { execFileSync } = await import('node:child_process'); const version = execFileSync(CLI, ['--version']).toString().trim(); console.log(CLI, version); if (version !== 'opencode v2.0.22') throw new Error('OpenCode 2 host lane requires 2.0.22')"
+        run: bash scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh
 
-      - name: Build OpenCode plugin (v1 + v2 entries)
-        run: bun run --cwd packages/plugin build
+      - uses: ./.github/actions/restore-ci-dists
+        id: dists
 
       - name: Run host e2e suite (OpenCode 2 tests from mode manifest)
-        id: suite_manifest
         env:
           NODE_ENV: ""
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode2
-        run: |
-          cd packages/e2e-tests
-          set -o pipefail
-          files=$(bun scripts/validate-mode-manifest.ts --mode ts --harness opencode2 | tr '\n' ' ')
-          if [ -z "${files// /}" ]; then echo 'mode manifest selected no files'; exit 1; fi
-          echo "Running OpenCode 2 host tests from mode manifest: $files"
-          # shellcheck disable=SC2086 # The repository-controlled file list must expand into Bun arguments.
-          bun test --timeout 600000 $files
-
+        run: bash scripts/ci/e2e-host-opencode2-run-host-e2e-suite-opencode-2-tests-from-mode-manifest.sh "${{ matrix.shard }}"
       # These long-lived dual-host fixtures manipulate separate throwaway stores,
       # but run sequentially to avoid contending with one another's live hosts.
       - name: Run OC2 conversion and marker regressions
-        id: suite_conversion
-        # The manifest suite above is not a prerequisite of these fixtures (both
-        # drive the plugin build and GA host already prepared above), so its
-        # failure must not decide whether this lane reports at all.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 0 && steps.dists.outcome == 'success' }}
         env:
           NODE_ENV: ""
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode2
-        run: |
-          cd packages/e2e-tests
-          bun test --timeout 600000 tests/opencode2/store-generation-conversion.test.ts
-          bun test --timeout 600000 tests/opencode2/marker-s3-runtime.test.ts
-
-      # This job holds two suites, so a red one must still say what the other
-      # did; same reason and same shape as Check (plugin)'s table.
-      - name: Record suite outcomes
-        if: always()
-        env:
-          MANIFEST_OUTCOME: ${{ steps.suite_manifest.outcome }}
-          CONVERSION_OUTCOME: ${{ steps.suite_conversion.outcome }}
-        run: |
-          {
-            echo "### E2E (OpenCode 2.0.22, host behavior) - suite outcomes"
-            echo
-            echo "| step | outcome |"
-            echo "| --- | --- |"
-            echo "| Run host e2e suite (OpenCode 2 tests from mode manifest) | ${MANIFEST_OUTCOME:-did not run} |"
-            echo "| Run OC2 conversion and marker regressions | ${CONVERSION_OUTCOME:-did not run} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  e2e-host-omp:
-    name: E2E (Oh My Pi, host behavior)
+        run: bash scripts/ci/e2e-host-opencode2-run-oc2-conversion-and-marker-regressions.sh
+  e2e-host-opencode2-230-notifications:
+    name: E2E (OpenCode 2.3.0 background notifications)
     runs-on: ubuntu-latest
-    needs: [e2e-omp]
+    env:
+      MC_E2E_OPENCODE2_VERSION: 2.3.0
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - name: Install workspace deps
+        uses: ./.github/actions/install-workspace
+      - name: Install the selected exact host
+        run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "$MC_E2E_OPENCODE2_VERSION"
+      - name: Guard the root completion exception
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: opencode2
+        run: bash scripts/ci/e2e-host-opencode2-run-background-notification-guard.sh
+  e2e-host-omp:
+    name: E2E (Oh My Pi ${{ matrix.version }}, host behavior)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [18.2.6, 19.4.3]
+    env:
+      MC_E2E_OMP_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
-      # OMP runs the same Pi plugin through Pi's extension API; the harness
-      # resolves @oh-my-pi/pi-coding-agent (a workspace dev dependency) when
-      # MC_E2E_HOST=omp.
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
+      - name: Install the selected exact Oh My Pi host
+        run: bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"
       - name: Install opencode
-        run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-
-      - name: Build Pi plugin
-        run: bun run --cwd packages/pi-plugin build
-
-      - name: Build OpenCode plugin
-        run: bun run --cwd packages/plugin build
+        run: bash scripts/ci/e2e-host-omp-install-opencode.sh
+      - uses: ./.github/actions/restore-ci-dists
 
       - name: Run host e2e suite (OMP tests from mode manifest)
         env:
           NODE_ENV: ""
           MC_E2E_MODE: ts
           MC_E2E_HOST: omp
-        run: |
-          cd packages/e2e-tests
-          set -o pipefail
-          files=$(bun scripts/validate-mode-manifest.ts --mode ts --harness omp | tr '\n' ' ')
-          if [ -z "${files// /}" ]; then echo 'mode manifest selected no files'; exit 1; fi
-          echo "Running OMP host tests from mode manifest: $files"
-          # shellcheck disable=SC2086 # The repository-controlled file list must expand into Bun arguments.
-          bun test --timeout 600000 $files
-
-  rust-crates:
-    name: Rust (crates)
+        run: bash scripts/ci/e2e-host-omp-run-host-e2e-suite-omp-tests-from-mode-manifest.sh
+  rust-mc-module-integration:
+    name: Rust (mc-module integration)
     # mc-module integration tests build ck-subc from the locked source revision.
     # Published commons and subconscious crates resolve from this repository's
     # Cargo.lock, so there is no commons checkout or floating crate source here.
     #
-    # It exists because no other CI job runs cargo test; the hermetic build below
-    # compiles the crates only as part of producing its Rust test binaries, so an
-    # integration test under crates/*/tests could fail unobserved. It depends on the
-    # no other suite, so a Rust regression is reported even
-    # when an unrelated host suite is red.
+    # Keep daemon tests under libtest: its process-local build locks must not be
+    # multiplied by nextest's process-per-test execution model.
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      MC_TEST_SUBCONSCIOUS_SOURCE: ${{ github.workspace }}/.siblings/subconscious
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
 
@@ -748,12 +655,10 @@ jobs:
           components: clippy, rustfmt
 
       # The hostless-store integration test provisions context.db through the CLI.
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Install CLI dependencies
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - name: Resolve Cargo.lock crate pins
         id: cargo-pins
@@ -776,74 +681,178 @@ jobs:
           ref: ${{ steps.cargo-pins.outputs.subc_revision }}
           fetch-depth: 0
 
-      # These integration tests use ../subconscious to build ck-subc. Cargo now
-      # resolves commons crates from the registry/Git lock instead of ../commons.
-      - name: Link locked daemon source for integration tests
+      - uses: ./.github/actions/restore-ci-dists
+      - name: Build system-delivery fixture test binary
         shell: bash
-        run: |
-          set -euo pipefail
-          ln -sfn "$GITHUB_WORKSPACE/.siblings/subconscious" "$GITHUB_WORKSPACE/../subconscious"
-          test -f "$GITHUB_WORKSPACE/../subconscious/Cargo.lock"
+        run: bash scripts/ci/rust-mc-module-integration-build-system-delivery-fixture-test-binary.sh
+      - name: Run system-prompt-delivery integration test
+        run: bash scripts/ci/rust-mc-module-integration-run-system-prompt-delivery-integration-test.sh
+      - name: Test mc-module (integration, binary and doctest targets)
+        run: bash scripts/ci/rust-mc-module-integration-test-mc-module-integration-binary-and-doctest-targets.sh
+  rust-clippy:
+    name: Rust (clippy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (including integration targets)
+        run: bash scripts/ci/rust-clippy-clippy-including-integration-targets.sh
 
-      - name: Check Cargo path dependency boundaries
-        run: |
-          timeout 180s python3 scripts/check-cargo-path-dependencies.py
-          timeout 180s python3 scripts/check-cargo-path-dependencies.py --self-test
-
-      - name: Format check
-        id: format_check
-        run: cargo fmt --check
-
-      # --all-targets puts the integration tests under crates/*/tests through clippy
-      # too; a lib-only lint cannot see them.
-      - name: Clippy
-        id: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      # `cargo test -p mc-module` runs the lib unit tests AND every integration test
-      # target under crates/mc-module/tests, which is where cold_flip_adversarial and
-      # the other cross-crate behaviour proofs live. Naming the package (not --lib)
-      # is the whole point of this step.
-      - name: Test mc-module (lib + integration targets)
-        id: test_mc_module
-        # A format or clippy finding above must not stand in for the test result:
-        # both are quality gates over code `cargo test` builds for itself.
-        if: ${{ !cancelled() }}
-        run: cargo test -p mc-module
-
+  rust-workspace-crates:
+    name: Rust (remaining crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-bun
+      - name: Install workspace dependencies for migration-oracle tests
+        uses: ./.github/actions/install-workspace
+      - uses: ./.github/actions/restore-ci-dists
       - name: Test the remaining workspace crates
-        id: test_workspace
-        # One red crate package must not hide the other's verdict.
+        run: bash scripts/ci/rust-workspace-crates-test-the-remaining-workspace-crates.sh
+
+  rust-dashboard:
+    name: Rust (dashboard)
+    runs-on: ubuntu-latest
+    # Two APT sources, each with three 90s index attempts and three 420s download attempts, can precede the build.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/dashboard/src-tauri/target
+          key: ${{ runner.os }}-dashboard-cargo-${{ hashFiles('packages/dashboard/src-tauri/Cargo.lock') }}
+      # A slow Ubuntu mirror once exhausted three attempts while downloading dashboard packages.
+      - name: Prepare dashboard APT cache
+        id: dashboard-apt-cache
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --prepare-cache
+      - name: Restore dashboard APT archives
+        if: steps.dashboard-apt-cache.outputs.prefix != ''
+        uses: actions/cache/restore@v4
+        # A cache service failure only costs another package download.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-cache.outputs.prefix }}lookup
+          restore-keys: |
+            ${{ steps.dashboard-apt-cache.outputs.prefix }}
+            ${{ steps.dashboard-apt-cache.outputs.image }}
+            ${{ steps.dashboard-apt-cache.outputs.runner }}
+      - name: Install dashboard Linux dependencies
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh
+      - name: Derive dashboard APT cache save key
+        id: dashboard-apt-save
         if: ${{ !cancelled() }}
-        run: cargo test --workspace --exclude mc-module
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --save-cache-key
+      - name: Save dashboard APT archives
+        if: ${{ !cancelled() && steps.dashboard-apt-save.outputs.key != '' }}
+        uses: actions/cache/save@v4
+        # Keep packages that finished even if others failed; an upload error must not fail the job.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-save.outputs.key }}
+      # Backend tests create schema fixtures through the sibling TypeScript packages.
+      - name: Install dependencies
+        uses: ./.github/actions/install-workspace
+      - name: Test dashboard Rust backend
+        run: bash scripts/ci/rust-dashboard-test.sh
 
-      # Visible suite outcome, for the reason given in Check (plugin).
-      - name: Record suite outcomes
-        if: always()
+  rust-lib-archive:
+    name: Rust (mc-module lib archive)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.138
+      - name: Compile the complete lib once and prove inventory equality
+        run: bash scripts/ci/rust-lib-archive-compile-the-complete-lib-once-and-prove-inventory-equality.sh
+      - name: Publish CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-lib-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-rust-lib/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  rust-mc-module-lib:
+    name: Rust (mc-module lib ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    # The cap includes at most 45 minutes waiting plus the original execution allowance.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.138
+      - uses: ./.github/actions/wait-ci-artifact
+        id: archive
+        with:
+          artifact: rust-lib-${{ github.sha }}
+          producer: Rust (mc-module lib archive)
+          timeout-minutes: "45"
+      - name: Download lib archive (retry transient failures and verify digest)
         env:
-          FORMAT_OUTCOME: ${{ steps.format_check.outcome }}
-          CLIPPY_OUTCOME: ${{ steps.clippy.outcome }}
-          TEST_MC_MODULE_OUTCOME: ${{ steps.test_mc_module.outcome }}
-          TEST_WORKSPACE_OUTCOME: ${{ steps.test_workspace.outcome }}
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
+        run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-rust-lib
+      - name: Verify archive provenance
         run: |
-          {
-            echo "### Rust (crates) - suite outcomes"
-            echo
-            echo "| step | outcome |"
-            echo "| --- | --- |"
-            echo "| Format check | ${FORMAT_OUTCOME:-did not run} |"
-            echo "| Clippy | ${CLIPPY_OUTCOME:-did not run} |"
-            echo "| Test mc-module (lib + integration targets) | ${TEST_MC_MODULE_OUTCOME:-did not run} |"
-            echo "| Test the remaining workspace crates | ${TEST_WORKSPACE_OUTCOME:-did not run} |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ ! -f "ci-rust-lib/lib-${{ matrix.shard }}-names.txt" || ! -f ci-rust-lib/archive.tar.zst || ! -f ci-rust-lib/archive.sha256 || ! -f ci-rust-lib/commit.txt || ! -f ci-rust-lib/rustc.txt ]]; then
+            echo "::error::artifact not downloaded: missing Rust lib archive files for shard ${{ matrix.shard }}" >&2
+            exit 1
+          fi
+          test "$(cat ci-rust-lib/commit.txt)" = "$GITHUB_SHA"
+          sha256sum --check ci-rust-lib/archive.sha256
+          rustc -vV | diff - ci-rust-lib/rustc.txt
+      - name: Run lib partition
+        run: bash scripts/ci/rust-mc-module-lib-run-lib-partition.sh "${{ matrix.shard }}"
+      - name: Check every selected test executed
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/rust-mc-module-lib-check-every-selected-test-executed.sh "${{ matrix.shard }}"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
+        with:
+          name: rust-lib-results-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: error
 
-      # Enforces the property both suites rely on: unreachable while they carry
-      # `!cancelled()`, loud if a later edit re-gates one of them.
-      - name: A suite that did not run is not a pass
-        if: ${{ !cancelled() && (steps.test_mc_module.outcome == '' || steps.test_mc_module.outcome == 'skipped' || steps.test_workspace.outcome == '' || steps.test_workspace.outcome == 'skipped') }}
-        run: |
-          echo "::error::a cargo test step did not run in this job; 'failure' with no suite result must never read as 'the suite passed'"
-          exit 1
+  rust-crates:
+    name: Rust (crates)
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs: [preflight, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-workspace-crates, rust-dashboard]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - name: Require every Rust leg
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: bun packages/e2e-tests/scripts/check-ci-results.ts rust-crates
 
   e2e-rust-hermetic-build:
     name: E2E (Rust hermetic build)
@@ -858,9 +867,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
 
       - name: Resolve Cargo.lock crate pins
         id: cargo-pins
@@ -925,65 +932,138 @@ jobs:
           key: ${{ steps.cargo-cache-key.outputs.key }}
 
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - name: Build hermetic binary pair (including fault-injection variant)
         shell: bash
-        run: |
-          set -euo pipefail
-          target="$GITHUB_WORKSPACE/packages/e2e-tests/.cache/rust-e2e-cargo-target"
-          mkdir -p "$target/prebuilt"
-          CARGO_TARGET_DIR="$target" cargo build --release -p mc-module
-          cp "$target/release/ck-mc" "$target/prebuilt/ckdev-mc-e2e"
-          CARGO_TARGET_DIR="$target" cargo build --release -p mc-module --features drive-fault
-          cp "$target/release/ck-mc" "$target/prebuilt/ckdev-mc-e2e-drive-fault"
-          (cd "$GITHUB_WORKSPACE/.siblings/subconscious" && CARGO_TARGET_DIR="$target" cargo build --release -p subc-core --bins)
-          cp "$target/release/ck-subc" "$target/prebuilt/ckdev-subc"
-
-      - uses: actions/upload-artifact@v4
+        run: bash scripts/ci/e2e-rust-hermetic-build-build-hermetic-binary-pair-including-fault-injection-variant.sh
+      - name: Publish CI artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: rust-hermetic-binaries
-          path: packages/e2e-tests/.cache/rust-e2e-cargo-target/prebuilt/
+          name: rust-hermetic-binaries-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/rust-hermetic-binaries.tar.gz
+            ${{ runner.temp }}/rust-hermetic-binaries.sha256
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
   e2e-rust-hermetic:
-    name: E2E (Rust hermetic ${{ matrix.shard }}/4)
+    name: E2E (Rust hermetic ${{ matrix.shard }}/9)
     runs-on: ubuntu-latest
-    needs: [e2e-rust-hermetic-build]
-    timeout-minutes: 60
+    # Artifact waits allow 30 minutes of queue time beyond the producer timeout; tests retain their own timeouts.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8]
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
+      - uses: ./.github/actions/setup-bun
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@v4
-        with:
-          name: rust-hermetic-binaries
-          path: packages/e2e-tests/.cache/prebuilt
-      - name: Make downloaded binaries executable
-        run: chmod +x packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault packages/e2e-tests/.cache/prebuilt/ckdev-subc
+        uses: ./.github/actions/install-workspace
+      - name: Verify pinned OpenCode 2 default
+        # The Rust manifest also includes OC2 cases, which need a real OpenCode 2 host
+        # at the default general-availability release.
+        # Verify cached lifecycle output or install the same exact host as the matrix lane.
+        run: bash scripts/ci/prepare-default-opencode2.sh
       - name: Install pinned OpenCode
+        run: bash scripts/ci/e2e-rust-hermetic-install-pinned-opencode.sh
+      - uses: ./.github/actions/restore-ci-dists
+      - uses: ./.github/actions/wait-ci-artifact
+        id: binaries
+        with:
+          artifact: rust-hermetic-binaries-${{ github.sha }}
+          producer: E2E (Rust hermetic build)
+          timeout-minutes: "120"
+      - name: Download hermetic binaries (retry transient failures and verify digest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.binaries.outputs.artifact-id }}
+        run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path "$RUNNER_TEMP/hermetic-artifact"
+      - name: Restore executable and auxiliary binaries
         run: |
-          OPENCODE_VERSION=1.18.32 bash tests/docker/install-opencode.sh
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-      - name: Build host plugins
-        run: |
-          bun run --cwd packages/plugin build
-          bun run --cwd packages/pi-plugin build
+          if [[ ! -f "$RUNNER_TEMP/hermetic-artifact/rust-hermetic-binaries.tar.gz" || ! -f "$RUNNER_TEMP/hermetic-artifact/rust-hermetic-binaries.sha256" ]]; then
+            echo "::error::artifact not downloaded: missing hermetic binaries archive or checksum" >&2
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/hermetic-artifact" && sha256sum --check rust-hermetic-binaries.sha256)
+          mkdir -p packages/e2e-tests/.cache/prebuilt
+          tar -xzf "$RUNNER_TEMP/hermetic-artifact/rust-hermetic-binaries.tar.gz" -C packages/e2e-tests/.cache/prebuilt
+          test "$(cat packages/e2e-tests/.cache/prebuilt/commit.txt)" = "$GITHUB_SHA"
+          for binary in ckdev-mc-e2e ckdev-mc-e2e-drive-fault ckdev-subc; do
+            test -x "packages/e2e-tests/.cache/prebuilt/$binary"
+          done
       - name: Run manifest shard
         env:
-          MC_E2E_SHARD: ${{ matrix.shard }}/4
+          MC_E2E_SHARD: ${{ matrix.shard }}/9
           MC_E2E_CK_MC_PREBUILT_BIN: ${{ github.workspace }}/packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e
           MC_E2E_CK_MC_DRIVE_FAULT_BIN: ${{ github.workspace }}/packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault
           MC_E2E_CK_SUBC_BIN: ${{ github.workspace }}/packages/e2e-tests/.cache/prebuilt/ckdev-subc
-        run: scripts/run-rust-hermetic-e2e.sh
+        run: bash scripts/ci/e2e-rust-hermetic-run-manifest-shard.sh
+
+  rust-raw-replay-review:
+    name: Rust (raw replay review)
+    runs-on: ubuntu-latest
+    needs: [e2e-rust-hermetic-build]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-bun
+      - name: Install workspace dependencies
+        uses: ./.github/actions/install-workspace
+      - uses: ./.github/actions/wait-ci-artifact
+        id: binaries
+        with:
+          artifact: rust-hermetic-binaries-${{ github.sha }}
+          producer: E2E (Rust hermetic build)
+          timeout-minutes: "120"
+      - name: Download hermetic binaries (retry transient failures and verify digest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.binaries.outputs.artifact-id }}
+        run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path "$RUNNER_TEMP/raw-replay-download"
+      - name: Restore staged native driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/raw-replay-download/rust-hermetic-binaries.tar.gz" || ! -f "$RUNNER_TEMP/raw-replay-download/rust-hermetic-binaries.sha256" ]]; then
+            echo "::error::artifact not downloaded: missing raw replay binaries archive or checksum" >&2
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/raw-replay-download" && sha256sum --check rust-hermetic-binaries.sha256)
+          mkdir -p "$RUNNER_TEMP/raw-replay-artifact"
+          tar -xzf "$RUNNER_TEMP/raw-replay-download/rust-hermetic-binaries.tar.gz" -C "$RUNNER_TEMP/raw-replay-artifact"
+          test "$(cat "$RUNNER_TEMP/raw-replay-artifact/commit.txt")" = "$GITHUB_SHA"
+          test -x "$RUNNER_TEMP/raw-replay-artifact/rust-raw-replay-probe"
+      - name: Fetch pinned master baseline
+        shell: bash
+        run: bash scripts/ci/rust-raw-replay-review-fetch-pinned-master-baseline.sh
+      - name: Run staged raw replay witnesses
+        env:
+          MC_RAW_REPLAY_REQUIRED: "1"
+          MC_RAW_REPLAY_BASELINE_RELEASE: "1"
+          MC_REVIEW_ASSERT_LIVENESS: "1"
+          MC_RAW_REPLAY_PROBE: ${{ runner.temp }}/raw-replay-artifact/rust-raw-replay-probe
+          MC_RAW_REPLAY_BASELINE_ARCHIVE: ${{ runner.temp }}/rust-raw-replay-baseline.tar
+        run: bash scripts/ci/rust-raw-replay-review-run-staged-raw-replay-witnesses.sh
+  ci-summary:
+    name: CI (required)
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs: [preflight, check-docs-layout, check-plugin, check-pi-plugin, check-plugin-compat, unit-plugin, unit-pi-plugin, slow-unit, check-dashboard, e2e-opencode, e2e-opencode2, e2e-pi, e2e-omp, e2e-host-opencode, e2e-host-opencode2, e2e-host-opencode2-230-notifications, e2e-host-pi, e2e-host-omp, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-workspace-crates, rust-dashboard, rust-crates, e2e-rust-hermetic-build, e2e-rust-hermetic, rust-raw-replay-review]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+      - name: Require every CI leg
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: bun packages/e2e-tests/scripts/check-ci-results.ts ci-summary

@@ -211,7 +211,7 @@ export function executeStatus(
             `- ${formatCacheTtlDisplay(ttlDisplay)}`,
             `- Last response: ${meta.lastResponseTime > 0 ? `${Math.round(elapsed / 1000)}s ago` : "never"}`,
             `- Remaining: ${cacheExpired ? "expired" : ttlMs === Number.POSITIVE_INFINITY ? "never (MC never assumes expiry — external cache-keep)" : `${Math.round(remainingMs / 1000)}s`}`,
-            `- Queue will auto-execute: ${cacheExpired ? "yes (cache expired)" : ttlMs === Number.POSITIVE_INFINITY ? `when context >= ${executeThresholdPercentage}%` : `when TTL expires or context >= ${executeThresholdPercentage}%`}`,
+            `- Queue will auto-execute: when context >= ${executeThresholdPercentage}%`,
             "",
             "### Execute Threshold",
             `- Execute threshold: ${formatExecuteThreshold(thresholdDetail, displayContextLimit)}`,
@@ -341,12 +341,16 @@ export function executeStatus(
         const rebaseNotice = readCoordinateRebaseNotice(db, sessionId);
         const rebaseNoticeLine = rebaseNotice ? formatCoordinateRebaseNotice(rebaseNotice) : null;
         if (rebaseNotice && rebaseNoticeLine) {
-            lines.push(
-                "",
-                "### Store Conversion",
-                `- The host changed how it stores this conversation (${rebaseNotice.previousGeneration ?? "unrecorded"} → ${rebaseNotice.generation}); saved positions were re-derived from message ids.`,
-                `- ${rebaseNoticeLine}.`,
-            );
+            if (rebaseNotice.inheritedGaps !== undefined) {
+                lines.push("", "### Saved History Recovery", `- ${rebaseNoticeLine}.`);
+            } else {
+                lines.push(
+                    "",
+                    "### Store Conversion",
+                    `- The host changed how it stores this conversation (${rebaseNotice.previousGeneration ?? "unrecorded"} → ${rebaseNotice.generation}); saved positions were re-derived from message ids.`,
+                    `- ${rebaseNoticeLine}.`,
+                );
+            }
         }
 
         lines.push(

@@ -1,12 +1,17 @@
 /// <reference types="bun-types" />
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
 import { BOOT_QUIET_MS, setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
-import { getDirtyIndexFloor } from "./message-index";
+import {
+    getDirtyIndexFloor,
+    getLastIndexedOrdinal,
+    indexMessagesAfterOrdinal,
+} from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
     clearSessionTracking,
@@ -67,26 +72,28 @@ function pagedReader(
     });
 }
 
-async function waitForCondition(condition: () => boolean, ceilingMs = 10_000): Promise<void> {
-    const start = Date.now();
-    while (!condition()) {
-        if (Date.now() - start > ceilingMs) {
-            throw new Error("waitForCondition ceiling exceeded");
-        }
-        await wait(10);
-    }
-}
+const watchdogTime = Date.now.bind(Date);
+const watchdogTimeout = setTimeout;
 
-function wait(ms = 0): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
+async function waitUntil(predicate: () => boolean): Promise<void> {
+    const deadline = watchdogTime() + 10_000;
     while (!predicate()) {
-        if (Date.now() >= deadline) throw new Error("timed out waiting for async message indexing");
-        await wait(10);
+        if (watchdogTime() >= deadline) throw new Error(`message index did not reach ${predicate}`);
+        await new Promise<void>((resolve) => watchdogTimeout(resolve, 10));
     }
+}
+
+const waitForCondition = waitUntil;
+const queueIsEmpty = () => getMessageIndexQueueHeapStats().queueLength === 0;
+
+/** Hold just the named timer lane; other queues still deliver their real events. */
+function holdTimeouts(delayMs: number, onSchedule: (fire: () => void) => void) {
+    const schedule = setTimeout;
+    return spyOn(globalThis, "setTimeout").mockImplementation(((fn, delay, ...args) => {
+        if (delay !== delayMs) return schedule(fn, delay, ...args);
+        onSchedule(() => fn(...args));
+        return { unref() {} };
+    }) as typeof setTimeout);
 }
 
 function countRows(db: Database, sessionId: string): number {
@@ -130,6 +137,35 @@ describe("message-index-async", () => {
         __resetMessageIndexAsyncForTests();
     });
 
+    it("retries a legacy busy write through the scheduler outside the session lock", async () => {
+        const exec = db.exec.bind(db);
+        let starts = 0;
+        let retry: (() => void) | undefined;
+        let attemptedInsideLock = false;
+        const clock = holdTimeouts(1000, (fire) => {
+            attemptedInsideLock = getMessageIndexQueueHeapStats().activeSessionLocks > 0;
+            retry = fire;
+        });
+        try {
+            db.exec = ((sql) => {
+                if (sql === "BEGIN IMMEDIATE" && ++starts === 1)
+                    throw new Error("database is locked");
+                return exec(sql);
+            }) as typeof db.exec;
+            scheduleReconciliation(db, "legacy", () => [message("m-1", 1, "alpha")]);
+            await waitUntil(() => retry !== undefined || starts === 2);
+            expect(retry).toBeDefined();
+            expect(attemptedInsideLock).toBe(false);
+            retry?.();
+            await waitUntil(queueIsEmpty);
+            expect(starts).toBe(2);
+            expect(getLastIndexedOrdinal(db, "legacy")).toBe(1);
+        } finally {
+            clock.mockRestore();
+            db.exec = exec;
+        }
+    });
+
     it("dedupes concurrent reconciliation schedules for one session", async () => {
         const messages = [message("m-1", 1, "alpha")];
         let reads = 0;
@@ -156,29 +192,42 @@ describe("message-index-async", () => {
 
     it("does not double-insert when incremental indexing overlaps reconciliation", async () => {
         const messages = [message("m-1", 1, "alpha overlap")];
-        scheduleReconciliation(db, "ses-overlap", () => messages);
-        scheduleIncrementalIndex(db, "ses-overlap", "m-1", () => messages[0] ?? null);
-
-        await waitForCondition(() => countMessageRows(db, "ses-overlap", "m-1") >= 1);
-        // Settle briefly so a late double-insert would still be caught before the
-        // uniqueness assertion (the defect direction is MORE rows, not fewer).
-        await wait(40);
-
+        const preparing = Promise.withResolvers<void>();
+        const prepared = Promise.withResolvers<boolean>();
+        const source = Object.assign(() => messages[0] ?? null, {
+            prepare: () => {
+                preparing.resolve();
+                return prepared.promise;
+            },
+        });
+        scheduleIncrementalIndex(db, "ses-overlap", "m-1", source);
+        await preparing.promise;
+        try {
+            scheduleReconciliation(db, "ses-overlap", () => messages);
+            await waitUntil(() => isSessionReconciled("ses-overlap"));
+        } finally {
+            prepared.resolve(true);
+        }
+        await waitUntil(queueIsEmpty);
         expect(countMessageRows(db, "ses-overlap", "m-1")).toBe(1);
     });
 
     it("replays the same source revision without replacing its FTS row", async () => {
         const converted = message("m-direct", 1, "direct source", 1);
         scheduleIncrementalIndex(db, "ses-watermark", converted.id, converted);
-        await wait(140);
+        await waitUntil(() => countMessageRows(db, "ses-watermark", converted.id) === 1);
         const before = db
             .prepare(
                 "SELECT rowid FROM message_history_fts WHERE session_id = ? AND message_id = ?",
             )
             .get("ses-watermark", converted.id) as { rowid: number };
+        // Keep a higher FTS rowid occupied, so delete/reinsert cannot reuse the
+        // replayed message's rowid and look like an untouched document.
+        scheduleReconciliation(db, "ses-other", () => [message("m-other", 1, "other bytes")]);
+        await waitUntil(() => isSessionReconciled("ses-other"));
 
         scheduleIncrementalIndex(db, "ses-watermark", converted.id, () => converted);
-        await wait(140);
+        await waitUntil(queueIsEmpty);
 
         const after = db
             .prepare(
@@ -192,11 +241,11 @@ describe("message-index-async", () => {
     it("re-indexes a terminal same-ID edit", async () => {
         const original = message("m-edit", 1, "original searchable bytes", 1);
         scheduleReconciliation(db, "ses-edit", () => [original]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-edit"));
 
         const edited = message("m-edit", 1, "replacement searchable bytes", 2);
         scheduleIncrementalIndex(db, "ses-edit", edited.id, edited);
-        await wait(140);
+        await waitUntil(() => searchMessageIds(db, "ses-edit", "replacement").length === 1);
 
         expect(searchMessageIds(db, "ses-edit", "original")).toEqual([]);
         expect(searchMessageIds(db, "ses-edit", "replacement")).toEqual(["m-edit"]);
@@ -206,11 +255,11 @@ describe("message-index-async", () => {
     it("deletes the indexed row when a same-ID message is redacted to empty", async () => {
         const original = message("m-redact", 1, "secret redaction target", 1);
         scheduleReconciliation(db, "ses-redact", () => [original]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-redact"));
 
         const redacted = message("m-redact", 1, "", 2);
         scheduleIncrementalIndex(db, "ses-redact", redacted.id, redacted);
-        await wait(140);
+        await waitUntil(() => countMessageRows(db, "ses-redact", "m-redact") === 0);
 
         expect(searchMessageIds(db, "ses-redact", "secret")).toEqual([]);
         expect(countMessageRows(db, "ses-redact", "m-redact")).toBe(0);
@@ -276,48 +325,43 @@ describe("message-index-async", () => {
         expect(isSessionReconciled("ses-hole")).toBe(true);
 
         scheduleIncrementalIndex(db, "ses-hole", "m-2", () => fullHistory[1] ?? null);
-        await wait(140);
+        await waitUntil(() => getDirtyIndexFloor(db, "ses-hole") === 2);
         expect(countMessageRows(db, "ses-hole", "m-2")).toBe(0);
         expect(getDirtyIndexFloor(db, "ses-hole")).toBe(2);
         expect(isSessionReconciled("ses-hole")).toBe(false);
 
         failMessageId = null;
         scheduleIncrementalIndex(db, "ses-hole", "m-3", () => fullHistory[2] ?? null);
-        await wait(140);
+        await waitUntil(queueIsEmpty);
         expect(countMessageRows(db, "ses-hole", "m-3")).toBe(0);
 
         scheduleReconciliation(db, "ses-hole", () => fullHistory);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-hole"));
 
         expect(searchMessageIds(db, "ses-hole", "beta")).toEqual(["m-2"]);
         expect(countMessageRows(db, "ses-hole", "m-3")).toBe(1);
         expect(isSessionReconciled("ses-hole")).toBe(true);
     });
 
-    it("yields to a timer between bounded reconciliation pages", async () => {
+    it("yields a loop turn between bounded reconciliation pages", async () => {
         const messages = Array.from({ length: 201 }, (_, index) =>
             message(`m-${index + 1}`, index + 1, `message ${index + 1}`),
         );
-        // The product yields between pages with setImmediate, and a zero-delay timer
-        // armed during page 1 is not guaranteed to run before page 2 (immediates run
-        // ahead of timers whose 1ms has not elapsed). Record the page each callback
-        // observed at fire time and assert the timer ran before the LAST page: that is
-        // the yield property, and it does not depend on immediate-vs-timer ordering.
-        // An assertion inside the reader would abort reconciliation and surface as
-        // an unrelated timeout, so the check happens after the run.
-        let timerPage: number | null = null;
+        // The peer immediate queued from page one runs before the indexer resumes for page two.
+        // A zero-delay timer might not be due until after all three pages, so it cannot witness the yield.
+        let peerPage: number | null = null;
         let observedBufferBytes = 0;
         let observedBufferMessages = 0;
         let pageCount = 0;
         const reader = pagedReader(messages, () => {
             pageCount += 1;
             if (pageCount === 1) {
-                setTimeout(() => {
-                    timerPage = pageCount;
+                setImmediate(() => {
+                    peerPage = pageCount;
                     const stats = getMessageIndexQueueHeapStats();
                     observedBufferBytes = stats.activeBufferBytes;
                     observedBufferMessages = stats.activeBufferMessages;
-                }, 0);
+                });
             }
         });
 
@@ -325,8 +369,7 @@ describe("message-index-async", () => {
         await waitUntil(() => isSessionReconciled("ses-pages"));
 
         expect(pageCount).toBe(3);
-        expect(timerPage).not.toBeNull();
-        expect(timerPage as number).toBeLessThan(3);
+        expect(peerPage).toBe(1);
         expect(observedBufferBytes).toBeGreaterThan(0);
         expect(observedBufferMessages).toBeGreaterThan(0);
         expect(observedBufferMessages).toBeLessThanOrEqual(100);
@@ -391,11 +434,16 @@ describe("message-index-async", () => {
     it("clears and rebuilds after a removed message", async () => {
         const first = [message("m-1", 1, "old"), message("m-2", 2, "keep")];
         scheduleReconciliation(db, "ses-clear", () => first);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-clear"));
 
         const rebuilt = [message("m-2", 1, "keep")];
         scheduleClearAndReindex(db, "ses-clear", () => rebuilt);
-        await wait(20);
+        await waitUntil(
+            () =>
+                countMessageRows(db, "ses-clear", "m-1") === 0 &&
+                countMessageRows(db, "ses-clear", "m-2") === 1 &&
+                isSessionReconciled("ses-clear"),
+        );
 
         expect(countMessageRows(db, "ses-clear", "m-1")).toBe(0);
         expect(countMessageRows(db, "ses-clear", "m-2")).toBe(1);
@@ -425,6 +473,34 @@ describe("message-index-async", () => {
         await waitForCondition(() => isSessionReconciled("burst"));
         expect(clears).toBe(1);
         expect(countMessageRows(db, "burst", "survivor")).toBe(1);
+    });
+
+    it("does not restart an obsolete incremental prepare retry after a rebuild", async () => {
+        const scheduled = Promise.withResolvers<() => void>();
+        const retry = holdTimeouts(60_000, scheduled.resolve);
+        const sessionId = "prepare-retry-branch";
+        let prepares = 0;
+        const old = message("abandoned", 2, "abandoned retry bytes");
+        const source = Object.assign(() => old, {
+            prepare: async () => ++prepares > 1,
+        });
+        try {
+            scheduleIncrementalIndex(db, sessionId, old.id, source);
+            const fireRetry = await scheduled.promise;
+            expect(prepares).toBe(1);
+            scheduleClearAndReindex(db, sessionId, () => [
+                message("keep", 1, "legitimate archive"),
+                message("replacement", 2, "active branch"),
+            ]);
+            await waitUntil(() => isSessionReconciled(sessionId));
+            fireRetry();
+            await waitUntil(queueIsEmpty);
+            expect(prepares).toBe(1);
+            expect(countMessageRows(db, sessionId, "abandoned")).toBe(0);
+            expect(countMessageRows(db, sessionId, "replacement")).toBe(1);
+        } finally {
+            retry.mockRestore();
+        }
     });
 
     it("rebuilds again when a removal lands during paged reconciliation", async () => {
@@ -457,11 +533,24 @@ describe("message-index-async", () => {
             reads++;
             return surviving;
         };
-        setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS + 20);
-
-        scheduleReconciliation(db, sessionId, readSurviving);
-        scheduleClearAndReindex(db, sessionId, readSurviving);
-        expect(isSessionReconciled(sessionId)).toBe(false);
+        let clock = Date.now();
+        const time = spyOn(Date, "now").mockImplementation(() => clock);
+        const queued: (() => void)[] = [];
+        const quiet = holdTimeouts(BOOT_QUIET_MS, (fire) => queued.push(fire));
+        try {
+            setBootQuietPeriodForTests(clock);
+            scheduleReconciliation(db, sessionId, readSurviving);
+            scheduleClearAndReindex(db, sessionId, readSurviving);
+            expect(queued).toHaveLength(2);
+            expect(reads).toBe(0);
+            expect(isSessionReconciled(sessionId)).toBe(false);
+            clock += BOOT_QUIET_MS;
+            for (const fire of queued) fire();
+            await waitUntil(queueIsEmpty);
+        } finally {
+            quiet.mockRestore();
+            time.mockRestore();
+        }
 
         // Wait for the observable outcome, not a scheduling order. Both queued
         // callbacks fire after the same boot-quiet deadline and may run in
@@ -475,12 +564,6 @@ describe("message-index-async", () => {
         // (legal) interleave timed out with a perfectly correct index. The
         // contract is the end state: the survivor row is indexed and the
         // session is re-marked reconciled.
-        await waitUntil(
-            () =>
-                isSessionReconciled(sessionId) &&
-                countMessageRows(db, sessionId, "m-survivor") === 1,
-        );
-
         expect(reads).toBeGreaterThanOrEqual(1);
         expect(reads).toBeLessThanOrEqual(2);
         expect(countMessageRows(db, sessionId, "m-survivor")).toBe(1);
@@ -488,13 +571,14 @@ describe("message-index-async", () => {
     });
 
     it("catches indexing errors without propagating", async () => {
-        expect(() =>
-            scheduleReconciliation(db, "ses-error", () => {
-                throw new Error("boom");
-            }),
-        ).not.toThrow();
-
-        await wait(20);
+        let entered = false;
+        const reader = () => {
+            entered = true;
+            throw new Error("boom");
+        };
+        expect(() => scheduleReconciliation(db, "ses-error", reader)).not.toThrow();
+        await waitUntil(queueIsEmpty);
+        expect(entered).toBe(true);
         expect(isSessionReconciled("ses-error")).toBe(false);
     });
 
@@ -506,5 +590,153 @@ describe("message-index-async", () => {
         clearSessionTracking("ses-track");
 
         expect(isSessionReconciled("ses-track")).toBe(false);
+    });
+
+    it("backfills a stalled durable prefix from its watermark in bounded pages", async () => {
+        const messages = Array.from({ length: 305 }, (_, i) => ({
+            ...message(`m-${i + 1}`, i + 1, `backfill ${i + 1}`),
+            createdAt: i,
+        }));
+        indexMessagesAfterOrdinal(db, "stalled", messages.slice(0, 2), 0, 2);
+        const pages: number[] = [];
+        const reader = Object.assign(
+            pagedReader(messages, (after) => pages.push(after)),
+            {
+                getRevision: () => 305,
+            },
+        );
+        scheduleReconciliation(db, "stalled", reader);
+        await waitUntil(() => getLastIndexedOrdinal(db, "stalled") === 305);
+        expect(pages).toEqual([2, 102, 202, 302]);
+        expect(searchMessageIds(db, "stalled", '"backfill 305"')).toEqual(["m-305"]);
+    });
+
+    it("catches appends that arrive while a revision-aware reconciliation is queued", async () => {
+        const messages = [message("first", 1, "first bytes")];
+        let appended = false;
+        const reader = Object.assign(
+            pagedReader(messages, () => {
+                if (!appended) {
+                    appended = true;
+                    messages.push(message("second", 2, "second bytes"));
+                    scheduleReconciliation(db, "coalesced-append", reader);
+                }
+            }),
+            { getRevision: () => messages.length },
+        );
+        scheduleReconciliation(db, "coalesced-append", reader);
+        await waitUntil(() => getLastIndexedOrdinal(db, "coalesced-append") === 2);
+        expect(searchMessageIds(db, "coalesced-append", "second")).toEqual(["second"]);
+    });
+
+    it("does not spin on a gap after an earlier successful snapshot", async () => {
+        let count = 1;
+        let pages = 0;
+        const reader = {
+            getRevision: () => count,
+            getCount: () => count,
+            readPage: () => {
+                pages++;
+                return count === 1 ? [{ ...message("first", 1, "first bytes"), createdAt: 1 }] : [];
+            },
+        };
+        scheduleReconciliation(db, "cached-gap", reader);
+        await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
+        expect(getLastIndexedOrdinal(db, "cached-gap")).toBe(1);
+        count = 2;
+        pages = 0;
+        scheduleReconciliation(db, "cached-gap", reader);
+        await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
+        expect(getLastIndexedOrdinal(db, "cached-gap")).toBe(1);
+        expect(pages).toBe(1);
+    });
+
+    it("limits distinct reconciliation stalls and clears the limit with session tracking", async () => {
+        const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        const session = "moving-gap";
+        const stalls = () =>
+            diagnostic.mock.calls.filter(
+                ([id, line]) =>
+                    id === session && line.startsWith("message FTS reconciliation stalled:"),
+            );
+        let count = 1;
+        let pages = 0;
+        const reader = {
+            getRevision: () => count,
+            getCount: () => count,
+            readPage: (_sessionId: string, after: number) => {
+                pages++;
+                return Array.from({ length: count - 1 - after }, (_, index) =>
+                    message(`m-${after + index + 1}`, after + index + 1, "indexed text"),
+                );
+            },
+        };
+        const run = async () => {
+            const before = pages;
+            scheduleReconciliation(db, session, reader);
+            await waitUntil(() => pages > before && queueIsEmpty());
+        };
+        try {
+            await run();
+            await run();
+            expect(stalls()).toHaveLength(1);
+            for (count = 2; count <= 16; count++) await run();
+            expect(getLastIndexedOrdinal(db, session)).toBe(15);
+            expect(stalls()).toHaveLength(8);
+            clearSessionTracking(session);
+            await run();
+            expect(stalls()).toHaveLength(9);
+        } finally {
+            diagnostic.mockRestore();
+        }
+    });
+
+    it.each([
+        "reader error",
+        "revision error",
+        "count error",
+        "gap",
+    ])("logs a reconciliation %s once per session and retries", async (failure) => {
+        const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        let broken = true;
+        const reader = {
+            getRevision: () => {
+                if (broken && failure === "revision error")
+                    throw new Error("host sequence unavailable");
+                return 1;
+            },
+            getCount: () => 1,
+            getCountAfterRevision: () => {
+                if (broken && failure === "count error") throw new Error("host count unavailable");
+                return 1;
+            },
+            readPage: () => {
+                if (!broken) return [message("recovered", 1, "recovered bytes")];
+                if (failure === "reader error") throw new Error("host reader unavailable");
+                return [];
+            },
+        };
+        try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                scheduleReconciliation(db, "stalled-log", reader);
+                await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
+            }
+            expect(diagnostic).toHaveBeenCalledTimes(1);
+            expect(diagnostic.mock.calls[0]?.[1]).toContain(
+                {
+                    "reader error": "host reader unavailable",
+                    "revision error": "host sequence unavailable",
+                    "count error": "host count unavailable",
+                    gap: "gap after ordinal 0 (store count 1)",
+                }[failure],
+            );
+            broken = false;
+            scheduleReconciliation(db, "stalled-log", reader);
+            await waitUntil(() => getLastIndexedOrdinal(db, "stalled-log") === 1);
+            expect(diagnostic).toHaveBeenCalledTimes(1);
+            expect(searchMessageIds(db, "stalled-log", "recovered")).toEqual(["recovered"]);
+        } finally {
+            diagnostic.mockRestore();
+        }
     });
 });

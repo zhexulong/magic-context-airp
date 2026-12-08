@@ -2,6 +2,7 @@ import { clearEmergencyRecovery } from "../../features/magic-context/storage-met
 import type { PluginContext } from "../../plugin/types";
 import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
+import { pausedRecompReason } from "../../shared/recomp-outcome";
 import type { Database } from "../../shared/sqlite";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
 import { executeContextRecomp, type PartialRecompRange } from "./compartment-runner";
@@ -34,7 +35,7 @@ function resolveLiveModelKey(
  * differently depending on which surface started it.
  *
  * `runManagedRecomp` gives EVERY caller the full set: fallback resilience
- * (config chain + live-session-model last resort), live progress (sidebar /
+ * (only the configured chain, or the session model when unconfigured), live progress (sidebar /
  * status), and consistent terminal-state + messaging.
  */
 
@@ -59,15 +60,17 @@ export interface ManagedRecompContext {
     historianModel?: ModelInput;
     historianContextLimit?: number;
     historianMaxOutputTokens?: number;
-    /** Resolved historian fallback chain (config `fallback_models` → builtin). */
+    /** Resolved explicit historian `fallback_models`, in declaration order. */
     fallbackModels: readonly ModelInput[];
     language?: string;
-    /** Pre-resolved last-resort model key (the live session model). When omitted,
+    /** Live session model key, eligible only without a configured historian primary. When omitted,
      *  the orchestrator resolves it from `liveModelBySession`. The hook path passes
      *  this explicitly so it can include its OpenCode-DB fallback (the live map can
      *  be empty when `/ctx-recomp` runs before the first transform pass). */
     fallbackModelId?: string;
     userMemoriesEnabled: boolean;
+    /** False when the dreamer is not runnable; wrapup's historian then skips user observations. */
+    userObservationsRequested?: boolean;
     /** Two-pass historian (editor cleanup) — config `historian.two_pass`. */
     historianTwoPass?: boolean;
     historianExpandTools?: Record<string, string | false>;
@@ -76,15 +79,13 @@ export interface ManagedRecompContext {
 }
 
 /** The runner's outcome messages are headed "## Magic Recomp — <Status>".
- *  Failed/Skipped wrote nothing. */
+ *  Failed, Skipped and Paused did not publish a rebuild. */
 export function isRecompFailure(message: string): boolean {
-    return /—\s*(Failed|Skipped)/.test(message);
+    return /—\s*(Failed|Skipped|Paused)/.test(message);
 }
 
-/** A SKIP (vs a true failure): the run no-op'd because the compartment-state
- *  lease was busy (incremental historian comparting the tail, or another process
- *  mutating state). Transient — retrying in a moment succeeds. Matches the
- *  "— Skipped" heading AND the suffix-less lease/already-running no-op text. */
+/** A skip is a neutral no-op: history is not eligible yet, the lease is busy,
+ *  or a run is already active. Match the heading and older heading-less statuses. */
 export function isRecompSkip(message: string): boolean {
     return /—\s*Skipped|already mutating compartment state|already running/i.test(message);
 }
@@ -201,7 +202,7 @@ export function buildRecompDeps(
         autoPromote: ctx.autoPromote,
         // Fallback resilience (was missing on the RPC dialog paths):
         //  - fallbackModels: configured chain (e.g. anthropic/claude-sonnet-4-6)
-        //  - fallbackModelId: the live session model as a last-ditch retry
+        //  - fallbackModelId: the live session model, only for an unconfigured historian
         model: ctx.historianModel,
         historianContextLimit: ctx.historianContextLimit,
         historianMaxOutputTokens: ctx.historianMaxOutputTokens,
@@ -215,7 +216,11 @@ export function buildRecompDeps(
         getNotificationParams: () => ctx.getNotificationParams(sessionId),
         onCompartmentStatePublished: (sid: string) => {
             ctx.liveSessionState.historyRefreshSessions.add(sid);
-            ctx.liveSessionState.pendingMaterializationSessions.add(sid);
+            requestPendingMaterialization(
+                ctx.liveSessionState.pendingMaterializationSessions,
+                sid,
+                "recomp",
+            );
         },
         // Plan v6: recomp is explicit (applies the marker directly) so this is a
         // no-op for recomp, but the runner type is shared and the callback is
@@ -275,7 +280,7 @@ export async function runManagedRecomp(
             ctx.liveSessionState,
             sessionId,
             terminalPhase,
-            extractRecompReason(message),
+            pausedRecompReason(message) === null ? extractRecompReason(message) : message,
         );
         return message;
     } catch (error) {
@@ -289,3 +294,5 @@ export async function runManagedRecomp(
         return `## Magic Recomp — Failed\n\n${failure}`;
     }
 }
+
+import { requestPendingMaterialization } from "./pending-materialization";

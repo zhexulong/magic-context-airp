@@ -1,13 +1,23 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, test } from "bun:test";
+import { userInfo } from "node:os";
 
 import {
     hasShareabilitySensitiveText,
     isSecretKey,
     redactSecretText,
     sanitizeConfigValue,
+    sanitizePathString,
 } from "./redaction";
+
+test("redacts the login at word boundaries but preserves it inside words", () => {
+    const { username } = userInfo();
+    const insideWord = `pre${username}suffix`;
+    expect(
+        sanitizePathString(`${insideWord} ${username} ${username}- ${username}. ${username}@`),
+    ).toBe(`${insideWord} <USER> <USER>- <USER>. <USER>@`);
+});
 
 describe("redactSecretText — token counts and scalar diagnostics stay visible", () => {
     test("keeps numeric/boolean values whose key merely contains a secret word", () => {
@@ -47,14 +57,7 @@ describe("redactSecretText — token counts and scalar diagnostics stay visible"
 
 describe("hasShareabilitySensitiveText", () => {
     test("safe project facts are shareable", () => {
-        expect(
-            hasShareabilitySensitiveText(
-                "The historian runs as a hidden subagent and never busts the prompt cache.",
-            ),
-        ).toBe(false);
-        expect(
-            hasShareabilitySensitiveText("Migration v45 adds the retrospective watermark column."),
-        ).toBe(false);
+        expect(hasShareabilitySensitiveText(`pre${userInfo().username}suffix`)).toBe(false);
     });
 
     test("flags inline key:value / key=value secrets the keyed redactor misses in prose", () => {
@@ -130,5 +133,21 @@ describe("redaction gaps: unambiguous secret key names and header/URL credential
         const apiKey = redactSecretText("x-api-key: live_9f8e7d6c5b4a3");
         expect(apiKey).not.toContain("live_9f8e7d6c5b4a3");
         expect(apiKey).toContain("x-api-key");
+    });
+});
+
+describe("public diagnostic credential shapes", () => {
+    test("redacts unquoted colon credentials without removing scalar diagnostics", () => {
+        expect(redactSecretText("password: colonSecret700 token: anotherSecret700")).toBe(
+            "password: <REDACTED:credential> token: <REDACTED:credential>",
+        );
+        expect(redactSecretText("token: 1234567 secret: false")).toBe(
+            "token: 1234567 secret: false",
+        );
+    });
+    test("redacts hyphenated and underscored GitHub token payloads completely", () => {
+        expect(redactSecretText("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890-extra_payload")).toBe(
+            "<GITHUB_TOKEN_REDACTED>",
+        );
     });
 });

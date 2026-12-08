@@ -10,11 +10,13 @@
  * context hook turned every following turn away before any Magic Context work ran,
  * so nothing could shrink the session and the stored reading never changed.
  */
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
+import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { buildMockHistorianPayload, findHistorianOrdinalRange } from "../../src/mock-historian";
 import { MockProvider } from "../../src/mock-provider/server";
 import {
@@ -30,7 +32,10 @@ const MODEL_WINDOW = 1_000_000;
 // which is how a 1,000,000-token model ends up with a 750,000-token usable window.
 const MODEL_OUTPUT = 384_000;
 const REPORTED_INPUT = 962_842;
-const TOOL_COUNT = 24;
+// About 670k of the mocked 963k input tokens must come from tool results.
+// With less tool output, the rest alone exceeds the 300k reclaim target, so the
+// plugin correctly skips dropping tool results.
+const TOOL_COUNT = 292;
 const RESULT_TEXT = "payload ".repeat(2_300);
 
 /**
@@ -41,17 +46,21 @@ const RESULT_TEXT = "payload ".repeat(2_300);
  */
 function seedLargeToolTail(path: string, sessionID: string): void {
 	const db = new Database(path);
+	db.exec("PRAGMA busy_timeout = 5000");
+	const reader = new V2StoreReader(path);
 	try {
 		const rows = db
 			.prepare("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq")
 			.all(sessionID) as Array<{ id: string; type: string; data: string }>;
 		const user = rows.find((row) => row.type === "user");
 		const tool = rows.find((row) => row.type === "assistant" && row.data.includes('"type":"tool"'));
-		const overLimit = [...rows]
-			.reverse()
-			.find((row) => row.type === "assistant" && row.data.includes('"text":"big"'));
+		// The tool call converted from the OpenCode 1 store is inline in its message row,
+		// but OpenCode 2.4 can store the text of a new reply in the session_part table.
+		const overLimit = reader.history(sessionID).findLast((row) =>
+			row.type === "assistant" && row.data.content?.some((part) => part.type === "text" && part.text === "big"),
+		);
 		if (!user || !tool || !overLimit) throw new Error("conversion did not produce the tool and over-limit rows");
-		const overLimitTokens = (JSON.parse(overLimit.data) as { tokens: unknown }).tokens;
+		const overLimitTokens = overLimit.data.tokens;
 		const add = db.prepare(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
 			SELECT ?, session_id, type, ?, time_created, time_updated, ? FROM session_message WHERE id = ?`);
 		const max = db.prepare("SELECT MAX(seq) AS seq FROM session_message WHERE session_id = ?").get(sessionID) as {
@@ -79,6 +88,7 @@ function seedLargeToolTail(path: string, sessionID: string): void {
 			db.prepare("UPDATE event_sequence SET seq = ? WHERE aggregate_id = ?").run(seq, sessionID);
 		})();
 	} finally {
+		reader.close();
 		db.close();
 	}
 }
@@ -87,7 +97,7 @@ function requestsContaining(mock: MockProvider, text: string): number {
 	return mock.requests().filter((request) => JSON.stringify(request.body).includes(text)).length;
 }
 
-test("a converted session over its usable window gets a reducing pass and reaches the provider on every turn", async () => {
+hostTest("a converted session over its usable window gets a reducing pass and reaches the provider on every turn", async () => {
 	const fixture = conversionFixture("over-limit-recovery-e2e");
 	const mock = new MockProvider();
 	const provider = await mock.start();
@@ -116,7 +126,7 @@ test("a converted session over its usable window gets a reducing pass and reache
 			logLabel: "v1-over-limit",
 		});
 		const sdk = await import("@opencode-ai/sdk");
-		const client1 = sdk.createOpencodeClient({ baseUrl: v1.url });
+		const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch });
 		const session = await client1.session.create({ query: { directory: fixture.cwd } });
 		const sessionID = session.data?.id;
 		if (!sessionID) throw new Error("v1 session create failed");
@@ -223,6 +233,7 @@ test("a converted session over its usable window gets a reducing pass and reache
 		expect(log).toMatch(/emergency tiered drop: tiered drop: [1-9]\d* tags/);
 		const contextDb = new Database(fixture.contextDbPath);
 		try {
+			contextDb.exec("PRAGMA busy_timeout = 5000");
 			const row = contextDb
 				.prepare("SELECT COUNT(*) AS count FROM compartments WHERE session_id = ?")
 				.get(sessionID) as { count: number };

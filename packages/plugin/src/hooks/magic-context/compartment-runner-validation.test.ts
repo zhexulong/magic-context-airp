@@ -1,12 +1,99 @@
 import { describe, expect, test } from "bun:test";
+import { COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import {
     buildHistorianFailureNotice,
     buildHistorianRepairPrompt,
     HISTORIAN_PERSISTENT_FAILURE_THRESHOLD,
+    retainAnchoredHistorianFacts,
     shouldDiscardLastHistorianCompartment,
     validateHistorianOutput,
 } from "./compartment-runner-validation";
 import { readSessionChunk, setRawMessageProvider } from "./read-session-chunk";
+
+test("weak-tail selection rejects indices outside the retained positive prefix", () => {
+    const facts = [undefined, 0, 1, 2, 3].map((originCompartmentIndex) => ({
+        category: "PROJECT_RULES",
+        content: `Fact ${originCompartmentIndex}`,
+        originCompartmentIndex,
+    }));
+    expect(retainAnchoredHistorianFacts(facts, 2).map(({ content }) => content)).toEqual([
+        "Fact 1",
+        "Fact 2",
+    ]);
+});
+
+test("issue 774: split compartments retain only their own raw commit hashes at every tier", () => {
+    const sessionId = "ses-hash-provenance";
+    const later = "402da536440123456789abcdef0123456789abcd";
+    expect(later).toHaveLength(40);
+    const unregister = setRawMessageProvider(sessionId, {
+        readMessages: () => [
+            {
+                id: "m1",
+                ordinal: 1,
+                role: "user",
+                parts: [{ type: "text", text: "Review the fix." }],
+            },
+            {
+                id: "m2",
+                ordinal: 2,
+                role: "assistant",
+                parts: [{ type: "text", text: "Committed\nd3714d6a9b." }],
+            },
+            {
+                id: "m3",
+                ordinal: 3,
+                role: "assistant",
+                parts: [{ type: "text", text: `Committed ${later}.` }],
+            },
+            { id: "m4", ordinal: 4, role: "user", parts: [{ type: "text", text: "Accepted." }] },
+        ],
+    });
+    try {
+        const chunk = readSessionChunk(sessionId, 10_000, 1);
+        const xml = `<output>
+<compartment start="1" end="2" title="fix ${later}"><p1>Committed \`d3714d6a9b\`; later \`${later}\`; typo \`d3714a6a9b\`.</p1><p2>Own D3714D6A9B; later ${later}.</p2><p3>Own d3714d6; later ${later}.</p3><p4>fix ${later}</p4></compartment>
+<compartment start="3" end="4" title="later ${later}"><p1>Committed \`${later}\`.</p1><p2>${later}</p2><p3>${later}</p3><p4>${later}</p4></compartment>
+</output>`;
+        const result = validateHistorianOutput(xml, sessionId, chunk, [], 0);
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.compartments[0]).toMatchObject({
+            title: "fix ",
+            content: "Committed `d3714d6a9b`; later ; typo .",
+            p1: "Committed `d3714d6a9b`; later ; typo .",
+            p2: "Own D3714D6A9B; later .",
+            p3: "Own d3714d6; later .",
+            p4: "fix ",
+        });
+        expect(result.compartments[1]).toMatchObject({
+            title: `later ${later}`,
+            content: `Committed \`${later}\`.`,
+            p1: `Committed \`${later}\`.`,
+            p2: later,
+            p3: later,
+            p4: later,
+        });
+    } finally {
+        unregister();
+    }
+});
+
+test("issue 774: validation leaves text without hashes byte-identical", () => {
+    const xml = `<output><compartment start="1" end="2" title="ordinary prose"><p1>U: Keep 128.68 s.\nA: Done; no hashes.</p1><p2>Keep 128.68 s.</p2><p3>Done.</p3><p4/></compartment></output>`;
+    const result = validateHistorianOutput(xml, "ses-plain", buildChunk(1, 2), [], 0);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+        expect(result.compartments[0]).toMatchObject({
+            title: "ordinary prose",
+            content: "U: Keep 128.68 s.\nA: Done; no hashes.",
+            p1: "U: Keep 128.68 s.\nA: Done; no hashes.",
+            p2: "Keep 128.68 s.",
+            p3: "Done.",
+            p4: "",
+        });
+    }
+});
 
 describe("buildHistorianFailureNotice", () => {
     test("renders the stable historian code without raw transient detail", () => {
@@ -35,6 +122,12 @@ describe("buildHistorianRepairPrompt", () => {
         expect(
             prompt.trim().endsWith("write the surrounding summary prose in Turkish (Türkçe)."),
         ).toBe(true);
+    });
+
+    test("includes the full-coverage completion boundary rule", () => {
+        expect(buildHistorianRepairPrompt("base", "<bad />", "bad xml")).toContain(
+            "If every message in the chunk is covered by a compartment, nothing is unprocessed: set `<unprocessed_from>` to the chunk's last message index + 1.",
+        );
     });
 });
 
@@ -380,6 +473,115 @@ describe("validateHistorianOutput primer candidate contract", () => {
             expect(result.primerCandidates?.map((candidate) => candidate.question)).toEqual([
                 "How does the cache materialization flow work?",
             ]);
+        }
+    });
+});
+
+/**
+ * The historian prompt must say what `<unprocessed_from>` holds when nothing is
+ * left unprocessed; otherwise small models guess `0` or the last index and an
+ * otherwise complete chunk fails validation. The prompt prescribes chunk end + 1,
+ * so that exact value must validate, while a chunk that leaves a trailing suffix
+ * uncovered must still name that suffix's first message.
+ */
+describe("<unprocessed_from> completion boundary", () => {
+    const FULLY_COVERED_RULE =
+        "If every message in the chunk is covered by a compartment, nothing is unprocessed: set `<unprocessed_from>` to the chunk's last message index + 1.";
+
+    test("the historian prompt prescribes chunk end + 1 for a fully covered chunk", () => {
+        expect(COMPARTMENT_AGENT_SYSTEM_PROMPT).toContain(FULLY_COVERED_RULE);
+    });
+
+    test("a fully covered chunk validates with chunk end + 1", () => {
+        const xml = buildXml(
+            [
+                { start: 54353, end: 54428, title: "work A" },
+                { start: 54429, end: 54431, title: "work B" },
+            ],
+            54432,
+        );
+        const result = validateHistorianOutput(xml, "ses-test", buildChunk(54353, 54431), [], 0);
+        expect(result.ok).toBe(true);
+    });
+
+    test("a fully covered chunk rejects 0 and the last index", () => {
+        const chunk = buildChunk(1, 10);
+        const zero = validateHistorianOutput(
+            buildXml([{ start: 1, end: 10 }], 0),
+            "ses-test",
+            chunk,
+            [],
+            0,
+        );
+        expect(zero.ok).toBe(false);
+        if (!zero.ok) expect(zero.error).toContain("<unprocessed_from> 0 is outside chunk 1-10");
+
+        const last = validateHistorianOutput(
+            buildXml([{ start: 1, end: 10 }], 10),
+            "ses-test",
+            chunk,
+            [],
+            0,
+        );
+        expect(last.ok).toBe(false);
+        if (!last.ok) {
+            expect(last.error).toContain(
+                "<unprocessed_from> 10 does not match completed chunk boundary 11",
+            );
+        }
+    });
+
+    test("an uncovered tail still requires its first message as the boundary", () => {
+        const chunk = buildChunk(1, 10);
+        const correct = validateHistorianOutput(
+            buildXml([{ start: 1, end: 6 }], 7),
+            "ses-test",
+            chunk,
+            [],
+            0,
+        );
+        expect(correct.ok).toBe(true);
+
+        const claimsComplete = validateHistorianOutput(
+            buildXml([{ start: 1, end: 6 }], 11),
+            "ses-test",
+            chunk,
+            [],
+            0,
+        );
+        expect(claimsComplete.ok).toBe(false);
+        if (!claimsComplete.ok) {
+            expect(claimsComplete.error).toContain(
+                "<unprocessed_from> 11 does not match next uncovered message 7",
+            );
+        }
+    });
+
+    test("preserves the six synthetic chunk 1902-1938 boundary cases", () => {
+        const cases = [
+            { label: "full chunk with no marker", end: 1938, marker: null, ok: true },
+            { label: "full chunk with next ordinal", end: 1938, marker: 1939, ok: true },
+            { label: "full chunk with last ordinal", end: 1938, marker: 1938, ok: false },
+            { label: "full chunk with chunk start", end: 1938, marker: 1902, ok: false },
+            {
+                label: "partial chunk with next uncovered ordinal",
+                end: 1910,
+                marker: 1911,
+                ok: true,
+            },
+            { label: "partial chunk with no marker", end: 1910, marker: null, ok: false },
+        ] as const;
+        const chunk = buildChunk(1902, 1938);
+
+        for (const boundary of cases) {
+            const result = validateHistorianOutput(
+                buildXml([{ start: 1902, end: boundary.end }], boundary.marker),
+                "ses-test",
+                chunk,
+                [],
+                0,
+            );
+            expect(result.ok, boundary.label).toBe(boundary.ok);
         }
     });
 });

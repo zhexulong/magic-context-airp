@@ -8,7 +8,13 @@ import {
 } from "./merged-reasoning-decisions";
 import { decodePiContentDecision, encodePiContentDecision } from "./pi-content-decisions";
 import {
+    COMPACTION_OFF_THINKING_FROZEN_PREFIX,
+    getPendingPiCompactionMarkerState,
+    logPiCompactionMarkerClear,
+    type PendingPiCompactionMarker,
+    parseProcessedImageMarkers,
     parseStrippedPlaceholderState,
+    serializeProcessedImageMarkers,
     serializeStrippedPlaceholderState,
     THINKING_BINDING_RECOVERY_FROZEN_PREFIX,
 } from "./storage-meta-persisted";
@@ -34,10 +40,29 @@ export interface CloneTagRow {
     toolOwnerMessageId: string | null;
 }
 
+export interface CloneCompartmentBoundary extends CloneCompartmentRow {
+    rebaseStatus: string | null;
+}
+
 export interface CloneSessionStateFilter {
+    /** Require no destination metadata, even if the child has no compartments or tags yet. */
+    requireEmptyDestinationMeta?: boolean;
     resolveBoundaryOrdinal(messageId: string): number | undefined;
+    /** Override compartment inheritance without changing other message identity lookups. */
+    selectCompartments?: (
+        source: readonly CloneCompartmentBoundary[],
+    ) => ReadonlyMap<number, CloneCompartmentRow>;
+    /**
+     * Gaps between the copied summaries that the parent may have only because
+     * it was converted from OpenCode 1 (see `inheritedGaps` on
+     * `CoordinateRebaseNotice`). The fork records them, so its own summarizer
+     * accepts exactly these gaps and no others.
+     */
+    inheritedCoordinateGaps?: () => readonly { start: number; end: number }[];
     includeTag(tag: CloneTagRow): boolean;
     includeMessageId(messageId: string): boolean;
+    /** Filter saved content-removal decisions independently of copied message and note IDs. */
+    includeReplayMessageId?: (messageId: string) => boolean;
     /** Map a source message/content id into the destination session. */
     mapMessageId?: (messageId: string) => string;
     /** Opt into remapping globally keyed tag ids; leave undefined for Pi compatibility. */
@@ -62,6 +87,11 @@ export interface CopySessionStateForCloneResult {
     pendingMarkerMigrated: boolean;
 }
 
+/** The caller already owns the writer and publishes effects only after its commit. */
+export interface CloneWriterAdmission {
+    afterCommit(publish: () => void): void;
+}
+
 type RawCompartmentRow = {
     sequence: number;
     start_message: number;
@@ -70,6 +100,7 @@ type RawCompartmentRow = {
     end_message_id: string;
     start_block_index: number | null;
     end_block_index: number | null;
+    rebase_status: string | null;
     title: string;
     content: string;
     p1: string | null;
@@ -185,13 +216,16 @@ function clonePiContentDecisions(
             continue;
         }
         // Thinking-binding recovery decisions name the message whose reasoning
-        // was stripped after a provider rejected the thinking prefix.
-        if (entry.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX)) {
-            const messageId = entry.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length);
+        // was stripped after a provider rejected the thinking prefix; the
+        // compaction-off strip entries name messages the same way.
+        const thinkingPrefix = [
+            THINKING_BINDING_RECOVERY_FROZEN_PREFIX,
+            COMPACTION_OFF_THINKING_FROZEN_PREFIX,
+        ].find((prefix) => entry.startsWith(prefix));
+        if (thinkingPrefix) {
+            const messageId = entry.slice(thinkingPrefix.length);
             if (messageId.length === 0 || !filter.includeMessageId(messageId)) continue;
-            copied.push(
-                `${THINKING_BINDING_RECOVERY_FROZEN_PREFIX}${mapMessageId(filter, messageId) ?? messageId}`,
-            );
+            copied.push(`${thinkingPrefix}${mapMessageId(filter, messageId) ?? messageId}`);
             continue;
         }
         // Anything else that is not a recognised record prefix is a bare
@@ -333,6 +367,16 @@ function filterIdBlob(raw: string | null, filter: CloneSessionStateFilter): stri
     }
 }
 
+function filterProcessedImageBlob(raw: string | null, filter: CloneSessionStateFilter): string {
+    return serializeProcessedImageMarkers(
+        new Map(
+            [...parseProcessedImageMarkers(raw)]
+                .filter(([id]) => filter.includeMessageId(id))
+                .map(([id, marker]) => [mapMessageId(filter, id) ?? id, marker]),
+        ),
+    );
+}
+
 /**
  * The stripped-placeholder column has two shapes: a plain id array, and an
  * `{ ids, hiddenSeamIds }` object once a fold has hidden seam placeholders.
@@ -458,12 +502,16 @@ export function copySessionStateForClone(
     sourceSessionId: string,
     destinationSessionId: string,
     filter: CloneSessionStateFilter,
+    admission?: CloneWriterAdmission,
 ): CopySessionStateForCloneResult {
-    return runImmediate(db, () => {
+    let clearedMarker: PendingPiCompactionMarker | null = null;
+    const copy = (): CopySessionStateForCloneResult => {
         // The offline clone command also supports pre-v95 stores without
         // upgrading them; only current stores have indexed temporal choices.
         const hasTemporalDecisions = tableExists(db, "temporal_decisions");
         if (
+            (filter.requireEmptyDestinationMeta === true &&
+                countRows(db, "session_meta", destinationSessionId) > 0) ||
             countRows(db, "compartments", destinationSessionId) > 0 ||
             countRows(db, "tags", destinationSessionId) > 0 ||
             (hasTemporalDecisions &&
@@ -493,11 +541,14 @@ export function copySessionStateForClone(
         const blockProjection = hasBlockIndices
             ? "start_block_index, end_block_index"
             : "NULL AS start_block_index, NULL AS end_block_index";
+        const rebaseProjection = compartmentColumns.some(({ name }) => name === "rebase_status")
+            ? "rebase_status"
+            : "NULL AS rebase_status";
         const sourceCompartments = db
             .prepare(
                 `SELECT sequence, start_message, end_message, start_message_id, end_message_id,
                         title, content, p1, p2, p3, p4, importance, episode_type, legacy,
-                        created_at, harness, ${blockProjection}
+                        created_at, harness, ${blockProjection}, ${rebaseProjection}
                    FROM compartments WHERE session_id = ? ORDER BY sequence ASC`,
             )
             .all(sourceSessionId) as RawCompartmentRow[];
@@ -509,17 +560,34 @@ export function copySessionStateForClone(
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${hasBlockIndices ? ", ?, ?" : ""})`,
         );
         const copiedCompartments: CloneCompartmentRow[] = [];
+        const selected = filter.selectCompartments?.(
+            sourceCompartments.map((row) => ({
+                sequence: row.sequence,
+                startMessage: row.start_message,
+                endMessage: row.end_message,
+                startMessageId: row.start_message_id,
+                endMessageId: row.end_message_id,
+                rebaseStatus: row.rebase_status,
+            })),
+        );
         for (const row of sourceCompartments) {
-            const startMessage = filter.resolveBoundaryOrdinal(row.start_message_id);
-            const endMessage = filter.resolveBoundaryOrdinal(row.end_message_id);
+            const mapped = selected?.get(row.sequence);
+            if (selected && !mapped) continue;
+            const startMessage =
+                mapped?.startMessage ?? filter.resolveBoundaryOrdinal(row.start_message_id);
+            const endMessage =
+                mapped?.endMessage ?? filter.resolveBoundaryOrdinal(row.end_message_id);
             if (startMessage === undefined || endMessage === undefined) continue;
+            const startMessageId =
+                mapped?.startMessageId ?? mapMessageId(filter, row.start_message_id);
+            const endMessageId = mapped?.endMessageId ?? mapMessageId(filter, row.end_message_id);
             insertCompartment.run(
                 destinationSessionId,
                 row.sequence,
                 startMessage,
                 endMessage,
-                mapMessageId(filter, row.start_message_id),
-                mapMessageId(filter, row.end_message_id),
+                startMessageId,
+                endMessageId,
                 row.title,
                 row.content,
                 row.p1,
@@ -537,8 +605,8 @@ export function copySessionStateForClone(
                 sequence: row.sequence,
                 startMessage,
                 endMessage,
-                startMessageId: mapMessageId(filter, row.start_message_id) ?? row.start_message_id,
-                endMessageId: mapMessageId(filter, row.end_message_id) ?? row.end_message_id,
+                startMessageId: startMessageId ?? row.start_message_id,
+                endMessageId: endMessageId ?? row.end_message_id,
             });
         }
 
@@ -705,8 +773,13 @@ export function copySessionStateForClone(
             meta?.pending_pi_compaction_marker_state ?? null,
             copiedCompartments,
         );
+        if (pendingMarker === null)
+            clearedMarker = getPendingPiCompactionMarkerState(db, destinationSessionId);
         const todoAnchor = meta?.todo_synthetic_anchor_message_id ?? "";
-        const migrateTodo = todoAnchor.length > 0 && filter.includeMessageId(todoAnchor);
+        const replayFilter = filter.includeReplayMessageId
+            ? { ...filter, includeMessageId: filter.includeReplayMessageId }
+            : filter;
+        const migrateTodo = todoAnchor.length > 0 && replayFilter.includeMessageId(todoAnchor);
 
         db.prepare(
             `INSERT INTO session_meta
@@ -744,16 +817,22 @@ export function copySessionStateForClone(
                 Number.isFinite(meta.pi_stable_id_scheme)
                 ? meta.pi_stable_id_scheme
                 : null,
-            filterStrippedPlaceholderBlob(meta?.stripped_placeholder_ids ?? null, filter),
-            filterIdBlob(meta?.stale_reduce_stripped_ids ?? null, filter),
-            filterIdBlob(meta?.processed_image_stripped_ids ?? null, filter),
-            clonePiContentDecisions(meta?.merged_reasoning_stripped_ids ?? null, filter),
+            filterStrippedPlaceholderBlob(meta?.stripped_placeholder_ids ?? null, replayFilter),
+            filterIdBlob(meta?.stale_reduce_stripped_ids ?? null, replayFilter),
+            filterProcessedImageBlob(meta?.processed_image_stripped_ids ?? null, replayFilter),
+            clonePiContentDecisions(meta?.merged_reasoning_stripped_ids ?? null, replayFilter),
             pendingMarker,
             migrateTodo ? (meta?.last_todo_state ?? "") : "",
             migrateTodo ? (meta?.todo_synthetic_call_id ?? "") : "",
             migrateTodo ? (mapMessageId(filter, todoAnchor) ?? "") : "",
             migrateTodo ? (meta?.todo_synthetic_state_json ?? "") : "",
         );
+        const inheritedGaps = filter.inheritedCoordinateGaps?.() ?? [];
+        if (inheritedGaps.length > 0) {
+            db.prepare(
+                "UPDATE session_meta SET coordinate_rebase_notice = ? WHERE session_id = ?",
+            ).run(JSON.stringify({ generation: "v2", inheritedGaps }), destinationSessionId);
+        }
         // Clone owns the whole replay document so its filtered native state
         // cannot be overwritten by the CLI's later generic metadata copy.
         const metaColumnRows = db.prepare("PRAGMA table_info(session_meta)").all() as Array<{
@@ -765,7 +844,7 @@ export function copySessionStateForClone(
                 db,
                 sourceSessionId,
                 copiedToolCallIds,
-                filter,
+                replayFilter,
             );
             writeReplayDocument(db, destinationSessionId, replayDocument);
         }
@@ -782,5 +861,15 @@ export function copySessionStateForClone(
             factsCopied: inherited.factsCopied,
             pendingMarkerMigrated: pendingMarker !== null,
         };
-    });
+    };
+    // A savepoint lets a failed copy roll back without abandoning the pass's writer.
+    const result = admission ? db.transaction(copy).immediate() : runImmediate(db, copy);
+    const marker = clearedMarker;
+    if (marker) {
+        const publish = () =>
+            logPiCompactionMarkerClear(destinationSessionId, marker, "clone-replaced");
+        if (admission) admission.afterCommit(publish);
+        else publish();
+    }
+    return result;
 }

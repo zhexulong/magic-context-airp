@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { readRawSessionMessagesFromDb } from "../../../plugin/src/hooks/magic-context/read-session-raw";
@@ -10,6 +10,7 @@ import { rawMessages } from "../../../plugin/src/v2/hooks/store";
 import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { buildMockHistorianPayload } from "../../src/mock-historian";
 import { MockProvider } from "../../src/mock-provider/server";
+import { markerWorkerBundleFixture } from "../../src/marker-worker-bundle-fixture";
 import {
     conversionFixture,
     type ConversionFixture,
@@ -17,9 +18,11 @@ import {
     type PromptDriver,
     SHARED_MOCK_MODEL_ID,
     SHARED_MOCK_PROVIDER_ID,
+    type SpawnedOpenCode1,
     spawnOpencode1,
 } from "../../src/opencode2-runner/conversion-lane";
 import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { providerSystemText } from "../../src/provider-system-text";
 
 /**
  * Issue 492 finding 1, conversion in the loop.
@@ -55,13 +58,10 @@ function allStrings(value: unknown, sink: string[] = []): string[] {
 /**
  * Historian requests are told apart by their own system prompt, not by model:
  * both generations route the historian at the same mock model the main agent
- * uses, and the two hosts carry the system prompt in different fields
- * (`system` on the 1.x Anthropic body, `instructions` on the 2.x OpenAI body).
+ * uses. The provider wire may carry instructions separately or as developer input.
  */
 function isHistorianRequest(body: Record<string, unknown>): boolean {
-    return allStrings(body.system).concat(allStrings(body.instructions)).some((text) =>
-        text.includes(HISTORIAN_SYSTEM_MARKER),
-    );
+    return providerSystemText(body).includes(HISTORIAN_SYSTEM_MARKER);
 }
 
 function historianOrdinalRange(
@@ -78,13 +78,12 @@ function historianOrdinalRange(
 
 /**
  * The injected head, m[0], as each host puts it on the wire: the first user
- * message's text on the 1.x Anthropic body, the first input item's text on the
- * 2.x OpenAI body.
+ * message's text, after any developer header in the OpenAI Responses input.
  */
 function headText(body: Record<string, unknown>): string {
     const container = Array.isArray(body.messages) ? body.messages : body.input;
     if (!Array.isArray(container) || container.length === 0) return "";
-    const content = (container[0] as { content?: unknown }).content;
+    const content = container.find((item) => item?.role === "user")?.content;
     if (typeof content === "string") return content;
     if (!Array.isArray(content)) return "";
     return content
@@ -118,6 +117,13 @@ interface Evidence {
     longArmHistorianRequestCount: number;
     existingValidationFailureLines: string[];
     forward: FlipEvidence;
+    /**
+     * One entry per rebuild of the cached m[0]/m[1] head that the 2.x boot logged
+     * through its fifth transform pass, in order. Two log lines count: the
+     * OpenCode 2 compaction-fold owner's rebuild (`HARD reason=...`) and an
+     * executed transform fold (`m[0] HARD fold decision: reason=... executed=true`).
+     */
+    forwardRebuilds: string[];
     back: FlipEvidence;
     doctorBetween: string;
     doctorAfter: string;
@@ -159,6 +165,7 @@ const cleanup: Array<() => Promise<void>> = [];
 function contextRows<T>(fixture: ConversionFixture, sql: string, ...params: unknown[]): T[] {
     const db = new Database(fixture.contextDbPath, { readonly: true, fileMustExist: true });
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         return db.prepare(sql).all(...params) as T[];
     } finally {
         db.close();
@@ -357,6 +364,36 @@ function readFolds(
     return folds;
 }
 
+/**
+ * Returns one entry per rebuild of the cached m[0]/m[1] head that a boot logged
+ * for the session, in order, through its `throughFold`-th transform pass:
+ * `fold_owner:<reason>` for a rebuild by the OpenCode 2 compaction-fold owner
+ * (v2/fold/owner.ts, logged as `HARD reason=...`) and `transform:<reason>` for
+ * an executed transform fold. `readFolds` cannot show the first kind: that
+ * rebuild renders the head before the transform runs, so the transform then
+ * reports a cache hit on bytes rebuilt moments earlier on the same request.
+ */
+function readRebuilds(
+    fixture: ConversionFixture,
+    label: string,
+    sessionId: string,
+    throughFold: number,
+): string[] {
+    const path = fixture.logPath(label);
+    if (!existsSync(path)) return [];
+    const rebuilds: string[] = [];
+    let folds = 0;
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+        if (!line.includes(sessionId)) continue;
+        const ownerHard = /\] HARD reason=(\S+)/.exec(line);
+        if (ownerHard) rebuilds.push(`fold_owner:${ownerHard[1]}`);
+        const transformHard = /m\[0\] HARD fold decision: reason=(\S+) executed=true/.exec(line);
+        if (transformHard) rebuilds.push(`transform:${transformHard[1]}`);
+        if (/injected m\[0\]\/m\[1\] \(rematerialized=/.test(line) && ++folds >= throughFold) break;
+    }
+    return rebuilds;
+}
+
 function readGeneration(fixture: ConversionFixture, sessionId: string): string | null {
     const rows = contextRows<{ generation: string | null }>(
         fixture,
@@ -381,6 +418,7 @@ function v2Projection(fixture: ConversionFixture, sessionId: string) {
 function v1Projection(fixture: ConversionFixture, sessionId: string) {
     const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         return readRawSessionMessagesFromDb(db, sessionId).map((message) => ({
             id: message.id,
             ordinal: message.ordinal,
@@ -473,6 +511,8 @@ function runDoctor(fixture: ConversionFixture): string {
 }
 beforeAll(async () => {
     const fixture = conversionFixture("issue-492-f1-conversion-e2e");
+    const workerMissingBundle = markerWorkerBundleFixture();
+    cleanup.push(async () => workerMissingBundle.dispose());
     const mock = new MockProvider();
     const provider = await mock.start();
     cleanup.push(() => mock.stop());
@@ -568,26 +608,34 @@ beforeAll(async () => {
             }) => Promise<{ data?: { info?: { error?: unknown } }; error?: unknown }>;
         };
     };
-    const v1Client = sdk.createOpencodeClient({ baseUrl: v1.url }) as unknown as V1Client;
+    const v1Client = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch }) as unknown as V1Client;
     const created = await v1Client.session.create({ query: { directory: fixture.cwd } });
     const sessionId = created.data?.id;
     if (!sessionId) throw new Error("1.x session create returned no id");
 
-    const promptOn = (client: V1Client): PromptDriver =>
+    const promptOn = (host: SpawnedOpenCode1, client: V1Client): PromptDriver =>
         async (text, extraParts = []) => {
-            const result = await client.session.prompt({
-                path: { id: sessionId },
-                body: {
-                    model: { providerID: SHARED_MOCK_PROVIDER_ID, modelID: SHARED_MOCK_MODEL_ID },
-                    parts: [{ type: "text", text }, ...extraParts],
-                },
-            });
-            if (!result.data) throw new Error(`1.x prompt failed: ${JSON.stringify(result.error)}`);
+            const result = await host.withPromptDiagnostics(() =>
+                client.session.prompt({
+                    path: { id: sessionId },
+                    body: {
+                        model: { providerID: SHARED_MOCK_PROVIDER_ID, modelID: SHARED_MOCK_MODEL_ID },
+                        parts: [{ type: "text", text }, ...extraParts],
+                    },
+                }),
+            );
+            if (!result.data) {
+                const logs = readdirSync(fixture.root, { recursive: true })
+                    .filter((path) => String(path).endsWith(".log"))
+                    .map((path) => `${path}:\n${readFileSync(join(fixture.root, String(path)), "utf8").slice(-30000)}`)
+                    .join("\n");
+                throw new Error(`1.x prompt failed: ${JSON.stringify(result.error)}\n${host.stderr()}\n${logs}`);
+            }
             if (result.data.info?.error) {
                 throw new Error(`1.x assistant error: ${JSON.stringify(result.data.info.error)}`);
             }
         };
-    const promptV1 = promptOn(v1Client);
+    const promptV1 = promptOn(v1, v1Client);
 
     const driveHistorian = async (
         prompt: PromptDriver,
@@ -627,8 +675,14 @@ beforeAll(async () => {
     await promptV1("cooldown turn after the 1.x historian caught up.");
 
     // A real tool arc, so the flip carries tool tags and a tool-shaped message as
-    // well as plain text.
-    writeFileSync(join(fixture.cwd, "conversion-notes.txt"), `${ballast(200)}\n`);
+    // well as plain text. The file is several thousand tokens long, more than the
+    // protected tail of this 64k window, so the earlier turns leave that tail and
+    // the reduction below can land on one of them. Many short lines, because the
+    // read tool truncates long lines.
+    writeFileSync(
+        join(fixture.cwd, "conversion-notes.txt"),
+        `${Array.from({ length: 120 }, () => ballast(100)).join("\n")}\n`,
+    );
     let readIssued = false;
     mock.addMatcher((body) => {
         if (isHistorianRequest(body) || readIssued) return null;
@@ -661,6 +715,7 @@ beforeAll(async () => {
     const syntheticParts = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             return db
                 .prepare(
                     `SELECT DISTINCT message_id AS id FROM part
@@ -682,13 +737,15 @@ beforeAll(async () => {
 
     // A reduction driven through the real tool rather than inserted, because the
     // part-tag fold the rebase performs only has to respect drops the agent
-    // actually asked for.
+    // actually asked for. It targets the oldest message the agent can still see:
+    // older tags already left the request with the historian's own drops or
+    // behind the compaction marker, and ctx_reduce queues nothing for them.
     const firstTag = contextRows<{ tagNumber: number }>(
         fixture,
-        "SELECT tag_number AS tagNumber FROM tags WHERE session_id = ? AND type = 'message' ORDER BY tag_number LIMIT 1",
+        "SELECT tag_number AS tagNumber FROM tags WHERE session_id = ? AND type = 'message' AND status = 'active' ORDER BY tag_number LIMIT 1",
         sessionId,
     )[0];
-    if (!firstTag) throw new Error("no message tag to reduce");
+    if (!firstTag) throw new Error("no active message tag to reduce");
     let reduceIssued = false;
     mock.addMatcher((body) => {
         if (isHistorianRequest(body) || reduceIssued) return null;
@@ -707,6 +764,29 @@ beforeAll(async () => {
         };
     });
     await promptV1("reduce the oldest tag so the ledger carries a real reduction.");
+    await until(
+        () =>
+            contextRows<{ tagId: number }>(
+                fixture,
+                "SELECT tag_id AS tagId FROM pending_ops WHERE session_id = ? AND tag_id = ?",
+                sessionId,
+                firstTag.tagNumber,
+            ).length > 0,
+        "the ctx_reduce drop to be queued",
+        30_000,
+    );
+    // At this quiet usage a queued drop waits for a real rebuild of the request.
+    // Ask for one with /ctx-flush, as a user would, and send the prompt it lands on.
+    const flushed = await fetch(
+        `${v1.url}/session/${sessionId}/command?directory=${encodeURIComponent(fixture.cwd)}`,
+        {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ command: "ctx-flush", arguments: "" }),
+        },
+    );
+    if (!flushed.ok) throw new Error(`1.x /ctx-flush failed: ${flushed.status} ${await flushed.text()}`);
+    await promptV1("continue after the flush so the queued reduction lands.");
     await until(
         () =>
             contextRows<{ status: string }>(
@@ -728,6 +808,7 @@ beforeAll(async () => {
     const markerEvidence = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             const marker = db
                 .prepare(
                     `SELECT json_extract(data, '$.parentID') AS boundaryId,
@@ -798,6 +879,7 @@ beforeAll(async () => {
     // ── 2.0.5: same data root, same session, real conversion ──────────────────
     fixture.env.MAGIC_CONTEXT_LOG_PATH = fixture.logPath("v2");
     const v2 = await spawnOpencode2({
+        magicContextPlugin: workerMissingBundle.root,
         existingIsolation: fixture,
         existingMock: { mock, baseURL: provider.baseURL },
         magicContextConfig,
@@ -816,6 +898,7 @@ beforeAll(async () => {
     const convertedMarkerCount = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             const row = db
                 .prepare(
                     "SELECT COUNT(*) AS count FROM session_message WHERE id = ? AND type = 'compaction'",
@@ -842,7 +925,8 @@ beforeAll(async () => {
         .find((request) => JSON.stringify(request.body.input ?? "").includes("first prompt on the converted store"));
     if (!firstConvertedRequest) throw new Error("the first converted prompt reached no v2 provider input");
     const firstConvertedInput = JSON.stringify(firstConvertedRequest.body.input);
-    const forwardRebaseLines = rebaseLinesFor(fixture, "v2", sessionId);
+    expect(existsSync(join(workerMissingBundle.root, "dist/v2/compaction-marker-candidates-worker.js"))).toBe(false);
+    expect(readFileSync(fixture.logPath("v2"), "utf8")).not.toContain("compaction-marker-drain-failure");
     const forwardCompartments = readCompartments(fixture, sessionId);
     const forwardProjection = v2Projection(fixture, sessionId);
     const forwardFts = readFtsRows(fixture, sessionId);
@@ -852,6 +936,7 @@ beforeAll(async () => {
     const syntheticRowId = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             const rows = db
                 .prepare(
                     "SELECT id FROM session_message WHERE session_id = ? AND type = 'synthetic' ORDER BY seq",
@@ -936,6 +1021,7 @@ beforeAll(async () => {
         .slice(forwardFirstRequest)
         .filter((request) => !isHistorianRequest(request.body));
     const forwardPins = forwardServed.slice(0, 5).map((request) => servedPin(fixture, request.body));
+    const forwardRebuilds = readRebuilds(fixture, "v2", sessionId, 5);
 
     // Give the 2.x boot its own compartment, ending on a row the 1.x tables never
     // held, so the way back has a genuinely unresolvable endpoint to mark.
@@ -976,6 +1062,9 @@ beforeAll(async () => {
     await promptV2("2.x tail turn two");
     v2Stopped = true;
     await v2.stopHost();
+    // Both runners log synchronously. Inspect the completed boot so a duplicate
+    // rebase on a later pass is counted as well as a duplicate on the first.
+    const forwardRebaseLines = rebaseLinesFor(fixture, "v2", sessionId);
 
     const doctorBetween = runDoctor(fixture);
 
@@ -993,12 +1082,11 @@ beforeAll(async () => {
     cleanup.push(async () => {
         if (!backStopped) await back.stop();
     });
-    const backClient = sdk.createOpencodeClient({ baseUrl: back.url }) as unknown as V1Client;
-    const promptBack = promptOn(backClient);
+    const backClient = sdk.createOpencodeClient({ baseUrl: back.url, fetch: back.fetch }) as unknown as V1Client;
+    const promptBack = promptOn(back, backClient);
 
     const backFirstRequest = mock.requests().length;
     await promptBack("first prompt back on the old host");
-    const backRebaseLines = rebaseLinesFor(fixture, "v1-back", sessionId);
     const backCompartments = readCompartments(fixture, sessionId);
     const backProjection = v1Projection(fixture, sessionId);
     const backFts = readFtsRows(fixture, sessionId);
@@ -1061,6 +1149,7 @@ beforeAll(async () => {
 
     backStopped = true;
     await back.stop();
+    const backRebaseLines = rebaseLinesFor(fixture, "v1-back", sessionId);
     const doctorAfter = runDoctor(fixture);
 
     const resolvedForHeading = backCompartments.find(
@@ -1088,6 +1177,7 @@ beforeAll(async () => {
             folds: forwardFolds,
             pins: forwardPins,
         },
+        forwardRebuilds,
         back: {
             rebaseLines: backRebaseLines,
             generation: backGeneration,
@@ -1127,6 +1217,7 @@ beforeAll(async () => {
     console.log(`[issue-492] back rebase: ${backRebaseLines.join(" | ")}`);
     console.log(`[issue-492] forward pins: ${JSON.stringify(forwardPins)}`);
     console.log(`[issue-492] forward folds: ${JSON.stringify(forwardFolds)}`);
+    console.log(`[issue-492] forward rebuilds: ${JSON.stringify(forwardRebuilds)}`);
     console.log(`[issue-492] back folds: ${JSON.stringify(backFolds)}`);
     console.log(`[issue-492] back pins: ${JSON.stringify(backPins)}`);
     console.log(
@@ -1250,14 +1341,26 @@ test("the search index matches the v2 projection with no duplicate ordinals", ()
     expect(new Set(ids).size).toBe(ids.length);
 });
 
-test("the converted store serves one HARD and four byte-identical cache hits", () => {
+// The conversion clears the cached m[0]/m[1] head (store-generation-rebase.ts),
+// so the first 2.x request must rebuild it exactly once. The OpenCode 2
+// compaction-fold owner does that rebuild (reason boot_recovery) because the
+// converted store has no 2.x fold record yet, and it renders the head before
+// the transform runs; the transform then serves those bytes as a cache hit.
+// Before 0.49.11 that fold stored a system-prompt hash of the raw request draft,
+// which never matched the hash the transform compares, so the same request
+// rebuilt the head a second time with reason system_hash. Removing that extra
+// rebuild after a compaction is a documented 0.49.11 fix.
+test("the converted store rebuilds once and serves five byte-identical cache hits", () => {
     expect(evidence.forward.pins).toHaveLength(5);
-    expect(new Set(evidence.forward.pins.slice(1)).size).toBe(1);
+    expect(new Set(evidence.forward.pins).size).toBe(1);
+    // Native replay leaves this single initial rebuild to the shared transform,
+    // rather than pinning and replaying the host's legacy checkpoint wrapper.
+    expect(evidence.forwardRebuilds).toEqual(["transform:first_render"]);
     const folds = evidence.forward.folds.slice(0, 5);
     expect(folds).toHaveLength(5);
     expect(folds.map((fold) => fold.rematerialized)).toEqual([true, false, false, false, false]);
-    expect(["first_render", "system_hash"]).toContain(folds[0]?.reason);
-    expect(folds.slice(1).map((fold) => fold.reason)).toEqual([
+    expect(folds.map((fold) => fold.reason)).toEqual([
+        "first_render",
         "cache_hit",
         "cache_hit",
         "cache_hit",

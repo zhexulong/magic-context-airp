@@ -1,7 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    lstatSync,
+    mkdirSync,
+    readFileSync,
+    readlinkSync,
+    realpathSync,
+    unlinkSync,
+    writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getHarness, type HarnessId } from "./harness";
+import { log } from "./logger";
 import { createTestTempDir } from "./test-temp-dir";
 
 export function getDataDir(): string {
@@ -57,14 +67,35 @@ export function getMagicContextLogPath(harness: HarnessId = getHarness()): strin
 }
 
 /**
- * Directory used for both historian validation-failure dumps and the
- * existing-state offload XMLs that large historian/recomp passes write
- * before invoking the model. Per-harness so dumps from different
- * harnesses don't collide on filename and so `doctor --issue` for each
- * harness reports only its own historian artifacts.
+ * Root directory for historian response dumps: debug copies of one historian
+ * pass's raw output, kept only when the pass fails validation. Each session
+ * writes into its own subdirectory (see getMagicContextHistorianSessionDir).
+ *
+ * The dumps belong to the session, not to a project, and the model never
+ * reads them, so they live in the per-harness temp subtree next to the log.
+ * Per-harness so `doctor --issue` for each harness reports only its own
+ * historian artifacts. Plugin versions before 0.18 wrote dumps directly into
+ * this directory without a session subdirectory; doctor lists those as legacy.
  */
 export function getMagicContextHistorianDir(harness: HarnessId = getHarness()): string {
     return path.join(getMagicContextTempDir(harness), "historian");
+}
+
+/**
+ * Per-session historian dump directory:
+ * `${os.tmpdir()}/<harness>/magic-context/historian/<session-id>/`.
+ *
+ * The session id is reduced to filename-safe characters, and an id that would
+ * resolve to the historian root or its parent (empty, `.` or `..`) is replaced
+ * with a fixed name, so a dump can never land outside its session directory.
+ */
+export function getMagicContextHistorianSessionDir(
+    sessionId: string,
+    harness: HarnessId = getHarness(),
+): string {
+    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "-");
+    const directoryName = /^\.*$/.test(safeSessionId) ? "unknown-session" : safeSessionId;
+    return path.join(getMagicContextHistorianDir(harness), directoryName);
 }
 
 /**
@@ -72,85 +103,62 @@ export function getMagicContextHistorianDir(harness: HarnessId = getHarness()): 
  *
  * Layout: `<project-directory>/.cortexkit/magic-context/`
  *
- * Used for artifacts that the historian/recomp pipeline writes during a run
- * and that the model is asked to read via its native Read tool. OpenCode's
- * `external_directory` permission system asks the user before reading any
- * file outside the project directory or its worktree, which interrupts every
- * historian run when artifacts live under `os.tmpdir()`. Writing under the
- * project's own `.cortexkit/` subtree falls inside the project boundary and
- * never triggers a permission prompt.
+ * Used for the dreamer's docs-update proposals, which target the project's own
+ * ARCHITECTURE.md and STRUCTURE.md and so are project files by design.
  *
  * `.cortexkit/` is the shared CortexKit per-project dir (also holds the
- * project config `magic-context.jsonc`). Because these artifacts are transient
- * debug dumps that shouldn't dirty the user's repo, the first write also drops
- * a fenced-block `.gitignore` entry ignoring this subdir (see
- * ensureCortexKitArtifactGitignore) while leaving `*.jsonc` config tracked.
+ * project config `magic-context.jsonc`). Because the generated artifacts
+ * shouldn't dirty the user's repo, each writer ensures a self-ignoring
+ * `.gitignore` inside this subdir (see ensureCortexKitArtifactGitignore) while
+ * leaving `*.jsonc` config tracked.
  *
- * Migration note: artifacts used to live under `.opencode/magic-context/`. We
- * cut the write path forward only — old transient dumps are git-ignored and
- * regenerated, so they are intentionally NOT migrated (left to be cleaned).
+ * Historian response dumps used to be written to `historian/` under this
+ * directory. They now go to the per-harness temp subtree (see
+ * getMagicContextHistorianSessionDir) because they belong to a session, not a
+ * project, and the model never reads them. Old dumps already in projects are
+ * left in place; `doctor` still lists them.
  *
  * Logger does NOT use this — log files stay in the per-harness tmp subtree
- * because they are written by the plugin process itself (no model-side Read
- * tool call, no permission prompt) and span sessions/projects.
+ * because they are written by the plugin process itself and span
+ * sessions/projects.
  */
 export function getProjectMagicContextDir(directory: string): string {
     return path.join(directory, ".cortexkit", "magic-context");
 }
 
-const GITIGNORE_GUARD_OPEN = "# >>> cortexkit:magic-context";
-const GITIGNORE_GUARD_CLOSE = "# <<< cortexkit:magic-context";
-
 /**
- * Ensure `<project>/.cortexkit/.gitignore` ignores Magic Context's transient
- * artifact subdir (`magic-context/`) without touching anything else in the
- * shared `.cortexkit/` dir — the project config `magic-context.jsonc` stays
- * tracked, and any sibling module's (e.g. AFT's) entries are preserved.
- *
- * Uses the shared CortexKit fenced-block convention: each module owns exactly
- * its `# >>> cortexkit:<module>` … `# <<< cortexkit:<module>` block and appends
- * it idempotently (no-op when its own guard line is already present). This lets
- * multiple cortexkit modules coexist in one `.gitignore` without clobbering.
+ * Hide artifacts and their ignore file without hiding the sibling project
+ * config. Retire our old shared-file block only after the nested rule is ready,
+ * preserving all bytes outside our complete fences.
  *
  * Best-effort: a write failure never blocks an artifact write (the caller
  * already degrades gracefully on its own write failures).
  */
 export function ensureCortexKitArtifactGitignore(directory: string): void {
     try {
-        const cortexKitDir = path.join(directory, ".cortexkit");
-        const gitignorePath = path.join(cortexKitDir, ".gitignore");
-        let existing = "";
-        if (existsSync(gitignorePath)) {
-            existing = readFileSync(gitignorePath, "utf8");
-            // Already fenced by us — nothing to do.
-            if (existing.includes(GITIGNORE_GUARD_OPEN)) return;
+        const artifactDir = getProjectMagicContextDir(directory);
+        const gitignorePath = path.join(artifactDir, ".gitignore");
+        mkdirSync(artifactDir, { recursive: true });
+        if (!existsSync(gitignorePath) || readFileSync(gitignorePath, "utf8") !== "*\n") {
+            writeFileSync(gitignorePath, "*\n", "utf8");
         }
-        const block = `${GITIGNORE_GUARD_OPEN}\nmagic-context/\n${GITIGNORE_GUARD_CLOSE}\n`;
-        const needsLeadingNewline = existing.length > 0 && !existing.endsWith("\n");
-        const next = existing + (needsLeadingNewline ? "\n" : "") + block;
-        mkdirSync(cortexKitDir, { recursive: true });
-        writeFileSync(gitignorePath, next, "utf8");
-    } catch {
-        // best-effort — never block an artifact write on the gitignore.
-    }
-}
 
-/**
- * Project-local historian artifact directory.
- *
- * Layout: `<project-directory>/.opencode/magic-context/historian/`
- *
- * Used for:
- *   - existing-state offload XMLs that long historian/recomp passes write
- *     before invoking the model (the model reads the file via Read tool)
- *   - validation-failure dump XMLs preserved for debugging
- *
- * Callers must `mkdirSync(dir, { recursive: true })` before writing — the
- * `.opencode/` parent may not exist on a fresh project, and write failures
- * here must degrade gracefully (e.g. historian falls back to inline state).
- */
-export function getProjectMagicContextHistorianDir(directory: string): string {
-    return path.join(getProjectMagicContextDir(directory), "historian");
+        const sharedPath = path.join(directory, ".cortexkit", ".gitignore");
+        if (!existsSync(sharedPath)) return;
+        // A byte-preserving encoding keeps even non-UTF8 sibling entries intact.
+        const existing = readFileSync(sharedPath).toString("latin1");
+        // Do not cross another module's fence if an old block is incomplete.
+        const next = existing.replace(
+            /^# >>> cortexkit:magic-context\r?\n(?:(?!^# (?:>>>|<<<) cortexkit:)[\s\S])*?^# <<< cortexkit:magic-context(?:\r?\n|$)/gm,
+            "",
+        );
+        if (next === existing) return;
+        const remaining = Buffer.from(next, "latin1");
+        if (remaining.toString("utf8").trim() === "") unlinkSync(sharedPath);
+        else writeFileSync(sharedPath, remaining);
+    } catch (error) {
+        log("Failed to ensure project artifact gitignore", { directory, error: String(error) });
+    }
 }
 
 export function getOpenCodeStorageDir(): string {
@@ -251,6 +259,54 @@ export function getMagicContextStorageResolution(): MagicContextStorageResolutio
 
 export function getMagicContextStorageDir(): string {
     return getMagicContextStorageResolution().path;
+}
+
+function canonicalizeStoragePath(value: string, seen = new Set<string>()): string {
+    const absolute = path.resolve(value);
+    if (seen.has(absolute)) return absolute;
+    seen.add(absolute);
+
+    try {
+        return realpathSync.native(absolute);
+    } catch {
+        try {
+            if (lstatSync(absolute).isSymbolicLink()) {
+                const target = readlinkSync(absolute);
+                const resolvedTarget = path.isAbsolute(target)
+                    ? target
+                    : path.resolve(path.dirname(absolute), target);
+                return canonicalizeStoragePath(resolvedTarget, seen);
+            }
+        } catch {
+            // The path may not exist yet; resolve the nearest existing parent below.
+        }
+
+        const parent = path.dirname(absolute);
+        if (parent === absolute) return absolute;
+        const resolvedParent = canonicalizeStoragePath(parent, seen);
+        return path.resolve(resolvedParent, path.basename(absolute));
+    }
+}
+
+/** Whether the resolved store is outside the default CortexKit backup directory. */
+export function isMagicContextStorageOutsideEngram(
+    storageDir = getMagicContextStorageDir(),
+    backupDir = path.join(os.homedir(), ".local", "share", "cortexkit", "magic-context"),
+): boolean {
+    const resolvedStorageDir = canonicalizeStoragePath(storageDir);
+    const resolvedBackupDir = canonicalizeStoragePath(backupDir);
+    const relative = path.relative(resolvedBackupDir, resolvedStorageDir);
+    return path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`);
+}
+
+const STORAGE_BACKUP_WARNING_CHECKED = Symbol.for("magic-context.storage-backup-warning-checked");
+
+/** Claim the process-wide startup check so multiple host entries log at most once. */
+export function claimStorageBackupWarningCheck(): boolean {
+    const processState = globalThis as unknown as { [key: symbol]: boolean | undefined };
+    if (processState[STORAGE_BACKUP_WARNING_CHECKED]) return false;
+    processState[STORAGE_BACKUP_WARNING_CHECKED] = true;
+    return true;
 }
 
 let testBackstopStorageDir: string | null = null;

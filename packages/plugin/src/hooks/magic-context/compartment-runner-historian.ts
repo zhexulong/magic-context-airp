@@ -7,6 +7,7 @@ import {
     rememberHistorianOutputCap,
 } from "../../config/live-child-output-cap";
 import { DEFAULT_HISTORIAN_TIMEOUT_MS } from "../../config/schema/magic-context";
+import { externalHistorianFailureReason } from "../../features/magic-context/historian-failure-reason";
 import type { MemoryDomain } from "../../features/magic-context/memory/domain";
 import { historianSystemPromptForDomain } from "../../features/magic-context/memory/domain";
 import { openDatabase } from "../../features/magic-context/storage";
@@ -15,6 +16,7 @@ import type {
     SubagentKind,
 } from "../../features/magic-context/storage-subagent-invocations";
 import {
+    annotateSubagentInvocationError,
     failedInvocationStatus,
     recordChildInvocation,
     sumTokensFromChildMessages,
@@ -27,12 +29,15 @@ import {
     hasLengthCappedOutput,
 } from "../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../shared/child-session-teardown";
-import {
-    ensureCortexKitArtifactGitignore,
-    getProjectMagicContextHistorianDir,
-} from "../../shared/data-path";
+import { getMagicContextHistorianSessionDir } from "../../shared/data-path";
 import { describeError, getErrorMessage } from "../../shared/error-message";
-import { isTransientHistorianPromptError } from "../../shared/historian-transient-error";
+import { hiddenModelCooldowns, selectHiddenModelStart } from "../../shared/hidden-model-cooldown";
+import { hiddenTerminalFailureLogFields } from "../../shared/hidden-provider-failure";
+import { rememberV1HiddenRun } from "../../shared/hidden-zen-read";
+import {
+    isTransientHiddenHistorianFailure,
+    isTransientHistorianPromptError,
+} from "../../shared/historian-transient-error";
 import type { ModelInput, ResolvedModelEntry } from "../../shared/model-resolution";
 import { getSdkContextLimit, getSdkOutputLimit } from "../../shared/models-dev-cache";
 import { isRecord } from "../../shared/record-type-guard";
@@ -40,7 +45,12 @@ import { modelBodyField, toModelEntry } from "../../shared/resolve-fallbacks";
 import { formatRunTokenLog, type RunTokenLog, runTokenLog } from "../../shared/run-token-log";
 import type { Database } from "../../shared/sqlite";
 import { createChildSessionWithFence } from "./child-session-spawn";
-import { buildHistorianEditorPrompt, HISTORIAN_EDITOR_SYSTEM_PROMPT } from "./compartment-prompt";
+import {
+    buildHistorianEditorPrompt,
+    COMPARTMENT_AGENT_SYSTEM_PROMPT,
+    HISTORIAN_EDITOR_SYSTEM_PROMPT,
+    logHistorianPromptSizes,
+} from "./compartment-prompt";
 import type {
     HiddenCompletion,
     HiddenCompletionExecutor,
@@ -58,22 +68,18 @@ import {
 } from "./compartment-runner-validation";
 import { resolveHistorianProducerLimits } from "./derive-budgets";
 import {
+    type HistorianWindowSkip,
+    logSkippedHistorianWindow,
+    logSkippedHistorianWindows,
+    PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
+} from "./historian-prompt-fit";
+import {
     historianProducerReserve,
     producerInputTokenLimit,
     producerPromptFailureReason,
 } from "./producer-window-guard";
 import { estimateTokens } from "./read-session-formatting";
 
-// Intentionally kept: historian validation failure dumps are preserved for
-// debugging. They land in the project-local historian dir
-// (<project>/.opencode/magic-context/historian/) so they sit inside the
-// project boundary OpenCode's permission system already trusts AND so users
-// debugging a failed run can find dumps next to the project they belong to.
-// The user has explicitly requested keeping these dumps for now (see audit
-// #21); they survive until manual cleanup.
-function historianResponseDumpDir(directory: string): string {
-    return getProjectMagicContextHistorianDir(directory);
-}
 const MAX_HISTORIAN_RETRIES = 2;
 const unknownProducerWindows = new Set<string>();
 
@@ -178,6 +184,8 @@ export function createV1HiddenCompletionExecutor(
     // the only timer, and it still aborts the child when it fires. Clients without
     // prompt_async (the Pi facades) keep the synchronous prompt.
     const historianChildren = new Set<string>();
+    const hostErrors = new Map<string, unknown>();
+    const runIdentities = new Map<string, import("./compartment-runner-types").HiddenRunIdentity>();
     return {
         capabilities: { tools: true, harness: "opencode" },
         async open(run) {
@@ -193,17 +201,54 @@ export function createV1HiddenCompletionExecutor(
                 preferResponseOnMissingData: true,
             });
             const id = typeof created?.id === "string" ? created.id : "";
+            if (id) {
+                rememberV1HiddenRun(id, run);
+                runIdentities.set(id, run);
+            }
             if (id && run.kind !== "dreamer-task") {
                 historianChildren.add(id);
                 rememberHistorianOutputCap(id, run.maxOutputTokens);
             }
-            return { id, childSessionId: id || undefined };
+            const configured = toModelEntry(run.model);
+            return {
+                id,
+                childSessionId: id || undefined,
+                ...(configured ? { attemptedModel: configured.model } : {}),
+                ...(configured?.sourceConfigKey
+                    ? { modelConfigKey: configured.sourceConfigKey }
+                    : {}),
+            };
         },
         async attempt(handle, request) {
             if (!client) throw new Error("Hidden completion client is unavailable");
+            // Dreamer fallbacks can reuse a child; a previous model's failure
+            // must not poison collection after the next model succeeds.
+            hostErrors.delete(handle.id);
+            const identity = runIdentities.get(handle.id);
+            const requestedModel = request.body?.model;
+            const requestedRef =
+                requestedModel &&
+                typeof requestedModel.providerID === "string" &&
+                typeof requestedModel.modelID === "string"
+                    ? `${requestedModel.providerID}/${requestedModel.modelID}`
+                    : undefined;
+            const matchingConfigured = (identity?.configuredModels ?? [])
+                .map(toModelEntry)
+                .find((entry) => entry?.model === requestedRef);
+            const configured =
+                matchingConfigured ??
+                (requestedRef &&
+                identity?.model &&
+                toModelEntry(identity.model)?.model === requestedRef
+                    ? toModelEntry(identity.model)
+                    : toModelEntry(identity?.model));
+            handle.attemptedModel = requestedRef ?? configured?.model ?? handle.attemptedModel;
+            handle.modelConfigKey = configured?.sourceConfigKey ?? handle.modelConfigKey;
             if (shared.supportsPromptAsync(client)) {
                 try {
-                    await shared.promptAsyncAndWaitForIdle(client, request);
+                    await shared.promptAsyncAndWaitForIdle(client, request, {
+                        modelConfigKey: handle.modelConfigKey,
+                    });
                 } catch (error) {
                     // A provider error the host recorded ends the historian's run. The
                     // synchronous prompt returned normally in that case and collect()
@@ -211,8 +256,16 @@ export function createV1HiddenCompletionExecutor(
                     // its next model in a fresh child. Keep that: rethrowing here would
                     // make the historian's retry loop send the same prompt again into
                     // this child.
-                    if (historianChildren.has(handle.id) && shared.isHostSessionError(error))
-                        return;
+                    if (shared.isHostSessionError(error)) {
+                        const hostError = shared.hostSessionErrorOf(error);
+                        hostErrors.set(handle.id, hostError);
+                        annotateSubagentInvocationError(error, {
+                            attemptedModel: handle.attemptedModel,
+                            modelConfigKey: handle.modelConfigKey,
+                            hostError,
+                        });
+                        if (historianChildren.has(handle.id)) return;
+                    }
                     throw error;
                 }
                 return;
@@ -229,13 +282,21 @@ export function createV1HiddenCompletionExecutor(
                 preferResponseOnMissingData: true,
             });
             const assistantFailure = extractLatestAssistantFailure(messages);
-            if (assistantFailure) {
-                const finish = assistantFailure.finish
+            const hostError = assistantFailure?.error ?? hostErrors.get(handle.id);
+            if (assistantFailure || hostError !== undefined) {
+                const finish = assistantFailure?.finish
                     ? ` (finish=${assistantFailure.finish})`
                     : "";
-                throw new Error(
-                    `Historian host recorded an assistant error${finish}: ${describeAssistantFailure(assistantFailure.error)}`,
+                const error = new Error(
+                    `Historian host recorded an assistant error${finish}: ${describeAssistantFailure(assistantFailure?.error ?? hostError)}`,
+                    hostError === undefined ? undefined : { cause: hostError },
                 );
+                annotateSubagentInvocationError(error, {
+                    attemptedModel: handle.attemptedModel,
+                    modelConfigKey: handle.modelConfigKey,
+                    hostError,
+                });
+                throw error;
             }
             const text = extractLatestAssistantText(messages);
             const latest = Array.isArray(messages)
@@ -263,11 +324,17 @@ export function createV1HiddenCompletionExecutor(
                     undefined,
                     info.finish ?? info.finish_reason ?? info.finishReason,
                 ),
+                attemptedModel: handle.attemptedModel,
+                modelConfigKey: handle.modelConfigKey,
+                ...(hostError === undefined ? {} : { hostError }),
             };
         },
         async close(handle, settlement) {
             if (handle?.id) {
+                rememberV1HiddenRun(handle.id, undefined);
                 historianChildren.delete(handle.id);
+                hostErrors.delete(handle.id);
+                runIdentities.delete(handle.id);
                 forgetHistorianOutputCap(handle.id);
             }
             if (!client) return;
@@ -288,6 +355,157 @@ export function historianReasoningBudgetDiagnostic(
     return `historian ran out of output budget while reasoning (length-capped at ${outputTokens} tokens, no text${tokens ? `; ${formatRunTokenLog(tokens)}` : ""}) — set historian.maxTokens or route historian.model to a low-reasoning lane/variant`;
 }
 
+/**
+ * True for the refusal a disposed plugin instance gives to a run it cancels
+ * (OpenCode 2 reloads the plugin on an update). It is a cancellation, not a
+ * failure of the model that was running.
+ */
+function isInstanceDisposal(
+    error: unknown,
+): error is HiddenCompletionRefusal & { code: "hidden_instance_disposed"; terminal: true } {
+    return (
+        error instanceof HiddenCompletionRefusal &&
+        error.terminal &&
+        error.code === "hidden_instance_disposed"
+    );
+}
+
+function historianFallbackChain(args: {
+    model?: ModelInput;
+    fallbackModels?: readonly ModelInput[];
+    fallbackModelId?: string;
+}): ResolvedModelEntry[] {
+    const seen = new Set<string>();
+    const chain: ResolvedModelEntry[] = [];
+    const primary = toModelEntry(args.model);
+    for (const candidateInput of [
+        ...(args.fallbackModels ?? []),
+        ...(!primary && args.fallbackModelId ? [{ model: args.fallbackModelId }] : []),
+    ]) {
+        const candidate = toModelEntry(candidateInput);
+        if (!candidate) continue;
+        const key = `${candidate.model}\u0000${candidate.qualifier ?? ""}`;
+        if (!candidate.model || seen.has(key)) continue;
+        // Different variants of the same model are intentional attempts.
+        if (primary?.model === candidate.model && primary.qualifier === candidate.qualifier) {
+            continue;
+        }
+        seen.add(key);
+        chain.push(candidate);
+    }
+    return chain;
+}
+
+export function configuredHistorianFallbacks(args: {
+    model?: ModelInput;
+    fallbackModels?: readonly ModelInput[];
+}): ResolvedModelEntry[] | undefined {
+    const model = toModelEntry(args.model);
+    if (!model || !parseModelOverride(model.model)) return undefined;
+    return historianFallbackChain(args).filter((candidate) => parseModelOverride(candidate.model));
+}
+
+interface HistorianWindowDecisions {
+    skipped?: ReadonlyMap<number, HistorianWindowSkip>;
+    unfitHints?: ReadonlyMap<number, HistorianWindowSkip>;
+}
+
+function dispatchHistorianWindows(
+    args: { parentSessionId: string; model?: ModelInput; fallbackModels?: readonly ModelInput[] },
+    selected: ReturnType<typeof selectHiddenModelStart>,
+    decisions: HistorianWindowDecisions,
+    logRetryAfter: (message: string) => void,
+) {
+    const known = new Map(
+        Array.from(decisions.skipped?.values() ?? [], (skip) => [skip.modelKey, skip]),
+    );
+    const hints = new Map(
+        Array.from(decisions.unfitHints?.values() ?? [], (skip) => [skip.modelKey, skip]),
+    );
+    const cooling = new Map(hiddenModelCooldowns.live().map((entry) => [entry.model, entry]));
+
+    // Keep the normal retry-after selection. Skip known-unfit windows in its
+    // suffix. A hint can be wrong, so defer it only to a later, different model
+    // that is neither skipped nor cooling down. If the suffix has no attempt left,
+    // select again from the configured models that aren't known to be too small.
+    const plan = (start: typeof selected) => {
+        const fallbackChain = historianFallbackChain({
+            model: start.primary,
+            fallbackModels: start.fallbacks,
+        });
+        const chain = [toModelEntry(start.primary), ...fallbackChain];
+        const skipped = new Map<number, HistorianWindowSkip>();
+        const ready = new Set<string>();
+        for (let index = chain.length - 1; index >= 0; index--) {
+            const model = chain[index]?.model;
+            if (!model || !parseModelOverride(model)) continue;
+            const knownSkip = known.get(model);
+            const hint = hints.get(model);
+            if (knownSkip) skipped.set(index, knownSkip);
+            else if (hint && ready.size > (ready.has(model) ? 1 : 0)) {
+                skipped.set(index, hint);
+            } else if (!cooling.has(model)) ready.add(model);
+        }
+        return { ...start, fallbackChain, skipped, reselected: false };
+    };
+    const initial = plan(selected);
+    if (
+        !initial.skipped.has(0) ||
+        initial.fallbackChain.some(
+            (entry, index) => parseModelOverride(entry.model) && !initial.skipped.has(index + 1),
+        )
+    )
+        return initial;
+    const eligible = [args.model, ...(args.fallbackModels ?? [])].filter(
+        (candidate): candidate is ModelInput => {
+            const model = toModelEntry(candidate)?.model;
+            return model !== undefined && parseModelOverride(model) !== null && !known.has(model);
+        },
+    );
+    if (eligible.length === 0) return initial;
+
+    // First say why the original chain was given up (a model whose window is
+    // too small), then write the retry-pause lines of the replacement chain.
+    // The same provider and model can appear twice in a chain with different
+    // variants (reasoning levels), and a retry pause applies to the model, not
+    // the variant. So collect the pause lines first and write only those for
+    // models this pass will not send to: a line must never say "skipping X"
+    // when a later entry for X is the one that gets the request.
+    const retryNotes: { model: string; message: string }[] = [];
+    const rerun = plan(
+        selectHiddenModelStart(
+            eligible[0],
+            eligible.slice(1),
+            () => {},
+            (message, entry) => retryNotes.push({ model: entry.model, message }),
+        ),
+    );
+    const attempts = new Set(
+        [toModelEntry(rerun.primary), ...rerun.fallbackChain].flatMap((entry, index) =>
+            entry && parseModelOverride(entry.model) && !rerun.skipped.has(index)
+                ? [entry.model]
+                : [],
+        ),
+    );
+    const [nextModel] = attempts;
+    if (nextModel) {
+        for (const skip of initial.skipped.values()) {
+            logSkippedHistorianWindow(args.parentSessionId, skip, nextModel);
+        }
+    }
+    for (const { model, message } of retryNotes) {
+        if (!attempts.has(model)) logRetryAfter(message);
+    }
+    const retry = nextModel && cooling.get(nextModel);
+    if (retry && retry.until > Date.now()) {
+        shared.sessionLog(
+            args.parentSessionId,
+            `historian: trying ${retry.model} during retry-after until ${new Date(retry.until).toISOString()}: no other usable model is ready`,
+        );
+    }
+    return { ...rerun, reselected: true };
+}
+
 export async function runValidatedHistorianPass(args: {
     client: PluginContext["client"] | undefined;
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
@@ -295,6 +513,8 @@ export async function runValidatedHistorianPass(args: {
     parentSessionId: string;
     sessionDirectory: string;
     prompt: string;
+    /** Use `write` to retain message-block cache markers for a later conversational turn. */
+    cacheTail?: import("../../shared/historian-cache").HistorianCacheTail;
     chunk: HistorianValidationChunk;
     priorCompartments: StoredCompartmentRange[];
     sequenceOffset: number;
@@ -307,10 +527,11 @@ export async function runValidatedHistorianPass(args: {
     /**
      * Resolved historian fallback chain ("provider/modelID" entries). When the
      * primary historian model fails (auth, model-not-found, transient network),
-     * each fallback is tried in order. Independent of `fallbackModelId` (which
-     * is a last-ditch single-model retry against the active session model).
+     * each fallback is tried in order. The active session model is eligible
+     * only when no historian primary was configured.
      */
     fallbackModels?: readonly ModelInput[];
+    windowDecisions?: HistorianWindowDecisions;
     callbacks?: HistorianProgressCallbacks;
     /** When true, run a second editor pass after successful historian output
      *  to clean low-signal U: lines and cross-compartment duplicates. If editor
@@ -321,19 +542,46 @@ export async function runValidatedHistorianPass(args: {
     language?: string;
     memoryDomain?: MemoryDomain;
 }): Promise<ValidatedHistorianPassResult> {
-    const firstRun = await runHistorianPrompt({
-        ...args,
-        dumpLabel: `${args.dumpLabelBase}-initial`,
-        modelOverride: args.model,
-        agentId: args.agentId,
-    });
+    const logHistorianRetryAfter = (message: string) =>
+        shared.sessionLog(args.parentSessionId, message);
+    const initialRetryNotes: string[] = [];
+    const selected = selectHiddenModelStart(args.model, args.fallbackModels, (message) =>
+        initialRetryNotes.push(message),
+    );
+    const dispatchPlan =
+        args.windowDecisions &&
+        dispatchHistorianWindows(args, selected, args.windowDecisions, logHistorianRetryAfter);
+    if (!dispatchPlan?.reselected) {
+        for (const message of initialRetryNotes) logHistorianRetryAfter(message);
+    }
+    const start = dispatchPlan ?? selected;
+    args = { ...args, model: start.primary, fallbackModels: start.fallbacks };
+    const skippedPrimary = dispatchPlan?.skipped.get(0);
+    const firstRun: HistorianRunResult = skippedPrimary
+        ? {
+              ok: false,
+              error: skippedPrimary.reason,
+              failureReason: skippedPrimary.reason,
+          }
+        : await runHistorianPrompt({
+              ...args,
+              dumpLabel: `${args.dumpLabelBase}-initial`,
+              modelOverride: args.model,
+              agentId: args.agentId,
+          });
     if (!firstRun.ok || !firstRun.result) {
         if (firstRun.refusal?.terminal)
-            return { ok: false, error: firstRun.error ?? firstRun.refusal.message };
+            return {
+                ok: false,
+                error: firstRun.error ?? firstRun.refusal.message,
+                failureReason: firstRun.failureReason ?? "provider_error",
+            };
         return runFallbackHistorianPass({
             ...args,
+            dispatchPlan,
             prompt: args.prompt,
             error: firstRun.error ?? "historian run failed",
+            failureReason: firstRun.failureReason ?? "provider_error",
             dumpPaths: [firstRun.dumpPath],
         });
     }
@@ -375,11 +623,17 @@ export async function runValidatedHistorianPass(args: {
     });
     if (!repairRun.ok || !repairRun.result) {
         if (repairRun.refusal?.terminal)
-            return { ok: false, error: repairRun.error ?? repairRun.refusal.message };
+            return {
+                ok: false,
+                error: repairRun.error ?? repairRun.refusal.message,
+                failureReason: repairRun.failureReason ?? "provider_error",
+            };
         return runFallbackHistorianPass({
             ...args,
+            dispatchPlan,
             prompt: repairPrompt,
             error: repairRun.error ?? "historian repair run failed",
+            failureReason: repairRun.failureReason ?? "provider_error",
             dumpPaths: [firstRun.dumpPath, repairRun.dumpPath],
         });
     }
@@ -409,8 +663,10 @@ export async function runValidatedHistorianPass(args: {
 
     return runFallbackHistorianPass({
         ...args,
+        dispatchPlan,
         prompt: repairPrompt,
         error: repairValidation.error ?? "invalid compartment output",
+        failureReason: repairValidation.error ?? "parse_failed",
         dumpPaths: [firstRun.dumpPath, repairRun.dumpPath],
     });
 }
@@ -514,6 +770,8 @@ async function runHistorianPrompt(args: {
     language?: string;
     memoryDomain?: MemoryDomain;
     modelOverride?: ModelInput;
+    /** Use `write` to retain cache markers when a later turn can reuse the complete user block. */
+    cacheTail?: import("../../shared/historian-cache").HistorianCacheTail;
     /** Agent identifier to route the request to. Defaults to HISTORIAN_AGENT.
      *  Use HISTORIAN_EDITOR_AGENT for the second pass in two-pass mode. */
     agentId?: string;
@@ -548,6 +806,10 @@ async function runHistorianPrompt(args: {
         sessionDirectory,
         "historian",
     );
+    // OpenCode 1 keeps the host's historical cache behavior; OpenCode 2 can
+    // omit the one-shot body tail while still caching its configured system prompt.
+    const cacheTail =
+        args.cacheTail ?? (executor.capabilities.harness === "opencode2" ? "skip" : undefined);
     let promptSettled = false;
     let hadUnsettledPrompt = false;
     const startedAt = Date.now();
@@ -557,13 +819,15 @@ async function runHistorianPrompt(args: {
         status: SubagentInvocationStatus;
         messages?: unknown[];
         error?: unknown;
+        hostError?: unknown;
     }): number | null => {
         if (invocationRecorded) return null;
         invocationRecorded = true;
+        const configuredModel = toModelEntry(modelOverride);
         const actualModelRef =
             completion?.providerId && completion.modelId
                 ? `${completion.providerId}/${completion.modelId}`
-                : null;
+                : (handle?.attemptedModel ?? configuredModel?.model ?? null);
         const usedConfiguredFallback =
             actualModelRef !== null &&
             (fallbackModels ?? []).some(
@@ -588,6 +852,10 @@ async function runHistorianPrompt(args: {
                       modelId: completion.modelId,
                   }
                 : {}),
+            attemptedModel: handle?.attemptedModel ?? modelOverride,
+            configuredModels: fallbackModels,
+            modelConfigKey: handle?.modelConfigKey ?? configuredModel?.sourceConfigKey,
+            hostError: params.hostError ?? completion?.hostError,
             error: params.error,
             parentInvocationId:
                 agentId === HISTORIAN_EDITOR_AGENT ? (parentInvocationId ?? null) : null,
@@ -621,6 +889,7 @@ async function runHistorianPrompt(args: {
         return {
             ok: false,
             error: `Historian failed while processing this session: ${preOpenFailure}`,
+            failureReason: preOpenFailure,
         };
     }
 
@@ -656,7 +925,11 @@ async function runHistorianPrompt(args: {
                 status: "failed",
                 error: "Historian could not create its child session.",
             });
-            return { ok: false, error: "Historian could not create its child session." };
+            return {
+                ok: false,
+                error: "Historian could not create its child session.",
+                failureReason: "provider_error",
+            };
         }
 
         for (let retryIndex = 0; retryIndex <= MAX_HISTORIAN_RETRIES; retryIndex += 1) {
@@ -665,6 +938,9 @@ async function runHistorianPrompt(args: {
                     client,
                     {
                         path: { id: agentSessionId },
+                        ...(cacheTail !== undefined
+                            ? { cacheTail: retryIndex > 0 ? "write" : cacheTail }
+                            : {}),
                         query: { directory: sessionDirectory },
                         body: {
                             // Use the specified agent (HISTORIAN_AGENT by default, or
@@ -693,11 +969,15 @@ async function runHistorianPrompt(args: {
                                     parentSessionId,
                                 });
                                 if (failure) throw new Error(failure);
+                                logHistorianPromptSizes(parentSessionId, system, prompt);
                                 return executor.attempt(opened, request);
                             },
                             { childSessionId: opened.childSessionId },
                         ),
                         timeoutMs: timeoutMs ?? DEFAULT_HISTORIAN_TIMEOUT_MS,
+                        // A provider's spelling suggestion may name an unconfigured, costly model.
+                        // Only the configured historian fallback chain may select a different model.
+                        allowModelSuggestions: false,
                         // When modelOverride is set we're already in the last-ditch retry
                         // path; iterating fallbacks again would be redundant.
                         fallbackModels: modelOverride ? undefined : fallbackModels,
@@ -714,13 +994,23 @@ async function runHistorianPrompt(args: {
             } catch (error: unknown) {
                 hadUnsettledPrompt = true;
                 promptSettled = false;
+                if (isInstanceDisposal(error)) throw error;
                 const errorMsg = getErrorMessage(error);
                 shared.sessionLog(
                     parentSessionId,
-                    `historian: prompt attempt ${retryIndex + 1} failed: ${errorMsg}`,
+                    `historian: prompt attempt ${retryIndex + 1} failed:${hiddenTerminalFailureLogFields(error)} ${errorMsg}`,
                 );
+                // Setup can also refuse when too little time remains to send the prompt.
+                // Neither case is a transient provider error, even if the text says "timeout".
                 const shouldRetry =
-                    retryIndex < MAX_HISTORIAN_RETRIES && isTransientHistorianPromptError(errorMsg);
+                    retryIndex < MAX_HISTORIAN_RETRIES &&
+                    !(
+                        error instanceof HiddenCompletionRefusal &&
+                        error.code === "hidden_setup_timeout"
+                    ) &&
+                    (executor.capabilities.harness === "opencode2"
+                        ? isTransientHiddenHistorianFailure(error)
+                        : isTransientHistorianPromptError(errorMsg));
                 if (!shouldRetry) {
                     throw error;
                 }
@@ -728,13 +1018,14 @@ async function runHistorianPrompt(args: {
                 const backoffMs = getHistorianRetryBackoffMs(retryIndex);
                 shared.sessionLog(
                     parentSessionId,
-                    `historian retry ${retryIndex + 1}/${MAX_HISTORIAN_RETRIES} after ${backoffMs}ms: ${errorMsg}`,
+                    `historian retry ${retryIndex + 1}/${MAX_HISTORIAN_RETRIES} after ${backoffMs}ms:${hiddenTerminalFailureLogFields(error)} ${errorMsg}`,
                 );
                 await sleep(backoffMs);
             }
         }
 
         completion = await executor.collect(handle, 50);
+        hiddenModelCooldowns.succeeded(handle.attemptedModel ?? toModelEntry(modelOverride)?.model);
         const lengthCapped = completion.lengthCapped;
         const tokens = {
             ...runTokenLog(undefined, args.maxOutputTokens),
@@ -761,9 +1052,15 @@ async function runHistorianPrompt(args: {
             status: emptyError ? "empty" : "completed",
             messages: completion.messages,
             error: emptyError,
+            hostError: completion.hostError,
         });
         if (emptyError && (!reasoningResult || lengthCapped)) {
-            return { ok: false, error: emptyError, invocationId: invocationId ?? undefined };
+            return {
+                ok: false,
+                error: emptyError,
+                failureReason: "empty_output",
+                invocationId: invocationId ?? undefined,
+            };
         }
 
         // The empty-output guard above returns when neither text nor reasoning came back.
@@ -772,29 +1069,46 @@ async function runHistorianPrompt(args: {
             return {
                 ok: false,
                 error: emptyError ?? "Historian returned no assistant output.",
+                failureReason: "empty_output",
                 invocationId: invocationId ?? undefined,
             };
         }
         const dumpPath = dumpHistorianResponse(
             parentSessionId,
-            sessionDirectory,
             dumpLabel ?? "historian-response",
             result,
         );
         return { ok: true, result, dumpPath, invocationId: invocationId ?? undefined };
     } catch (modelError: unknown) {
+        if (isInstanceDisposal(modelError)) {
+            recordInvocation({ status: "aborted", error: modelError });
+            return {
+                ok: false,
+                error: modelError.message,
+                failureReason: modelError.code,
+                refusal: modelError,
+            };
+        }
+        hiddenModelCooldowns.record(
+            handle?.attemptedModel ?? toModelEntry(modelOverride)?.model,
+            modelError,
+        );
         const desc = describeError(modelError);
         shared.sessionLog(
             parentSessionId,
-            `historian prompt failed: ${desc.brief} promptLength=${prompt.length}${desc.stackHead ? ` stackHead="${desc.stackHead}"` : ""}`,
+            `historian prompt failed:${hiddenTerminalFailureLogFields(modelError)} ${desc.brief} promptLength=${prompt.length}${desc.stackHead ? ` stackHead="${desc.stackHead}"` : ""}`,
         );
         recordInvocation({
             status: failedInvocationStatus(modelError),
             error: modelError,
         });
+        const failureMessage = getErrorMessage(modelError);
         return {
             ok: false,
             error: `Historian failed while processing this session: ${desc.brief}`,
+            failureReason: PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(failureMessage)
+                ? failureMessage
+                : externalHistorianFailureReason(modelError, "exception"),
             ...(modelError instanceof HiddenCompletionRefusal ? { refusal: modelError } : {}),
         };
     } finally {
@@ -829,7 +1143,7 @@ async function runFallbackHistorianPass(args: {
     model?: ModelInput;
     /**
      * Configured historian fallback chain (e.g. `anthropic/claude-sonnet-4-6`),
-     * tried IN ORDER before the session-model last resort. Each candidate's
+     * tried in order without adding the session model. Each candidate's
      * output is validated — empty or unparseable output (e.g. a misconfigured
      * primary that returns nothing, or a model that replies conversationally
      * instead of emitting compartments) escalates to the next candidate rather
@@ -837,52 +1151,47 @@ async function runFallbackHistorianPass(args: {
      */
     fallbackModels?: readonly ModelInput[];
     /**
-     * The live session provider/model, used as the absolute last resort AFTER
-     * the configured chain is exhausted.
+     * The live session provider/model, used only when no primary is configured.
      */
     fallbackModelId?: string;
     callbacks?: HistorianProgressCallbacks;
+    dispatchPlan?: ReturnType<typeof dispatchHistorianWindows>;
     agentId?: string;
     error: string;
+    failureReason?: string;
     language?: string;
     dumpPaths: Array<string | undefined>;
 }): Promise<ValidatedHistorianPassResult> {
     // Ordered escalation that matches the intended fallback policy:
-    //   configured fallback_models (in order)  →  live session model (last resort)
+    //   configured fallback_models (in order); only an absent primary permits
+    //   the session model. A configured primary owns the complete allowed chain.
     // The primary model already ran (and was repaired) before we get here.
     // Validation gates EVERY candidate, so a model that returns no usable
     // compartments escalates to the next instead of ending the pass — this is
     // exactly the path a misconfigured/empty-returning primary needs, since an
     // empty-but-successful response never throws and so never triggers the
     // throw-based chain inside the prompt call.
-    const seen = new Set<string>();
-    const chain: ResolvedModelEntry[] = [];
-    const primary = toModelEntry(args.model);
-    for (const candidateInput of [
-        ...(args.fallbackModels ?? []),
-        ...(args.fallbackModelId ? [{ model: args.fallbackModelId }] : []),
-    ]) {
-        const candidate = toModelEntry(candidateInput);
-        if (!candidate) continue;
-        const key = `${candidate.model}\u0000${candidate.qualifier ?? ""}`;
-        if (!candidate.model || seen.has(key)) continue;
-        // Do not repeat the primary attempt, but keep the same model when its
-        // fallback intentionally selects a different variant.
-        if (primary?.model === candidate.model && primary.qualifier === candidate.qualifier) {
-            continue;
-        }
-        seen.add(key);
-        chain.push(candidate);
-    }
+    const chain = args.dispatchPlan?.fallbackChain ?? historianFallbackChain(args);
     if (chain.length === 0) {
-        return { ok: false, error: args.error };
+        return {
+            ok: false,
+            error: args.error,
+            failureReason: args.failureReason ?? "provider_error",
+        };
     }
 
     let lastError = args.error;
+    let lastFailureReason = args.failureReason ?? "provider_error";
     for (let i = 0; i < chain.length; i += 1) {
         const modelOverride = chain[i];
         const modelId = modelOverride.model;
-        if (!parseModelOverride(modelId)) continue;
+        if (args.dispatchPlan?.skipped.has(i + 1) || !parseModelOverride(modelId)) continue;
+        logSkippedHistorianWindows(
+            args.parentSessionId,
+            args.dispatchPlan?.skipped,
+            i + 1,
+            modelId,
+        );
 
         const isSessionModelLastResort = modelId === args.fallbackModelId && i === chain.length - 1;
         shared.sessionLog(
@@ -909,7 +1218,14 @@ async function runFallbackHistorianPass(args: {
             accountingTask: isSessionModelLastResort ? "fallback-session" : "fallback",
         });
         if (!fallbackRun.ok || !fallbackRun.result) {
+            if (fallbackRun.refusal?.terminal)
+                return {
+                    ok: false,
+                    error: fallbackRun.error ?? fallbackRun.refusal.message,
+                    failureReason: fallbackRun.failureReason ?? "provider_error",
+                };
             lastError = fallbackRun.error ?? lastError;
+            lastFailureReason = fallbackRun.failureReason ?? "provider_error";
             continue;
         }
 
@@ -927,10 +1243,11 @@ async function runFallbackHistorianPass(args: {
             return { ...fallbackValidation, invocationId: fallbackRun.invocationId ?? null };
         }
         lastError = fallbackValidation.error ?? lastError;
+        lastFailureReason = fallbackValidation.error ?? "parse_failed";
         // Keep the dump for debugging; escalate to the next candidate.
     }
 
-    return { ok: false, error: lastError };
+    return { ok: false, error: lastError, failureReason: lastFailureReason };
 }
 
 /**
@@ -1034,20 +1351,22 @@ function cleanupHistorianDump(sessionId: string, dumpPath?: string): void {
     }
 }
 
-function dumpHistorianResponse(
-    sessionId: string,
-    directory: string,
-    label: string,
-    text: string,
-): string | undefined {
+/**
+ * Save one historian response for debugging. The caller deletes the file again
+ * when the response passes validation, so only failed passes leave a dump.
+ *
+ * Dumps go to the session's directory under the OS temp dir, next to the
+ * plugin log, and never into the project: they belong to the session (which
+ * can move between projects), and the model never reads them. A write failure
+ * is logged and returns undefined; the historian pass carries on without a
+ * dump.
+ */
+function dumpHistorianResponse(sessionId: string, label: string, text: string): string | undefined {
     try {
-        const dumpDir = historianResponseDumpDir(directory);
+        const dumpDir = getMagicContextHistorianSessionDir(sessionId);
         mkdirSync(dumpDir, { recursive: true });
-        // Keep the transient dump dir out of the user's git status.
-        ensureCortexKitArtifactGitignore(directory);
-        const safeSessionId = sanitizeDumpName(sessionId);
         const safeLabel = sanitizeDumpName(label);
-        const dumpPath = join(dumpDir, `${safeSessionId}-${safeLabel}-${Date.now()}.xml`);
+        const dumpPath = join(dumpDir, `${safeLabel}-${Date.now()}.xml`);
         writeFileSync(dumpPath, text, "utf8");
         shared.sessionLog(sessionId, "compartment agent: historian response dumped", {
             label,

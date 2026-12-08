@@ -1,15 +1,24 @@
 import {
     type ContextDatabase,
+    clearDetectedContextLimit,
     getOrCreateSessionMeta,
+    getOverflowState,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
+import { clearInjectionCache } from "../../hooks/magic-context/inject-compartments";
+import { dropSlot } from "../../hooks/magic-context/lkg-slot";
 import type { TransformDeps } from "../../hooks/magic-context/transform";
+import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { sessionLog } from "../../shared/logger";
 import {
     isSuccessfulProviderCompletion,
     providerResponseFailed,
 } from "../../shared/provider-response-completion";
-import { type UsageReading, usageReadingMatchesDraft } from "./usage-reading";
+import {
+    type UsageReading,
+    type UsageReadingInput,
+    usageReadingMatchesDraft,
+} from "./usage-reading";
 
 export interface PersistV2UsageReadingArgs {
     db: ContextDatabase;
@@ -17,12 +26,18 @@ export interface PersistV2UsageReadingArgs {
     draftModel: { providerID: string; id: string };
     reading: UsageReading;
     contextUsageMap: TransformDeps["contextUsageMap"];
+    /**
+     * The window resolver the reading was measured with. When this reading
+     * clears a detected limit, the reading's window is resolved again with it,
+     * so the recorded percentage is not computed against the cleared limit.
+     */
+    limitFor?: UsageReadingInput["limitFor"];
 }
 
 /**
  * Record the usage OpenCode stored for the latest completed reply.
  *
- * The reading is the prompt size of a request the provider accepted, so it is
+ * An unmarked `reading` is the prompt size of a request the provider accepted, so it is
  * real pressure at any size. It is never compared with the configured window:
  * that window can be smaller than what the model actually serves, and a reading
  * past it is real overflow of the user's limit for the scheduler to handle.
@@ -68,30 +83,88 @@ export function persistV2UsageReading(args: PersistV2UsageReadingArgs): void {
         !providerResponseFailed(completion) &&
         (reading.inputTokens > 0 || isSuccessfulProviderCompletion(completion));
     const responseTime = served && reading.completed;
+    // Without usage for each run, the server sum does not measure one context size.
+    if (reading.serverFallback) {
+        if (responseTime) updateSessionMeta(db, sessionID, { lastResponseTime: responseTime });
+        sessionLog(
+            sessionID,
+            `v2 usage: ignored server-fallback reply inputTokens=${reading.inputTokens} (${reading.serverFallbackInvalidUsage ? "invalid server-fallback usage marker" : "sum of two server runs"}); keeping previous reading`,
+        );
+        return;
+    }
     if (reading.inputTokens <= 0 || !Number.isFinite(reading.limit) || reading.limit <= 0) {
         if (responseTime) updateSessionMeta(db, sessionID, { lastResponseTime: responseTime });
         return;
     }
-    const percentage = (reading.inputTokens / reading.limit) * 100;
+    let limit = reading.limit;
+    const readingModel = reading.modelKey ?? draftModelKey;
+    if (served && clearDisprovedDetectedLimit(db, sessionID, readingModel, reading.inputTokens)) {
+        const slash = readingModel.indexOf("/");
+        const relimit =
+            slash > 0
+                ? args.limitFor?.(readingModel.slice(0, slash), readingModel.slice(slash + 1))
+                : undefined;
+        if (typeof relimit === "number" && Number.isFinite(relimit) && relimit > 0) {
+            limit = relimit;
+        }
+    }
+    const percentage = (reading.inputTokens / limit) * 100;
     const updates: Parameters<typeof updateSessionMeta>[2] = {
         lastContextPercentage: percentage,
         lastInputTokens: reading.inputTokens,
-        lastUsageContextLimit: reading.limit,
+        lastUsageContextLimit: limit,
         lastObservedModelKey: reading.modelKey ?? draftModelKey,
     };
     if (responseTime) updates.lastResponseTime = responseTime;
     updateSessionMeta(db, sessionID, updates);
     sessionLog(
         sessionID,
-        `v2 usage: inputTokens=${reading.inputTokens} contextLimit=${reading.limit} percentage=${percentage} responseModel=${reading.modelKey ?? "legacy"} draftContextLimit=${reading.admissionLimit} pressure=${readingMatchesDraft ? "current" : "stale-model-ignored"}`,
+        `v2 usage: inputTokens=${reading.inputTokens} contextLimit=${limit} percentage=${percentage} responseModel=${reading.modelKey ?? "legacy"} draftContextLimit=${reading.admissionLimit} pressure=${readingMatchesDraft ? "current" : "stale-model-ignored"}`,
     );
     if (readingMatchesDraft) {
         args.contextUsageMap.set(sessionID, {
             usage: { inputTokens: reading.inputTokens, percentage },
             hasUsageTokens: true,
-            updatedAt: Date.now(),
+            // The reply can be loaded after a later history publication. Date
+            // its usage by completion, not this pass's delayed read from the store.
+            updatedAt: reading.completed || Date.now(),
         });
     } else {
         args.contextUsageMap.delete(sessionID);
     }
+}
+
+/**
+ * A limit learned from an earlier overflow error is stale once the provider
+ * accepts a larger request on the same model, whatever the configured window
+ * says, so it is cleared; OpenCode 1 and Pi apply the same rule to their usage
+ * events. A limit with no model key is cleared too, as on OpenCode 1. The
+ * recovery flag is left alone: it ends on the pass whose request fits.
+ *
+ * The process's replay of the last served request and its cached history
+ * injection are dropped with the limit, as OpenCode 1 does when its usage
+ * event clears it, so no later pass replays state cached before the change.
+ */
+function clearDisprovedDetectedLimit(
+    db: ContextDatabase,
+    sessionID: string,
+    readingModel: string,
+    inputTokens: number,
+): boolean {
+    const stored = getOverflowState(db, sessionID);
+    if (
+        stored.detectedContextLimit <= 0 ||
+        inputTokens <= stored.detectedContextLimit ||
+        (stored.detectedContextLimitModelKey !== null &&
+            stored.detectedContextLimitModelKey !== piModelRefToCanonical(readingModel))
+    )
+        return false;
+    clearDetectedContextLimit(db, sessionID);
+    dropSlot(sessionID, "session-cache-invalidated");
+    clearInjectionCache(sessionID);
+    sessionLog(
+        sessionID,
+        `v2 usage: detected limit ${stored.detectedContextLimit} invalidated by a successful ${inputTokens}-token request on ${readingModel}; using catalog/default`,
+    );
+    return true;
 }

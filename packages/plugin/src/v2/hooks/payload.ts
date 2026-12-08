@@ -1,9 +1,20 @@
 import { isDroppedToolOutput } from "../../hooks/magic-context/ctx-reduce-nudge";
+import {
+    isCoveredInstructionRow,
+    markCoveredInstructionRow,
+    markHostInstructionRow,
+} from "../../hooks/magic-context/host-served-rows";
 import { modelAcceptsEmptyContent } from "../../hooks/magic-context/sentinel";
+import { markServedShapeRepair } from "../../hooks/magic-context/served-shape-repair";
+import { getEmptyImageParts } from "../../hooks/magic-context/strip-content";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import { log, sessionLog } from "../../shared/logger";
-import { hostMediaAsset } from "../fold/host-media";
+import { isRecord } from "../../shared/record-type-guard";
+import { hostMediaAsset, hostMediaFromEncoded } from "../fold/host-media";
+import type { SupersessionRow } from "../fold/instruction-supersession";
+import { nativeRowID } from "../fold/native-replay";
 import { isToolError, toolErrorText, toolStateContent } from "../tool-result";
+import { stripCopiedTagNotation } from "./copied-tag-notation";
 import type { SessionContext, V2Message } from "./types";
 
 export const HEAD_IDS = ["__magic_context_v2_m0__", "__magic_context_v2_m1__"] as const;
@@ -27,6 +38,70 @@ function rejectContentPart(message: MessageLike, part: Part, reason: string): vo
     else log(text);
 }
 
+/** Session, message and part positions whose media repair has been logged. */
+const mediaRepairLogged = new Set<string>();
+
+/**
+ * The note sent in place of a media part for which no host asset can be built. The part
+ * may come from the current turn as well as from restored history, so the wording says
+ * only that the attachment could not be passed on. It depends only on the part, so every
+ * request that still carries such a part gets the same bytes and the prompt cache keeps
+ * the corrected prefix.
+ */
+export function unpassableAttachmentNote(name: string | undefined, mediaType: string): string {
+    return `[Attachment ${name ? `"${name}" ` : ""}(${mediaType}) could not be passed to the model]`;
+}
+
+/**
+ * A media part holding no host asset instance, made acceptable to the host. Rebuilt in the
+ * host's own asset class when possible: the JSON form of an asset (`{ source, ... }`, what
+ * `Media.Asset.toJSON` emits, for example after the Rust module echoes a message) through
+ * the host's codec, or the flat `{ mediaType, data }` shape an older build's restore
+ * produced. Only when no asset can be built does it become a note. Logged once per part.
+ */
+function repairMediaPart(
+    message: MessageLike,
+    partIndex: number,
+    part: Part,
+    logRepair: boolean,
+): Part {
+    const media = isRecord(part.media) ? part.media : undefined;
+    const source = isRecord(media?.source) ? media.source : undefined;
+    const mediaType = [part.mediaType, media?.mediaType, source?.mediaType].find(
+        (value): value is string => typeof value === "string",
+    );
+    let asset: object | string = "the part has neither an encoded asset nor inline data";
+    if (media && source) asset = hostMediaFromEncoded(media);
+    else if (part.media === undefined && typeof part.data === "string" && mediaType)
+        asset = hostMediaAsset(part.data, mediaType);
+    const sessionID = typeof message.info.sessionID === "string" ? message.info.sessionID : "";
+    const key = JSON.stringify([sessionID, message.info.id ?? null, partIndex]);
+    if (logRepair && !mediaRepairLogged.has(key)) {
+        mediaRepairLogged.add(key);
+        const where = `message=${String(message.info.id ?? "<head>")} part=${partIndex} mediaType=${mediaType ?? "unknown"} fields=${Object.keys(part).join(",")}`;
+        const text =
+            typeof asset === "string"
+                ? `v2 context replaced a media part that has no host asset by a note: ${where} reason=${JSON.stringify(asset)}`
+                : `v2 context rebuilt a media part that had no host asset instance: ${where}`;
+        if (sessionID) sessionLog(sessionID, text);
+        else log(text);
+    }
+    if (typeof asset !== "string") {
+        // The JSON form keeps every key in place; only `media` gets the host's instance.
+        if (media) return { ...part, media: asset };
+        // The flat shape gets the key order of the host's own rendering of an attachment:
+        // type, media, then the part's other keys (filename, metadata).
+        const { type: _type, mediaType: _mediaType, data: _data, ...rest } = part;
+        return { type: "media", media: asset, ...rest };
+    }
+    const name = typeof part.filename === "string" ? part.filename : undefined;
+    return {
+        type: "text",
+        text: unpassableAttachmentNote(name, mediaType ?? "unknown media type"),
+        ...(part.cache === undefined ? {} : { cache: part.cache }),
+    };
+}
+
 /** Sessions whose empty-text omission has been logged in this process. */
 const emptyTextOmissionLogged = new Set<string>();
 
@@ -45,8 +120,9 @@ function placeCacheHint(content: Part[], hint: unknown): void {
 }
 
 /**
- * Final guard for canonical Anthropic: take every text part whose text is
- * exactly empty out of `content`, and return how many it took. Anthropic
+ * Take eligible empty text parts out of `content` and return how many were
+ * removed. For provider `anthropic`, remove all empty text parts; otherwise,
+ * remove only image replacements whose saved marker is empty. Anthropic
  * rejects an empty text block with HTTP 400, and OpenCode 2 forwards one in a
  * `system` row as is (see `wholeMessageNeutralizationRemoves` in
  * hooks/magic-context/sentinel.ts, which keeps the pipeline from producing
@@ -55,12 +131,16 @@ function placeCacheHint(content: Part[], hint: unknown): void {
  * moves to this message, or to the previous rendered message when nothing is
  * left here (`placeCacheHint`).
  */
-function removeEmptyTextParts(content: Part[], rendered: V2Message[]): number {
+function removeEmptyTextParts(
+    content: Part[],
+    rendered: V2Message[],
+    mayRemove: (part: Part) => boolean,
+): number {
     let hint: unknown;
     let removed = 0;
     for (let index = content.length - 1; index >= 0; index -= 1) {
         const part = content[index];
-        if (part?.type !== "text" || part.text !== "") continue;
+        if (part?.type !== "text" || part.text !== "" || !mayRemove(part)) continue;
         if (hint === undefined) hint = part.cache;
         content.splice(index, 1);
         removed += 1;
@@ -101,15 +181,55 @@ function containsHostInstance(value: unknown): boolean {
 /** Deep copy that keeps class instances by reference, so a pipeline edit to the copy cannot
  * reach the host's draft while the host's own objects survive the round trip. */
 export function clonePreservingInstances<T>(value: T): T {
-    if (isHostInstance(value)) return value;
-    if (Array.isArray(value)) return value.map(clonePreservingInstances) as T;
+    return cloneCounting(value, undefined);
+}
+
+/** {@link clonePreservingInstances} that also estimates the heap the copy keeps alive, in
+ * the same walk. Strings are charged at two bytes per UTF-16 code unit, as the other
+ * process-local caches charge them; arrays and objects get a base allowance plus one per
+ * element or property; class instances kept by reference are charged for the data they
+ * reach. An estimate for cache budgets, not an exact heap measurement. */
+export function clonePreservingInstancesMeasured<T>(value: T): { copy: T; bytes: number } {
+    const meter = { bytes: 0 };
+    const copy = cloneCounting(value, meter);
+    return { copy, bytes: meter.bytes };
+}
+
+function cloneCounting<T>(value: T, meter: { bytes: number } | undefined): T {
+    if (isHostInstance(value)) {
+        if (meter) meter.bytes += instanceBytes(value, new WeakSet());
+        return value;
+    }
+    if (Array.isArray(value)) {
+        if (meter) meter.bytes += 16 + 8 * value.length;
+        return value.map((entry) => cloneCounting(entry, meter)) as T;
+    }
     if (value && typeof value === "object") {
         const copy: Part = {};
-        for (const [key, entry] of Object.entries(value))
-            copy[key] = clonePreservingInstances(entry);
+        if (meter) meter.bytes += 32;
+        for (const [key, entry] of Object.entries(value)) {
+            if (meter) meter.bytes += 16;
+            copy[key] = cloneCounting(entry, meter);
+        }
         return copy as T;
     }
+    if (meter) meter.bytes += typeof value === "string" ? 2 * value.length : 8;
     return value;
+}
+
+/** Estimated bytes a shared class instance reaches: binary buffers at their byte length,
+ * strings and other values as in {@link clonePreservingInstancesMeasured}, plus object and
+ * field allowances. Each object is charged once. */
+function instanceBytes(value: unknown, seen: WeakSet<object>): number {
+    if (typeof value === "string") return 2 * value.length;
+    if (!value || typeof value !== "object") return 8;
+    if (seen.has(value)) return 0;
+    seen.add(value);
+    if (ArrayBuffer.isView(value)) return value.byteLength;
+    if (value instanceof ArrayBuffer) return value.byteLength;
+    let bytes = 32;
+    for (const entry of Object.values(value)) bytes += 16 + instanceBytes(entry, seen);
+    return bytes;
 }
 
 /** Content key that ignores prototypes and toJSON, so a part and its structuredClone agree. */
@@ -177,11 +297,21 @@ function contentValueAttachments(value: Part[]): Part[] {
  * result loses its files too: a drop exists to take the result out of the context, and an
  * image kept next to its drop placeholder would still be billed.
  */
-function rebuildFileContent(value: Part[], output: string): Part {
+function rebuildFileContent(value: Part[], output: string, attachments?: unknown): Part {
     if (isDroppedToolOutput(output)) return { type: "text", value: output };
     const rebuilt: Part[] = [];
     let placed = false;
     for (const item of value) {
+        // Processed-image stripping removes projected attachments. Honor that
+        // decision without reconstructing or changing any surviving host file.
+        if (
+            item?.type === "file" &&
+            Array.isArray(attachments) &&
+            !attachments.some(
+                (attachment) => attachment?.url === item.uri && attachment?.mime === item.mime,
+            )
+        )
+            continue;
         if (item?.type !== "text") {
             rebuilt.push(item);
             continue;
@@ -198,7 +328,18 @@ function rebuildFileContent(value: Part[], output: string): Part {
  * Only native tool parts allocate tags; feeding a bare tool_result can replay an
  * existing tag but cannot create one. The inverse projection preserves host metadata.
  */
-export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<string> = new Set()) {
+export function adaptPayload(
+    draft: SessionContext,
+    syntheticIDs: ReadonlySet<string> = new Set(),
+    messageTimes: ReadonlyMap<string, MessageLike["info"]["time"]> = new Map(),
+    /**
+     * Attach the times as a non-enumerable `info.time`: readable by the saved
+     * copy's anchor search, but left out of the content digests and of every
+     * copy of the message, as if the message carried no time.
+     */
+    hiddenTimes = false,
+    instructionRows: ReadonlyMap<string, SupersessionRow> = new Map(),
+) {
     const existingHeads = new Map(
         draft.messages.filter((m) => HEAD_IDS.some((id) => m.id === id)).map((m) => [m.id, m]),
     );
@@ -317,6 +458,7 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
     const messages: MessageLike[] = [];
     for (const message of source) {
         const parts: Part[] = [];
+        const copiedTagOnly: Array<{ index: number; text: string }> = [];
         for (const content of message.content) {
             if (paired.has(content)) continue;
             const part =
@@ -324,7 +466,25 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                 (content.type === "tool-result"
                     ? nativeTool(undefined, { part: content, message })
                     : clonePreservingInstances(content));
-            if (message.id && admittedIDs.has(message.id)) part.synthetic = true;
+            // Assistant text only: reasoning, tool calls and tool results keep their
+            // bytes (signed thinking must replay exactly as the provider sent it).
+            if (
+                message.role === "assistant" &&
+                part.type === "text" &&
+                typeof part.text === "string"
+            ) {
+                if (
+                    !modelAcceptsEmptyContent(draft.model.providerID) &&
+                    part.text.trim().length > 0 &&
+                    stripCopiedTagNotation(part.text).trim().length === 0
+                )
+                    copiedTagOnly.push({ index: parts.length, text: part.text });
+                part.text = stripCopiedTagNotation(
+                    part.text,
+                    modelAcceptsEmptyContent(draft.model.providerID),
+                );
+            }
+            if (message.id && syntheticIDs.has(message.id)) part.synthetic = true;
             parts.push(part);
         }
         if (!parts.length && message.content.length) continue;
@@ -342,6 +502,9 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                 id: message.id,
                 sessionID: draft.sessionID,
                 role: message.role,
+                // Internal observation only: commit() projects content, not info,
+                // back to the host's provider draft.
+                time: message.id ? messageTimes.get(message.id) : undefined,
                 // No `tools`: on this host `draft.tools` is the full definition of every
                 // tool, not the per-message on/off map an OpenCode 1 message carries, so
                 // no reader of `info.tools` can learn anything from it. Copied onto each
@@ -355,18 +518,39 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
             },
             parts,
         };
+        if (hiddenTimes && mapped.info.time !== undefined) {
+            const time = mapped.info.time;
+            delete mapped.info.time;
+            Object.defineProperty(mapped.info, "time", {
+                value: time,
+                enumerable: false,
+                configurable: true,
+                writable: true,
+            });
+        }
         originals.set(mapped, message);
+        const instruction = instructionRows.get(nativeRowID(message) ?? "");
+        if (message.role === "system" && instruction)
+            markHostInstructionRow(mapped.info, instruction);
+        markServedShapeRepair(mapped.info, copiedTagOnly);
+        // The transform decides whether a restored covered instruction is served.
+        if (isCoveredInstructionRow(message)) markCoveredInstructionRow(mapped.info);
         if (typeof message.id !== "string") bridgesByCarrier.set(mapped, byCallID);
         messages.push(mapped);
     }
-    return {
+    const projection = {
         messages,
-        commit() {
+        // Sizing needs the same ordering as commit, including tool results that
+        // are separated from their calls again here, but must not publish the
+        // rendered messages or change the original synthetic heads.
+        render(publish: boolean): V2Message[] {
             let head = 0;
             const rendered: V2Message[] = [];
-            // Provider `anthropic` is the only one Magic Context gives empty-text
-            // placeholders (see `modelAcceptsEmptyContent`), so only it is guarded.
+            // Only Anthropic gets the general empty-text guard. Images whose
+            // saved replacement is empty must be omitted on every provider so
+            // switching providers cannot change an already served image marker.
             const emptyTextGuard = modelAcceptsEmptyContent(draft.model.providerID);
+            const imageOmissions = getEmptyImageParts(messages);
             let omitted = 0;
             let emptyTextParts = 0;
             for (const message of messages) {
@@ -377,8 +561,9 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                         : undefined);
                 const id = message.info.syntheticHead ? HEAD_IDS[head++] : original?.id;
                 const content: Part[] = [];
+                const emptyImages = new Set<Part>();
                 const following: V2Message[] = [];
-                for (const candidate of message.parts) {
+                for (const [partIndex, candidate] of message.parts.entries()) {
                     const part = candidate as Part;
                     const bridge =
                         bridges.get(part) ??
@@ -394,11 +579,12 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                                 !state ||
                                 typeof state !== "object"
                             ) {
-                                rejectContentPart(
-                                    message,
-                                    part,
-                                    "tool has no call ID, name, or state",
-                                );
+                                if (publish)
+                                    rejectContentPart(
+                                        message,
+                                        part,
+                                        "tool has no call ID, name, or state",
+                                    );
                                 continue;
                             }
                             content.push({
@@ -435,27 +621,30 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                                 typeof url !== "string" ||
                                 !url.startsWith(prefix)
                             ) {
-                                rejectContentPart(
-                                    message,
-                                    part,
-                                    "file is not an inline supported image",
-                                );
+                                if (publish)
+                                    rejectContentPart(
+                                        message,
+                                        part,
+                                        "file is not an inline supported image",
+                                    );
                                 continue;
                             }
                             const asset = hostMediaAsset(url.slice(prefix.length), mime);
                             if (typeof asset === "string") {
-                                rejectContentPart(
-                                    message,
-                                    part,
-                                    `host media unavailable: ${asset}`,
-                                );
+                                if (publish)
+                                    rejectContentPart(
+                                        message,
+                                        part,
+                                        `host media unavailable: ${asset}`,
+                                    );
                                 continue;
                             }
                             content.push({ type: "media", media: asset });
                             continue;
                         }
                         if (!HOST_CONTENT_TYPES.has(String(part.type))) {
-                            rejectContentPart(message, part, "unknown host content type");
+                            if (publish)
+                                rejectContentPart(message, part, "unknown host content type");
                             continue;
                         }
                         const { synthetic: _synthetic, ...clean } = part;
@@ -463,7 +652,22 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                             hostPartTypes.has(clean.type) && !containsHostInstance(clean)
                                 ? hostParts.get(contentKey(clean))
                                 : undefined;
-                        content.push(original ?? clean);
+                        const projected = original ?? clean;
+                        // The last check before the host gets the request: every request,
+                        // from a managed pass or a replay of a saved one, passes here. A media
+                        // part must hold the host's own asset instance; one that does not
+                        // makes the host fail the request before any provider call, on every
+                        // later turn too. Such a part (the JSON form of an asset, as the Rust
+                        // module echoes it, or the flat `{ mediaType, data }` shape an older
+                        // build's restore produced) is rebuilt in the host's class, and only
+                        // becomes a note when that is impossible.
+                        if (projected.type === "media" && !isHostInstance(projected.media)) {
+                            content.push(repairMediaPart(message, partIndex, projected, publish));
+                            continue;
+                        }
+                        if (imageOmissions.get(message.info.id ?? "")?.has(partIndex))
+                            emptyImages.add(projected);
+                        content.push(projected);
                         continue;
                     }
                     const state = part.state as Part;
@@ -501,7 +705,11 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                                 state.output === bridge.output
                                     ? bridge.result.result
                                     : bridge.files && typeof state.output === "string"
-                                      ? rebuildFileContent(bridge.files, state.output)
+                                      ? rebuildFileContent(
+                                            bridge.files,
+                                            state.output,
+                                            state.attachments,
+                                        )
                                       : {
                                             type: state.status === "error" ? "error" : "text",
                                             value: state.output,
@@ -511,7 +719,11 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                         else following.push({ ...bridge.resultMessage, content: [result] });
                     }
                 }
-                const guarded = emptyTextGuard ? removeEmptyTextParts(content, rendered) : 0;
+                const guarded = removeEmptyTextParts(
+                    content,
+                    rendered,
+                    (part) => emptyTextGuard || emptyImages.has(part),
+                );
                 if (content.length || (!original?.content.length && guarded === 0)) {
                     const value: V2Message = {
                         ...original,
@@ -520,21 +732,31 @@ export function adaptPayload(draft: SessionContext, admittedIDs: ReadonlySet<str
                         content,
                     };
                     const existing = id ? existingHeads.get(id) : undefined;
-                    rendered.push(existing ? Object.assign(existing, { content }) : value);
-                } else if (emptyTextGuard) {
+                    rendered.push(
+                        existing && publish ? Object.assign(existing, { content }) : value,
+                    );
+                } else if (emptyTextGuard || guarded > 0) {
                     omitted += 1;
                 }
                 emptyTextParts += guarded;
                 rendered.push(...following);
             }
-            if (omitted + emptyTextParts > 0 && !emptyTextOmissionLogged.has(draft.sessionID)) {
+            if (
+                publish &&
+                omitted + emptyTextParts > 0 &&
+                !emptyTextOmissionLogged.has(draft.sessionID)
+            ) {
                 emptyTextOmissionLogged.add(draft.sessionID);
                 sessionLog(
                     draft.sessionID,
-                    `v2 payload: left out ${omitted} emptied messages and ${emptyTextParts} empty text parts, because Anthropic rejects an empty text block (logged once per session)`,
+                    `v2 payload: left out ${omitted} emptied messages and ${emptyTextParts} empty text parts, ${emptyTextGuard ? "because Anthropic rejects an empty text block" : "to replay frozen image omissions"} (logged once per session)`,
                 );
             }
-            draft.messages.splice(0, draft.messages.length, ...rendered);
+            return rendered;
+        },
+        commit() {
+            draft.messages.splice(0, draft.messages.length, ...projection.render(true));
         },
     };
+    return projection;
 }

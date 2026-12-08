@@ -16,6 +16,11 @@ import {
 	releaseCompartmentLease,
 } from "@magic-context/core/features/magic-context/compartment-lease";
 import {
+	__resetProjectIdentityForTests,
+	__setProjectIdentityTestHooks,
+} from "@magic-context/core/features/magic-context/memory/project-identity";
+import * as projectBackfill from "@magic-context/core/features/magic-context/session-project-backfill";
+import {
 	clearSession,
 	getOrCreateSessionMeta,
 	getTagsBySession,
@@ -23,27 +28,39 @@ import {
 	openDatabase,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
+import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
 	clearProducerModelObservations,
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import * as bootQuiet from "@magic-context/core/plugin/boot-quiet";
+import * as loggerModule from "@magic-context/core/shared/logger";
+import { Database } from "@magic-context/core/shared/sqlite";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
 } from "@magic-context/core/shared/test-temp-dir";
 
+import { loadPiConfig } from "./config";
 import {
 	awaitInFlightHistorians,
 	hasPendingMaterialization,
 	signalPiPendingMaterialization,
 } from "./context-handler";
 import { __test as dreamerTest } from "./dreamer";
+import * as piSessionApi from "./dreamer/pi-session-api";
+import * as piActivity from "./dreamer/session-activity-pi";
 import magicContextPiExtension, { __test } from "./index";
 import { awaitInFlightRecomps, spawnPiRecompRun } from "./pi-recomp-runner";
 import {
 	MAGIC_CONTEXT_PI_SUBAGENT_ENV,
 	PiSubagentRunner,
 } from "./subagent-runner";
+import { __setPiTagSnapshotWorkerForTests } from "./tag-snapshot-pi";
+import {
+	PiTagHydrationError,
+	startPiTagSnapshotWorker,
+} from "./tag-snapshot-worker-client-pi";
 
 const originalEnv = {
 	MAGIC_CONTEXT_PI_SUBAGENT: process.env.MAGIC_CONTEXT_PI_SUBAGENT,
@@ -183,6 +200,84 @@ describe("Pi in-process child guard (#247)", () => {
 		await magicContextPiExtension(second.pi);
 		expect(__test.claimPiStartupMaintenance()).toBe(false);
 	}, 15_000);
+	it("Pi startup backfills home sessions only after the user opts in", async () => {
+		const configHome = isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const configDir = join(configHome, "cortexkit");
+		const home = join(configHome, "fixture-home");
+		const configPath = join(configDir, "magic-context.jsonc");
+		mkdirSync(configDir, { recursive: true });
+		mkdirSync(home);
+		__setProjectIdentityTestHooks({ homeDirectory: () => home });
+		const db = new Database(":memory:");
+		initializeDatabase(db);
+
+		const callbacks: Array<() => void> = [];
+		const schedule = spyOn(
+			bootQuiet,
+			"scheduleAfterBootQuiet",
+		).mockImplementation((task, delay) => {
+			if (delay === 0) callbacks.push(task);
+			const timer = setTimeout(() => {}, 0);
+			clearTimeout(timer);
+			return timer;
+		});
+		const list = spyOn(
+			piSessionApi,
+			"loadDefaultPiSessionApi",
+		).mockResolvedValue({
+			listSessions: () => [{ id: "legacy-home", cwd: home }],
+			loadEntriesFromFile: () => [],
+		});
+		const activity = spyOn(
+			piActivity,
+			"backfillPiSessionActivity",
+		).mockResolvedValue();
+		const runBackfill = projectBackfill.runSessionProjectBackfill;
+		const run = spyOn(
+			projectBackfill,
+			"runSessionProjectBackfill",
+		).mockImplementation((_db, source, options) =>
+			runBackfill(db, source, options),
+		);
+
+		const start = async (allowHomeProject: boolean) => {
+			writeFileSync(
+				configPath,
+				JSON.stringify({ allow_home_project: allowHomeProject }),
+			);
+			await magicContextPiExtension(createCountingPi().pi);
+			expect(callbacks).toHaveLength(1);
+			callbacks.pop()!();
+			return run.mock.results.at(-1)?.value;
+		};
+		const sessions = () =>
+			db.prepare("SELECT session_id, harness FROM session_projects").all();
+		try {
+			expect(await start(false)).toMatchObject({
+				status: "completed",
+				skippedEmptyDirectories: 1,
+			});
+			expect(sessions()).toEqual([]);
+
+			// Simulate an independent process booting against the same store.
+			__test.clearPiStartupMaintenanceClaim();
+			expect(await start(true)).toMatchObject({
+				status: "completed",
+				backfilledSessions: 1,
+			});
+			expect(sessions()).toEqual([
+				{ session_id: "legacy-home", harness: "pi" },
+			]);
+		} finally {
+			run.mockRestore();
+			activity.mockRestore();
+			list.mockRestore();
+			schedule.mockRestore();
+			__resetProjectIdentityForTests();
+			db.close();
+		}
+	}, 15_000);
 	it("registers independent sessions in the same process", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
@@ -233,6 +328,116 @@ describe("Pi in-process child guard (#247)", () => {
 		expect(scheduled).not.toHaveBeenCalled();
 		await runtime.emitPiEvent("session_shutdown", {}, ctx);
 	}, 20_000);
+
+	it.each([
+		"literal",
+		"expanded",
+	] as const)("logs the %s unknown nightly task warning when Pi starts", async (kind) => {
+		const configDir = join(isolateXdgEnv(), "cortexkit");
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const path = join(configDir, "magic-context.jsonc");
+		const secret = "sk-fixture-nightly-task-do-not-print";
+		const task =
+			kind === "literal" ? "refresh-prmiers" : "{env:TEST_NIGHTLY_TASK}";
+		const warningText =
+			kind === "literal"
+				? '"dreamer.tasks.refresh-prmiers": unknown task name, ignoring.'
+				: "a nightly task name from variable expansion is unknown, ignoring.";
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(
+			path,
+			JSON.stringify({
+				dreamer: {
+					tasks: {
+						[task]: { schedule: "" },
+						"refresh-primers": { schedule: "15 2 * * *" },
+					},
+				},
+			}),
+		);
+		__test.resetLoggedPiConfigDirs();
+		const capture = spyOn(loggerModule, "log").mockImplementation(
+			() => undefined,
+		);
+		const previousSecret = process.env.TEST_NIGHTLY_TASK;
+		process.env.TEST_NIGHTLY_TASK = secret;
+		try {
+			await magicContextPiExtension(createCountingPi().pi);
+			const lines = capture.mock.calls.map(([line]) => line);
+			const warnings = lines.filter((line) => line.includes(warningText));
+			expect(lines.join("\n")).not.toContain(secret);
+			expect(warnings).toHaveLength(1);
+			const loaded = loadPiConfig({ cwd: process.cwd() });
+			expect(loaded.config.dreamer?.tasks["refresh-primers"].schedule).toBe(
+				"15 2 * * *",
+			);
+			expect(warnings[0]?.split(" WARN config: ")[1]).toBe(
+				loaded.warnings.find((warning) => warning.includes(warningText)),
+			);
+			expect(warnings[0]).toContain(`${path}: ${warningText}`);
+		} finally {
+			if (previousSecret === undefined) delete process.env.TEST_NIGHTLY_TASK;
+			else process.env.TEST_NIGHTLY_TASK = previousSecret;
+			capture.mockRestore();
+			__test.resetLoggedPiConfigDirs();
+		}
+	});
+
+	it("shutdown owns cancelled hydration until its worker is released", async () => {
+		isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const runtime = createCountingPi();
+		await magicContextPiExtension(runtime.pi);
+		const db = openDatabase();
+		let release!: () => void;
+		let reject!: (error: Error) => void;
+		let cancelled = false;
+		let started = false;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const result = new Promise<never>((_resolve, rejectResult) => {
+			reject = rejectResult;
+		});
+		__setPiTagSnapshotWorkerForTests(db, () => {
+			started = true;
+			return {
+				result,
+				released,
+				cancel: () => {
+					cancelled = true;
+					reject(new PiTagHydrationError("cancelled"));
+				},
+			};
+		});
+		const ctx = {
+			cwd: process.cwd(),
+			hasUI: false,
+			sessionManager: { getSessionId: () => "ses-hydration-drain" },
+			ui: { setStatus() {} },
+		};
+		let shutdown: Promise<unknown> | undefined;
+		try {
+			await runtime.emitPiEvent("session_start", {}, ctx);
+			expect(started).toBe(true);
+			let finished = false;
+			shutdown = runtime.emitPiEvent("session_shutdown", {}, ctx).then(() => {
+				finished = true;
+			});
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(cancelled).toBe(true);
+			expect(finished).toBe(false);
+			release();
+			await shutdown;
+			expect(finished).toBe(true);
+		} finally {
+			release();
+			await shutdown;
+			__setPiTagSnapshotWorkerForTests(db, (request, cached) =>
+				startPiTagSnapshotWorker(request, { cached }),
+			);
+		}
+	});
 
 	it("keeps session B historian and Dreamer live when session A shuts down", async () => {
 		const configHome = isolateXdgEnv();

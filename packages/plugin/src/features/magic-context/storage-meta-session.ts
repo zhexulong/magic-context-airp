@@ -1,5 +1,10 @@
 import { Buffer } from "node:buffer";
-import { cancelAutoSearchWork } from "../../shared/auto-search-lifecycle";
+import { clearLkgRecoveryFence } from "../../hooks/magic-context/lkg-recovery-fence";
+import {
+    cancelAutoSearchWork,
+    clearUnpublishedAutoSearchNoHints,
+} from "../../shared/auto-search-lifecycle";
+import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import {
@@ -13,7 +18,13 @@ import {
     resolveIsSubagentFromOpenCodeDb,
 } from "./resolve-subagent-fallback";
 import {
+    getPendingPiCompactionMarkerState,
+    logPiCompactionMarkerClear,
+    type PendingPiCompactionMarker,
+} from "./storage-meta-persisted";
+import {
     BOOLEAN_META_KEYS,
+    CACHED_TRIM_PARTIAL_SQL,
     ensureSessionMetaRow,
     getDefaultSessionMeta,
     isSessionMetaRow,
@@ -22,6 +33,7 @@ import {
     SESSION_META_SELECT_COLUMNS,
     toSessionMeta,
 } from "./storage-meta-shared";
+import { getTableColumnNames } from "./storage-schema-helpers";
 import { deleteSessionScopedRows } from "./storage-session-tables";
 import type { SessionMeta } from "./types";
 
@@ -35,6 +47,7 @@ const SESSION_META_FALLBACK_SELECTS: Partial<
     last_todo_state: "'' AS last_todo_state",
     tool_reclaim_watermark: "0 AS tool_reclaim_watermark",
     cached_m0_bytes: "NULL AS cached_m0_bytes",
+    cached_m0_last_baseline_end_message_id: "NULL AS cached_m0_last_baseline_end_message_id",
     cached_m0_mural_data_url: "NULL AS cached_m0_mural_data_url",
     cached_m0_mural_hash: "NULL AS cached_m0_mural_hash",
     cached_m1_bytes: "NULL AS cached_m1_bytes",
@@ -76,10 +89,16 @@ function getSessionMetaSelectColumns(db: Database): string {
             (column) => column.name,
         ),
     );
-    const projection = SESSION_META_SELECT_COLUMNS.map((column) => {
+    const columns = SESSION_META_SELECT_COLUMNS.map((column) => {
         if (existingColumns.has(column)) return column;
         return SESSION_META_FALLBACK_SELECTS[column] ?? `0 AS ${column}`;
-    }).join(", ");
+    });
+    if (
+        existingColumns.has("cached_m0_last_baseline_end_message_id") &&
+        getTableColumnNames(db, "compartments").has("end_block_index")
+    )
+        columns.push(`${CACHED_TRIM_PARTIAL_SQL} AS cached_trim_partial`);
+    const projection = columns.join(", ");
     sessionMetaSelectColumnsCache.set(db, projection);
     return projection;
 }
@@ -101,9 +120,23 @@ export function readSessionMeta(db: Database, sessionId: string): SessionMeta {
     return findSessionMeta(db, sessionId) ?? getDefaultSessionMeta(sessionId);
 }
 
+const parentReadRetries = new WeakMap<
+    Database,
+    BoundedSessionMap<{ attempts: number; at: number }>
+>();
+const PARENT_READ_ATTEMPTS = 5;
+const PARENT_READ_COOLDOWN_MS = 30_000;
+
 export function getOrCreateSessionMeta(db: Database, sessionId: string): SessionMeta {
     const existing = findSessionMeta(db, sessionId);
-    if (existing) return existing;
+    const harness = getHarness();
+    if (existing) {
+        if (harness !== "opencode2") return existing;
+        const row = db
+            .prepare("SELECT is_subagent FROM session_meta WHERE session_id = ?")
+            .get(sessionId) as { is_subagent: number | null };
+        if (row.is_subagent !== null) return existing;
+    }
 
     // Fresh row creation: bridge the race between OpenCode creating the
     // session (which writes `parent_id` synchronously) and the async
@@ -112,13 +145,26 @@ export function getOrCreateSessionMeta(db: Database, sessionId: string): Session
     // triggering primary guidance, system adjuncts and historian eligibility
     // that then has to be corrected on the next pass — busting prompt-cache.
     //
-    // Read the host's own parent link only at row creation. OC2 has no v1
-    // session.created handler and stores this link in session_v2 instead.
-    // Existing rows (including OC2 children seen by an older plugin) retain
-    // their served mode above: correcting them now would flip prompt bytes
-    // mid-session. Pi-compatible hosts must never open an OpenCode store.
-    const defaults = getDefaultSessionMeta(sessionId);
-    const harness = getHarness();
+    // OC2 stores an unreadable parent as NULL, not primary. Other metadata may
+    // still be written while the host row is not visible. Retry on the next call,
+    // but cool down after five misses so a hot transform cannot hammer the store.
+    // Once is_subagent is known, keep that stored value on later calls.
+    // Pi hosts never open an OpenCode DB.
+    const defaults = existing ?? getDefaultSessionMeta(sessionId);
+    let retries = parentReadRetries.get(db);
+    if (harness === "opencode2") {
+        if (!retries) {
+            retries = new BoundedSessionMap(1000);
+            parentReadRetries.set(db, retries);
+        }
+        const retry = retries.get(sessionId);
+        if (
+            retry &&
+            retry.attempts >= PARENT_READ_ATTEMPTS &&
+            Date.now() - retry.at < PARENT_READ_COOLDOWN_MS
+        )
+            return defaults;
+    }
     const fallbackSubagent =
         harness === "opencode"
             ? resolveIsSubagentFromOpenCodeDb(sessionId)
@@ -128,9 +174,25 @@ export function getOrCreateSessionMeta(db: Database, sessionId: string): Session
     if (fallbackSubagent === true) {
         defaults.isSubagent = true;
     }
-    // OC2's flag is part of the INSERT, so even a concurrent reader cannot
-    // observe a provisional primary row. Leave the v1 event/fallback path alone.
-    ensureSessionMetaRow(db, sessionId, harness === "opencode2" && fallbackSubagent === true);
+    if (harness === "opencode2") {
+        if (fallbackSubagent === null) {
+            const previous = retries?.get(sessionId);
+            const attempts =
+                previous && Date.now() - previous.at < PARENT_READ_COOLDOWN_MS
+                    ? previous.attempts + 1
+                    : 1;
+            retries?.set(sessionId, { attempts, at: Date.now() });
+            ensureSessionMetaRow(db, sessionId, null);
+            return defaults;
+        }
+        retries?.delete(sessionId);
+        ensureSessionMetaRow(db, sessionId, fallbackSubagent);
+        db.prepare(
+            "UPDATE session_meta SET is_subagent = ? WHERE session_id = ? AND is_subagent IS NULL",
+        ).run(fallbackSubagent ? 1 : 0, sessionId);
+        return defaults;
+    }
+    ensureSessionMetaRow(db, sessionId);
     if (harness === "opencode" && fallbackSubagent === true) {
         db.prepare("UPDATE session_meta SET is_subagent = 1 WHERE session_id = ?").run(sessionId);
     }
@@ -259,7 +321,7 @@ export function retryPendingSessionCleanups(
                     db.prepare(
                         "UPDATE pending_session_cleanup SET last_attempt_at = ? WHERE session_id = ?",
                     ).run(Date.now(), row.session_id);
-                    clearSession(db, row.session_id);
+                    clearSession(db, row.session_id, false, true);
                 }),
             );
             cleared += 1;
@@ -306,7 +368,7 @@ export async function retryPendingRustSessionCleanupsForProject(
                 ),
             );
             await deleteSession(row.session_id);
-            clearSession(db, row.session_id, true);
+            clearSession(db, row.session_id, true, true);
             cleared += 1;
         } catch {
             failedSessionIds.push(row.session_id);
@@ -319,20 +381,31 @@ export function clearSession(
     db: Database,
     sessionId: string,
     rustModuleCleanupAcknowledged = false,
+    // A deleted host session cannot resume; its retained tag-change counters can
+    // be removed. Administrative reset/reimport keeps them to invalidate live caches.
+    permanentlyDeleted = false,
 ): void {
     cancelAutoSearchWork(sessionId);
     let transactionStartedAt = 0;
+    let clearedMarker: PendingPiCompactionMarker | null = null;
+    let eligibleSessions = 0;
     withoutSqliteTransformPass(() =>
         withSqliteBackgroundWriter(() =>
             db
                 .transaction(() => {
                     transactionStartedAt = performance.now();
-                    deleteSessionScopedRows(db, [sessionId], undefined, {
+                    clearedMarker = getPendingPiCompactionMarkerState(db, sessionId);
+                    eligibleSessions = deleteSessionScopedRows(db, [sessionId], undefined, {
                         rustModuleCleanupAcknowledged,
+                        preserveTagRevisionTombstones: !permanentlyDeleted,
+                        deferRecoveryFenceCleanup: true,
                     });
                 })
                 .immediate(),
         ),
     );
+    if (eligibleSessions > 0) clearLkgRecoveryFence(sessionId);
+    if (clearedMarker) logPiCompactionMarkerClear(sessionId, clearedMarker, "session-reset");
+    clearUnpublishedAutoSearchNoHints(sessionId);
     logSlowWriteTransaction("clear-session", transactionStartedAt);
 }

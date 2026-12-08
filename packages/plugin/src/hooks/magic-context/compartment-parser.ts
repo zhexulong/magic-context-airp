@@ -27,6 +27,8 @@ export interface ParsedFact {
      * an exact source range without inventing a blanket session reference.
      */
     sourceRefs?: readonly string[];
+    /** 1-based compartment position after sorting; absent when the origin is unknown. */
+    originCompartmentIndex?: number;
 }
 
 /**
@@ -113,6 +115,9 @@ const DEFAULT_FACT_CATEGORIES = [
 ] as const;
 const CATEGORY_BLOCK_REGEX = /<([A-Za-z_][A-Za-z0-9_-]*)>(.*?)<\/\1>/gs;
 const FACT_ITEM_REGEX = /^\s*\*\s*(.+)$/gm;
+const FACT_ANCHOR_GROUP_REGEX = /^\[[ \t]*at_compartment[ \t]*=[^\]\r\n]*\]/i;
+const FACT_ANCHOR_VALUE_REGEX =
+    /^\[[ \t]*at_compartment[ \t]*=[ \t]*([0-9]+)(?:[ \t]+messages[ \t]*=[ \t]*([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*))?[ \t]*\]$/i;
 const UNPROCESSED_REGEX = /<unprocessed_from>(\d+)<\/unprocessed_from>/;
 const USER_OBSERVATIONS_REGEX = /<user_observations>(.*?)<\/user_observations>/s;
 const USER_OBS_ITEM_REGEX = /^\s*\*\s*(.+)$/gm;
@@ -133,6 +138,35 @@ const FACTS_BLOCK_REGEX = /<facts>(.*?)<\/facts>/s;
 const EVENTS_BLOCK_REGEX = /<events>(.*?)<\/events>/s;
 const EVENT_ELEMENT_REGEX = /<([a-z_]+)\s+at_compartment="(\d+)"\s*>(.*?)<\/\1>/gs;
 const EVENT_FIELD_REGEX = /<([a-z_]+)\s*>(.*?)<\/\1>/gs;
+
+// A fact anchor is [at_compartment=N] or [at_compartment=N messages=A-B,C],
+// where N is a positive safe integer and messages has at most three safe-integer
+// ordinals or ranges. Strip leading anchor groups (plain, backticked, or bold);
+// only the first decides the index, even if it is invalid.
+function splitFactAnchorPrefix(
+    item: string,
+): Pick<ParsedFact, "content" | "originCompartmentIndex"> {
+    let content = item;
+    let firstGroup: string | undefined;
+    while (content) {
+        const wrapper = content.startsWith("`") ? "`" : content.startsWith("**") ? "**" : "";
+        const group = content.slice(wrapper.length).match(FACT_ANCHOR_GROUP_REGEX)?.[0];
+        if (group === undefined || !content.startsWith(wrapper, wrapper.length + group.length))
+            break;
+        firstGroup ??= group;
+        content = content.slice(2 * wrapper.length + group.length).trim();
+    }
+    const anchor = firstGroup?.match(FACT_ANCHOR_VALUE_REGEX);
+    if (!anchor) return { content };
+    const index = Number(anchor[1]);
+    const ranges = anchor[2]?.split(",") ?? [];
+    const validRanges =
+        ranges.length <= 3 &&
+        ranges.every((range) => range.split("-").every((end) => Number.isSafeInteger(Number(end))));
+    return Number.isSafeInteger(index) && index > 0 && validRanges
+        ? { content, originCompartmentIndex: index }
+        : { content };
+}
 
 /** Index of the first match of `regex` in `s` at or after `from`, or -1. */
 function searchFrom(s: string, regex: RegExp, from: number): number {
@@ -427,7 +461,10 @@ export function parseCompartmentOutput(
             log(`[historian] Dropped <facts> category ${category} (${items.length} facts)`);
             continue;
         }
-        for (const content of items) facts.push({ category, content });
+        for (const item of items) {
+            const fact = splitFactAnchorPrefix(item);
+            if (fact.content) facts.push({ category, ...fact });
+        }
     }
 
     const unprocessedMatch = outside.match(UNPROCESSED_REGEX);
@@ -488,7 +525,11 @@ export function parseCompartmentOutput(
 
     return {
         compartments: sortedByStart.map(({ compartment }) => compartment),
-        facts,
+        facts: facts.map((fact) =>
+            fact.originCompartmentIndex === undefined
+                ? fact
+                : { ...fact, originCompartmentIndex: remapAnchor(fact.originCompartmentIndex) },
+        ),
         droppedFactBlocks,
         droppedFacts,
         events: events.map((event) =>

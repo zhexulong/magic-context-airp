@@ -36,10 +36,10 @@ import {
     buildChannel1Reminder,
     CHANNEL1_SENTINEL,
     type Channel1State,
+    currentReclaimableToolOutputCount,
     decideChannel1,
     formatChannel1Evaluation,
     reclaimableNonToolTokens,
-    reclaimableToolOutputCount,
     toolOutputTokens,
 } from "./ctx-reduce-nudge";
 import { annotateEmptyTaskOutput } from "./empty-task-output";
@@ -55,6 +55,7 @@ import {
     onNoteTrigger,
     resetNoteNudgeCooldownOnly,
 } from "./note-nudger";
+import { logNudgeEvaluation } from "./nudge-evaluation-log";
 import { readRawSessionMessageById, readRawSessionMessages } from "./read-session-chunk";
 import {
     clearIgnoredMessages,
@@ -63,7 +64,7 @@ import {
 } from "./send-session-notification";
 import { variantChangeBustsProviderCache } from "./sentinel";
 import { matchStrippedMagicContextCommand } from "./stripped-command";
-import { normalizeTodoStateJson } from "./todo-view";
+import { CLEARED_TODO_STATE_JSON, normalizeTodoStateJson } from "./todo-view";
 
 export type LiveModelBySession = Map<string, { providerID: string; modelID: string }>;
 export type LatestAssistantMessageIdBySession = Map<string, string>;
@@ -284,7 +285,11 @@ export function createChatMessageHook(args: {
                 );
                 args.historyRefreshSessions.add(sessionId);
                 args.systemPromptRefreshSessions.add(sessionId);
-                args.pendingMaterializationSessions.add(sessionId);
+                requestPendingMaterialization(
+                    args.pendingMaterializationSessions,
+                    sessionId,
+                    "variant_change",
+                );
                 args.lastHeuristicsTurnId.delete(sessionId);
             } else {
                 // The provider's cache ignores request params, so a variant
@@ -412,23 +417,20 @@ export function createEventHook(args: {
                         clearHistorianFailureState(args.db, assistantInfo.sessionID);
                         clearPersistedReasoningWatermark(args.db, assistantInfo.sessionID);
                         // Clear the prior model's detected-overflow limit and the
-                        // emergency-recovery flag. The transform has its OWN model-change
-                        // branch that clears these, but it never fires on a mid-session
-                        // switch: this handler updates liveModelBySession first, so by the
-                        // time the transform runs, its knownModel already equals the new
-                        // model. transform.ts explicitly delegates mid-session switches to
-                        // "the first message.updated to trigger hook-handler clearing" —
-                        // so the detected-limit + recovery clears must live HERE too, else
-                        // the old model's limit leaks into the new model's pressure math
-                        // (e.g. a 120K detected limit kept after switching to a 1M model).
+                        // emergency-recovery flag. This branch runs only when a reply
+                        // comes from a model other than the one liveModelBySession
+                        // holds. A user's switch does not reach it: chat.message and
+                        // every transform pass set liveModelBySession to the selected
+                        // model before its first reply arrives. Switches are covered
+                        // by the transform, which on every pass clears a detected
+                        // limit recorded for a model other than the outgoing one.
                         clearDetectedContextLimit(args.db, assistantInfo.sessionID);
                         clearEmergencyRecovery(args.db, assistantInfo.sessionID);
                         // The emergency idempotence latch is keyed to the prior model's
                         // ceiling (contextLimit × executeThreshold). A switch to a
                         // smaller model lowers the ceiling, so the latch must reset to
-                        // re-evaluate the full tail. For the same delegation reason as
-                        // above, the transform-side reset is dead on a live switch —
-                        // clear it HERE.
+                        // re-evaluate the full tail. On a user's switch the transform's
+                        // model-change reset clears it.
                         clearEmergencyDropSample(args.db, assistantInfo.sessionID);
                         updateSessionMeta(args.db, assistantInfo.sessionID, {
                             clearedReasoningThroughTag: 0,
@@ -459,7 +461,7 @@ export function createEventHook(args: {
             args.historyRefreshSessions.delete(sessionId);
             args.deferredHistoryRefreshSessions.delete(sessionId);
             args.systemPromptRefreshSessions.delete(sessionId);
-            args.pendingMaterializationSessions.delete(sessionId);
+            clearPendingMaterialization(args.pendingMaterializationSessions, sessionId);
             args.deferredMaterializationSessions.delete(sessionId);
             args.lastHeuristicsTurnId.delete(sessionId);
             args.commitSeenLastPass?.delete(sessionId);
@@ -564,7 +566,7 @@ function maybeInjectChannel1Nudge(
         evaluable: state.evaluable,
         generationInvalidated: state.generationInvalidated,
     });
-    sessionLog(sessionId, formatChannel1Evaluation(decision));
+    logNudgeEvaluation(sessionId, "tool-completion", formatChannel1Evaluation(decision));
 
     // Store the cadence level and dampening ordinal together so one persisted state stays in sync.
     setLastNudgeUndropped(args.db, sessionId, decision.nextLastNudge);
@@ -589,7 +591,7 @@ function maybeInjectChannel1Nudge(
     out.output += buildChannel1Reminder(
         decision.level,
         decision.undroppedTokens,
-        reclaimableToolOutputCount(state.baselineParts),
+        currentReclaimableToolOutputCount(state),
         state.oldestReclaimableToolTags,
         decision.sticky,
         {
@@ -715,45 +717,52 @@ export function createToolExecuteAfterHook(args: {
             // Firing on every todowrite is too eager — agents call it repeatedly while working.
             const todoArgs = typedInput.args as { todos?: unknown } | undefined;
             const todos = todoArgs?.todos;
-            const sessionMeta = Array.isArray(todos)
-                ? getOrCreateSessionMeta(args.db, typedInput.sessionID)
-                : null;
-            if (sessionMeta && !sessionMeta.isSubagent) {
-                const normalizedTodos = normalizeTodoStateJson(todos);
-                if (normalizedTodos !== null) {
-                    updateSessionMeta(args.db, typedInput.sessionID, {
-                        lastTodoState: normalizedTodos,
-                    });
-                    if (args.transformMode === "rust" && args.todoStateSet) {
-                        const todoSessionId = typedInput.sessionID;
-                        const rawArgs =
-                            typedInput.args && typeof typedInput.args === "object"
-                                ? (typedInput.args as Record<string, unknown>)
-                                : {};
-                        const ownerMessageId =
-                            (typeof rawArgs.owner_message_id === "string" &&
-                                rawArgs.owner_message_id) ||
-                            (typeof rawArgs.message_id === "string" && rawArgs.message_id) ||
-                            (typeof (typedInput as { messageID?: unknown }).messageID ===
-                                "string" &&
-                                (typedInput as { messageID: string }).messageID) ||
-                            (typeof (typedInput as { callID?: unknown }).callID === "string" &&
-                                (typedInput as { callID: string }).callID) ||
-                            typedInput.sessionID;
-                        void args
-                            .todoStateSet({
-                                sessionId: todoSessionId,
-                                stateJson: normalizedTodos,
-                                ownerMessageId,
-                            })
-                            .catch((error) => {
-                                sessionLog(
-                                    todoSessionId,
-                                    "rust todo_state.set failed (ignored):",
-                                    error,
-                                );
-                            });
-                    }
+            const sessionMeta = getOrCreateSessionMeta(args.db, typedInput.sessionID);
+            if (!sessionMeta.isSubagent) {
+                // OpenCode accepts any status and priority string, so every list
+                // its todowrite stores replaces the snapshot. A list this capture
+                // can't read clears it instead: keeping the previous snapshot would
+                // replay an outdated plan as the newest todowrite on the next
+                // prompt rebuild.
+                const readableTodos = normalizeTodoStateJson(todos);
+                if (readableTodos === null) {
+                    sessionLog(
+                        typedInput.sessionID,
+                        "todowrite todos could not be read; cleared the todo snapshot",
+                    );
+                }
+                const normalizedTodos = readableTodos ?? CLEARED_TODO_STATE_JSON;
+                updateSessionMeta(args.db, typedInput.sessionID, {
+                    lastTodoState: normalizedTodos,
+                });
+                if (args.transformMode === "rust" && args.todoStateSet) {
+                    const todoSessionId = typedInput.sessionID;
+                    const rawArgs =
+                        typedInput.args && typeof typedInput.args === "object"
+                            ? (typedInput.args as Record<string, unknown>)
+                            : {};
+                    const ownerMessageId =
+                        (typeof rawArgs.owner_message_id === "string" &&
+                            rawArgs.owner_message_id) ||
+                        (typeof rawArgs.message_id === "string" && rawArgs.message_id) ||
+                        (typeof (typedInput as { messageID?: unknown }).messageID === "string" &&
+                            (typedInput as { messageID: string }).messageID) ||
+                        (typeof (typedInput as { callID?: unknown }).callID === "string" &&
+                            (typedInput as { callID: string }).callID) ||
+                        typedInput.sessionID;
+                    void args
+                        .todoStateSet({
+                            sessionId: todoSessionId,
+                            stateJson: normalizedTodos,
+                            ownerMessageId,
+                        })
+                        .catch((error) => {
+                            sessionLog(
+                                todoSessionId,
+                                "rust todo_state.set failed (ignored):",
+                                error,
+                            );
+                        });
                 }
             }
             if (
@@ -769,7 +778,7 @@ export function createToolExecuteAfterHook(args: {
             ) {
                 // Subagents never deliver note nudges (gated in postprocess), so don't
                 // accumulate orphan trigger state for them.
-                if (sessionMeta && !sessionMeta.isSubagent) {
+                if (!sessionMeta.isSubagent) {
                     onNoteTrigger(args.db, typedInput.sessionID, "todos_complete");
                 }
             }
@@ -779,3 +788,8 @@ export function createToolExecuteAfterHook(args: {
         }
     };
 }
+
+import {
+    clearPendingMaterialization,
+    requestPendingMaterialization,
+} from "./pending-materialization";

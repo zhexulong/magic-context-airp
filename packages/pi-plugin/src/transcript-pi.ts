@@ -78,13 +78,16 @@ import type {
 	TranscriptPartKind,
 } from "@magic-context/core/shared/transcript";
 import { hasUserAnswerMetadata } from "@magic-context/core/shared/user-answer";
+import { keptCallArgumentBytes } from "./kept-call-fit-pi";
 import {
 	canRemoveNativeToolCall,
 	removeNativeToolCall,
+	rewriteNativeAssistantTexts,
 } from "./native-replay-pi";
 import { resolvePiHarnessKind } from "./pi-harness-kind";
 import { resolvePiStableId, SYNTH_USER_ID_PREFIX } from "./read-session-pi";
 import { isPiSystemEntry, type PiSystemEntry } from "./system-entry-pi";
+import { PI_IMAGE_TOKENS } from "./tokenize-pi-messages";
 
 // We re-declare the minimal subset of pi-ai message shapes we need.
 // Importing from @earendil-works/pi-ai directly would couple the plugin
@@ -92,14 +95,23 @@ import { isPiSystemEntry, type PiSystemEntry } from "./system-entry-pi";
 // to construct synthetic messages, and a local type makes that easier.
 // The shape MUST stay structurally compatible with pi-ai's exports.
 
-type PiTextContent = { type: "text"; text: string; textSignature?: string };
+type PiProvenance = { synthetic?: boolean; ignored?: boolean };
+type PiTextContent = PiProvenance & {
+	type: "text";
+	text: string;
+	textSignature?: string;
+};
 type PiThinkingContent = {
 	type: "thinking";
 	thinking: string;
 	thinkingSignature?: string;
 	redacted?: boolean;
 };
-type PiImageContent = { type: "image"; data: string; mimeType: string };
+type PiImageContent = PiProvenance & {
+	type: "image";
+	data: string;
+	mimeType: string;
+};
 type PiToolCall = {
 	type: "toolCall";
 	id: string;
@@ -108,7 +120,7 @@ type PiToolCall = {
 	thoughtSignature?: string;
 };
 
-type PiUserMessage = {
+type PiUserMessage = PiProvenance & {
 	role: "user";
 	content: string | (PiTextContent | PiImageContent)[];
 	timestamp: number;
@@ -165,8 +177,28 @@ export function createPiTranscript(
 		preserveReasoningToolArcs?: boolean;
 		/** Gate first structural application for every arc, including calls without native envelopes. */
 		authorizeToolRemoval?: (callId: string) => boolean | "defer";
+		/**
+		 * What authorizeToolRemoval would answer, without recording a removal.
+		 * Measuring drop candidates asks this; without it they ask
+		 * authorizeToolRemoval.
+		 */
+		probeToolRemoval?: (callId: string) => boolean | "defer";
+		/**
+		 * Whether a dropped call that this pass keeps in place keeps the
+		 * arguments the model wrote (see TranscriptPart.keepsRealArgumentsWhenKept).
+		 * Asked per call id when the drop renders.
+		 */
+		keptCallKeepsRealArguments?: (callId: string) => boolean;
+		trackFlushedToolArguments?: boolean;
 		/** Optional bulk persistence of the same decisions requested during measurement. */
 		authorizeToolRemovals?: (callIds: readonly string[]) => void;
+		/**
+		 * Token cost of the image block at `partIndex` of the message at
+		 * `messageIndex`, as the request carries it. Defaults to PI_IMAGE_TOKENS;
+		 * the context handler passes a placeholder's cost for an image the request
+		 * does not carry (see piToolImageWireTokens).
+		 */
+		imageTokens?: (messageIndex: number, partIndex: number) => number;
 	} = {},
 ): Transcript & {
 	/**
@@ -198,6 +230,23 @@ export function createPiTranscript(
 	 * through a transcript part setter.
 	 */
 	getToolInputChanges(): ReadonlyMap<number, ReadonlySet<string>>;
+	/**
+	 * Ids of the dropped calls this pass kept in place with the arguments the
+	 * model wrote, so the native replay stage leaves their native items alone.
+	 */
+	getKeptRealArgumentCalls(): ReadonlySet<string>;
+	/**
+	 * Keys of the stored native items `commit()` replaced while mirroring
+	 * edited assistant text (`rewriteNativeAssistantTexts`), as they were
+	 * before, for the lifted-span strip at the end of the pass.
+	 */
+	getRewrittenNativeItems(): ReadonlySet<string>;
+	/**
+	 * Total size, in UTF-8 bytes of their JSON, of the arguments those calls
+	 * carry. The handler runs the outgoing fit check when it grows (see
+	 * kept-call-fit-pi.ts).
+	 */
+	getKeptRealArgumentBytes(): number;
 	/** Splice emptied tool messages only after the caller captures positional stable IDs. */
 	finalizeToolRemovals(): void;
 	/** Prepare native removal decisions with one message walk, in tag order. */
@@ -205,10 +254,23 @@ export function createPiTranscript(
 } {
 	const working = source.slice() as unknown as PiAgentMessage[];
 	const dirtyMessages = new Set<number>();
+	// Stored items the commit's text rewrite replaced on this pass.
+	const rewrittenNativeItems = new Set<string>();
 	const removals = new Map<number, Set<number>>();
 	toolRemovals.set(working, removals);
 	if (options.authorizeToolRemoval)
 		toolRemovalAuthorization.set(working, options.authorizeToolRemoval);
+	if (options.probeToolRemoval)
+		toolRemovalProbe.set(working, options.probeToolRemoval);
+	const keptRealArgumentCalls = new Set<string>();
+	const keptRealArgumentBytes = new Map<string, number>();
+	if (options.keptCallKeepsRealArguments || options.trackFlushedToolArguments)
+		keptCallArguments.set(working, {
+			keep: options.keptCallKeepsRealArguments,
+			calls: keptRealArgumentCalls,
+			bytes: keptRealArgumentBytes,
+		});
+	if (options.imageTokens) imageTokenCost.set(working, options.imageTokens);
 	const emptyRemovedMessages = new Set<unknown>();
 	const toolInputChanges = new Map<number, Set<string>>();
 
@@ -236,10 +298,11 @@ export function createPiTranscript(
 			message.requiresToolArcSkeleton = false;
 	}
 	let committed = false;
+	const harness = resolvePiHarnessKind();
 
 	return {
 		messages: transcriptMessages,
-		harness: resolvePiHarnessKind(),
+		harness,
 		prepareToolRemovalMeasurements(callIds): void {
 			if (!options.authorizeToolRemovals || callIds.length === 0) return;
 			const requested = new Set(callIds);
@@ -265,6 +328,14 @@ export function createPiTranscript(
 		commit(): void {
 			if (committed) return;
 			committed = true;
+			for (const index of dirtyMessages) {
+				// Only Oh My Pi's assistant-message hook leaves unsigned text paired
+				// with a replayed native item, and only its dispatch check pairs them.
+				rewriteNativeAssistantTexts(working[index], source[index], sessionId, {
+					unsignedEdits: harness === "omp",
+					rewritten: rewrittenNativeItems,
+				});
+			}
 			for (const [index, parts] of removals) {
 				const message = working[index];
 				if (
@@ -328,6 +399,17 @@ export function createPiTranscript(
 		},
 		getToolInputChanges(): ReadonlyMap<number, ReadonlySet<string>> {
 			return toolInputChanges;
+		},
+		getRewrittenNativeItems(): ReadonlySet<string> {
+			return rewrittenNativeItems;
+		},
+		getKeptRealArgumentCalls(): ReadonlySet<string> {
+			return keptRealArgumentCalls;
+		},
+		getKeptRealArgumentBytes(): number {
+			let total = 0;
+			for (const bytes of keptRealArgumentBytes.values()) total += bytes;
+			return total;
 		},
 	};
 }
@@ -605,6 +687,12 @@ function createPiUserStringPart(
 ): TranscriptPart {
 	return {
 		kind: "text",
+		get synthetic() {
+			return (working[messageIndex] as PiUserMessage).synthetic;
+		},
+		get ignored() {
+			return (working[messageIndex] as PiUserMessage).ignored;
+		},
 		// User text parts do not need per-part ids: tagTranscript keys them by
 		// the stable parent message id plus text ordinal.
 		id: undefined,
@@ -652,6 +740,15 @@ function createPiUserArrayPart(
 	const kind: TranscriptPartKind = classifyContent(part);
 	return {
 		kind,
+		synthetic: msg.synthetic || part?.synthetic,
+		ignored: msg.ignored || part?.ignored,
+		imageTokens() {
+			const current = (working[messageIndex] as PiUserMessage).content;
+			return Array.isArray(current) && current[partIndex]?.type === "image"
+				? (imageTokenCost.get(working)?.(messageIndex, partIndex) ??
+						PI_IMAGE_TOKENS)
+				: 0;
+		},
 		// User array parts are not tool/content units. Text is keyed by parent
 		// message id + ordinal; images remain non-droppable user payloads.
 		id: undefined,
@@ -788,7 +885,7 @@ function createPiAssistantPart(
 			// part is always a programming error.
 			throw new Error("setToolOutput on assistant part");
 		},
-		getToolMetadata(): {
+		getToolMetadata(options?: { skipInputTokenCount?: boolean }): {
 			toolName: string | undefined;
 			inputByteSize: number;
 			inputTokenCount: number;
@@ -803,7 +900,10 @@ function createPiAssistantPart(
 			try {
 				const serialized = JSON.stringify(p.arguments);
 				inputByteSize = serialized.length;
-				inputTokenCount = serialized ? estimateTokens(serialized) : 0;
+				inputTokenCount =
+					serialized && !options?.skipInputTokenCount
+						? estimateTokens(serialized)
+						: 0;
 			} catch {
 				inputByteSize = 0;
 				inputTokenCount = 0;
@@ -848,8 +948,40 @@ function createPiAssistantPart(
 				return false;
 			return toolRemovalAuthorization.get(working)?.(part.id) ?? true;
 		},
+		wouldRemove(): boolean | "defer" {
+			const message = working[messageIndex] as PiAssistantMessage;
+			const part = message.content[partIndex];
+			if (
+				part?.type !== "toolCall" ||
+				!canRemoveNativeToolCall(message, part.id)
+			)
+				return false;
+			const ask =
+				toolRemovalProbe.get(working) ?? toolRemovalAuthorization.get(working);
+			return ask?.(part.id) ?? true;
+		},
 		remove(): boolean {
 			return markToolRemoval(working, messageIndex, partIndex);
+		},
+		keepsRealArgumentsWhenKept(force?: boolean): boolean {
+			const kept = keptCallArguments.get(working);
+			if (id === undefined || !kept || (!force && kept.keep?.(id) !== true))
+				return false;
+			// Noted so the native replay stage keeps this call's native item as
+			// the host gave it, matching the arguments its message keeps.
+			kept.calls.add(id);
+			// Measured as the drop keeps them: the arguments the host gave the
+			// call, which the drop leaves in place.
+			const part = (working[messageIndex] as PiAssistantMessage).content[
+				partIndex
+			];
+			kept.bytes.set(
+				id,
+				keptCallArgumentBytes(
+					part?.type === "toolCall" ? part.arguments : undefined,
+				),
+			);
+			return true;
 		},
 		// Replace this assistant part's content with a sentinel placeholder.
 		//
@@ -885,6 +1017,8 @@ function createPiAssistantPart(
 					...existing,
 					arguments: { dropped: sentinelText },
 				};
+			} else if (existing?.type === "text") {
+				newContent[partIndex] = { ...existing, text: sentinelText };
 			} else {
 				newContent[partIndex] = { type: "text", text: sentinelText };
 			}
@@ -916,6 +1050,17 @@ function createPiToolResultPart(
 	return {
 		kind,
 		id: msg.toolCallId,
+		imageTokens() {
+			if (
+				(working[messageIndex] as PiToolResultMessage).content[partIndex]
+					?.type !== "image"
+			)
+				return 0;
+			return (
+				imageTokenCost.get(working)?.(messageIndex, partIndex) ??
+				PI_IMAGE_TOKENS
+			);
+		},
 		remove(): boolean {
 			return markToolRemoval(working, messageIndex, partIndex);
 		},
@@ -1057,6 +1202,29 @@ const toolRemovals = new WeakMap<PiAgentMessage[], Map<number, Set<number>>>();
 const toolRemovalAuthorization = new WeakMap<
 	PiAgentMessage[],
 	(callId: string) => boolean | "defer"
+>();
+/**
+ * Per-transcript rule for dropped calls kept in place (createPiTranscript's
+ * keptCallKeepsRealArguments), the calls this pass kept with the arguments
+ * the model wrote, and the size of each call's arguments.
+ */
+const keptCallArguments = new WeakMap<
+	PiAgentMessage[],
+	{
+		keep?: (callId: string) => boolean;
+		calls: Set<string>;
+		bytes: Map<string, number>;
+	}
+>();
+/** Per-transcript answer of toolRemovalAuthorization that records nothing. */
+const toolRemovalProbe = new WeakMap<
+	PiAgentMessage[],
+	(callId: string) => boolean | "defer"
+>();
+/** Per-transcript override of an image's token cost (createPiTranscript's imageTokens). */
+const imageTokenCost = new WeakMap<
+	PiAgentMessage[],
+	(messageIndex: number, partIndex: number) => number
 >();
 function markToolRemoval(
 	working: PiAgentMessage[],

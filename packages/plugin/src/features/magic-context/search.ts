@@ -1,8 +1,18 @@
 import { log } from "../../shared/logger";
+import { matchedSearchSnippet } from "../../shared/search-text";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
 import {
+    type AutoSearchDiagnostics,
+    autoSearchRelevance,
+    recordAutoSearchLane,
+    withMemoryHintContent,
+} from "./auto-search-diagnostics";
+import {
     loadCompartmentChunkEmbeddingsForSearch,
+    peekCompartmentChunkSearchPool,
     type StoredCompartmentChunkEmbedding,
+    trackCompartmentChunkSearchPool,
+    warmCompartmentChunkSearchPool,
 } from "./compartment-chunk-embedding";
 import { type GitCommitSearchHit, searchGitCommitsSync } from "./git-commits";
 import { containsProbeVerbatim, extractLiteralProbes } from "./literal-probes";
@@ -19,6 +29,7 @@ import {
 } from "./memory";
 import { cosineSimilarity } from "./memory/cosine-similarity";
 import { embedText, getProjectEmbeddingSnapshot, isEmbeddingEnabled } from "./memory/embedding";
+import type { SynapseClientLike } from "./memory/embedding-synapse";
 import { relaxedFtsQuery, sanitizeFtsQuery } from "./memory/storage-memory-fts";
 import { type MessageCjkMatch, searchMessageCjkFts } from "./message-cjk-fts";
 import {
@@ -26,7 +37,20 @@ import {
     withMessageFtsSessionFilter,
 } from "./message-fts-session-filter";
 import { getIndexedMessageCorpusSize } from "./message-index";
+import { getMessageIndexEpoch, isMessageIndexSearchable } from "./message-index-async";
+import { messageTextVisibleInRequestSql } from "./message-visibility";
 import { recordShadowMeasurement } from "./search-measurement";
+import {
+    candidateTexts,
+    emptySearchLanes,
+    fuseSearchLanes,
+    isProseQuery,
+    logRerankFallback,
+    prepareReranker,
+    remoteRerankSkipped,
+    rerankSearchResults,
+    type SearchLanes,
+} from "./search-rerank";
 import { getNotes, type Note } from "./storage-notes";
 import { getActivePrimers, type Primer } from "./storage-primers";
 import {
@@ -96,6 +120,7 @@ const messageSearchDiagnosticStatements = new WeakMap<Database, PreparedStatemen
 const sessionFirstMessageSearchDiagnosticStatements = new WeakMap<Database, PreparedStatement>();
 const messageSearchDiagnosticStatementsWithDateRange = new WeakMap<Database, PreparedStatement>();
 const batchedMessageSearchStatements = new WeakMap<Database, Map<string, PreparedStatement>>();
+const visibilityFtsStatements = new WeakMap<Database, Map<string, PreparedStatement>>();
 const batchedFtsCountStatements = new WeakMap<Database, Map<string, PreparedStatement>>();
 
 export type SearchSource = "memory" | "message" | "git_commit" | "primer" | "note";
@@ -122,7 +147,22 @@ export function createUnifiedSearchDiagnostics(): UnifiedSearchDiagnostics {
 }
 
 export interface UnifiedSearchOptions {
+    /** Privacy-safe automatic-hint aggregates, also published between search stages. */
+    autoSearchDiagnostics?: AutoSearchDiagnostics;
+    onAutoSearchDiagnostics?: () => void;
     limit?: number;
+    /** For automatic hints, score the share of query terms present instead of their relative FTS rank. */
+    autoHint?: boolean;
+    excludeMessageId?: string;
+    /** Explicit searches alone may rerank; automatic hints never enter this path. */
+    rerank?: boolean;
+    rerankConnectionFile?: string;
+    /** Optional service for offline comparisons and protocol tests. Null explicitly represents an unavailable Synapse service. */
+    rerankClient?: SynapseClientLike | null;
+    rerankConfig?: import("../../config/schema/magic-context").RerankConfig;
+    onRerankSkipped?: (line: string) => void;
+    /** Optional offline measurement sink, populated without repeating the original retrieval passes. */
+    captureRerankLanes?: (lanes: SearchLanes) => void;
     /** Earliest persisted source timestamp in epoch milliseconds (inclusive). */
     from?: number;
     /** Latest persisted source timestamp in epoch milliseconds (inclusive). */
@@ -138,6 +178,8 @@ export interface UnifiedSearchOptions {
     isEmbeddingRuntimeEnabled?: () => boolean;
     /** Only return message-history hits with ordinal ≤ this value (e.g. last compartment end). -1 or omit to search all. */
     maxMessageOrdinal?: number;
+    /** Explicit tools can recover saved drops beyond the summary cutoff. */
+    includeDroppedTailMessages?: boolean;
     /** Include indexed git commits in the result set. Default false — the
      *  feature is gated behind experimental.git_commit_indexing config. */
     gitCommitsEnabled?: boolean;
@@ -195,6 +237,40 @@ export interface UnifiedSearchOptions {
     searchMessageHistory?: (
         request: MessageHistorySearchRequest,
     ) => Promise<MessageHistorySearchOutcome | null>;
+    /**
+     * Search the history-chunk vectors only when this thread's decoded pool for
+     * the session is already warm (see `peekCompartmentChunkSearchPool`). A cold
+     * pool leaves those vectors out of this search and starts a background warm
+     * on this thread. Automatic hints set it, so a turn never waits for a pool
+     * build.
+     */
+    chunkPoolWarmOnly?: boolean;
+    /**
+     * Do not start the pool warm during the search. Set by the search worker
+     * that stays alive between turns: it warms the pool in its own upkeep,
+     * right after it posts the result, so the search itself answers sooner.
+     */
+    deferChunkPoolWarmup?: boolean;
+    /** Optional sink for how long each lane took. Durations and states only. */
+    stepTimings?: UnifiedSearchStepTimings;
+}
+
+/** Durations, in milliseconds, of the parts of one {@link unifiedSearch}. */
+export interface UnifiedSearchStepTimings {
+    /** The message-history full-text lane. */
+    messageMs?: number;
+    /** Waiting for the query embedding after the message lane finished. */
+    vectorWaitMs?: number;
+    /** The history-chunk vector lane, including any pool load. */
+    chunkMs?: number;
+    /**
+     * warm: searched an already decoded pool; cold: the pool was not warm, so
+     * the lane was skipped; loaded: the pool was loaded (and refreshed) for this
+     * search; no-vector: there was no query vector; off: the lane did not run.
+     */
+    chunkPool?: "warm" | "cold" | "loaded" | "no-vector" | "off";
+    /** Memory, git-commit, primer and note lanes, which run together. */
+    otherLanesMs?: number;
 }
 
 /** Everything the message-history lane needs, in a form a worker can receive. */
@@ -202,7 +278,9 @@ export interface MessageHistorySearchRequest {
     sessionId: string;
     query: string;
     limit: number;
+    captureLimit?: number;
     maxOrdinal?: number;
+    includeDroppedTailMessages?: boolean;
     probes: string[];
     relaxedRecall?: boolean;
     /** The caller wants diagnostics; this also selects the diagnostic statements. */
@@ -212,6 +290,7 @@ export interface MessageHistorySearchRequest {
 
 export interface MessageHistorySearchOutcome {
     results: MessageSearchResult[];
+    laneResults?: MessageSearchResult[];
     suppressedLiveMessageMatches: number;
 }
 
@@ -220,20 +299,28 @@ export function searchMessageHistory(
     db: Database,
     request: MessageHistorySearchRequest,
 ): MessageHistorySearchOutcome {
+    if (!isMessageIndexSearchable(request.sessionId))
+        return { results: [], suppressedLiveMessageMatches: 0 };
     const diagnostics = request.collectDiagnostics ? createUnifiedSearchDiagnostics() : undefined;
+    const capture = request.captureLimit
+        ? { limit: request.captureLimit, results: [] as MessageSearchResult[] }
+        : undefined;
     const results = searchMessages({
         db,
         sessionId: request.sessionId,
         query: request.query,
         limit: request.limit,
         maxOrdinal: request.maxOrdinal,
+        includeDroppedTailMessages: request.includeDroppedTailMessages,
         probes: request.probes,
         relaxedRecall: request.relaxedRecall,
         diagnostics,
         dateRange: request.dateRange,
+        capture,
     });
     return {
         results,
+        laneResults: capture?.results,
         suppressedLiveMessageMatches: diagnostics?.suppressedLiveMessageMatches ?? 0,
     };
 }
@@ -255,6 +342,7 @@ export interface MessageSearchResult {
     messageOrdinal: number;
     messageId: string;
     role: string;
+    droppedFromContext?: true;
 }
 
 export interface CompartmentSearchResult {
@@ -303,13 +391,14 @@ export interface NoteSearchResult {
     sourceSessionId: string | null;
 }
 
-export type UnifiedSearchResult =
+export type UnifiedSearchResult = (
     | MemorySearchResult
     | MessageSearchResult
     | CompartmentSearchResult
     | GitCommitSearchResult
     | PrimerSearchResult
-    | NoteSearchResult;
+    | NoteSearchResult
+) & { relevanceScore?: number };
 
 function normalizeLimit(limit?: number): number {
     if (typeof limit !== "number" || !Number.isFinite(limit)) {
@@ -456,7 +545,7 @@ function getMessageSearchStatement(db: Database, sessionFirst: boolean): Prepare
     let stmt = statements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            `SELECT message_ordinal AS messageOrdinal, message_id AS messageId, role, content FROM message_history_fts WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ?1 AND message_history_fts MATCH ? ORDER BY bm25(message_history_fts), CAST(message_ordinal AS INTEGER) ASC LIMIT ?`,
+            `SELECT message_ordinal AS messageOrdinal, message_id AS messageId, role, content FROM message_history_fts WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ? AND message_history_fts MATCH ? ORDER BY bm25(message_history_fts), CAST(message_ordinal AS INTEGER) ASC LIMIT ?`,
         );
         statements.set(db, stmt);
     }
@@ -481,7 +570,7 @@ function getMessageSearchStatementWithCutoff(
     let stmt = statements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            `SELECT message_ordinal AS messageOrdinal, message_id AS messageId, role, content FROM message_history_fts WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ?1 AND message_history_fts MATCH ? AND CAST(message_ordinal AS INTEGER) <= ? ORDER BY bm25(message_history_fts), CAST(message_ordinal AS INTEGER) ASC LIMIT ?`,
+            `SELECT message_ordinal AS messageOrdinal, message_id AS messageId, role, content FROM message_history_fts WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ? AND message_history_fts MATCH ? AND CAST(message_ordinal AS INTEGER) <= ? ORDER BY bm25(message_history_fts), CAST(message_ordinal AS INTEGER) ASC LIMIT ?`,
         );
         statements.set(db, stmt);
     }
@@ -510,7 +599,7 @@ function getMessageSearchStatementWithDateRange(
                JOIN message_fts_rowid_map AS map
                  ON map.session_id = message_history_fts.session_id
                 AND map.fts_rowid = message_history_fts.rowid
-              WHERE ${MESSAGE_FTS_SESSION_FILTER_SQL}message_history_fts.session_id = ?1
+              WHERE ${MESSAGE_FTS_SESSION_FILTER_SQL}message_history_fts.session_id = ?
                  AND message_history_fts MATCH ?
                  AND map.message_time_ms BETWEEN ? AND ?
                 ${withCutoff ? "AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?" : ""}
@@ -546,7 +635,7 @@ function getMessageSearchDiagnosticStatement(
                     CAST(message_ordinal AS INTEGER) AS ordinalValue,
                     bm25(message_history_fts) AS ftsRank
                 FROM message_history_fts
-                WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ?1 AND message_history_fts MATCH ?
+                WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ? AND message_history_fts MATCH ?
             ),
             eligible AS (
                 SELECT * FROM matches
@@ -595,7 +684,7 @@ function getMessageSearchDiagnosticStatementWithDateRange(db: Database): Prepare
                 JOIN message_fts_rowid_map AS map
                   ON map.session_id = message_history_fts.session_id
                  AND map.fts_rowid = message_history_fts.rowid
-                WHERE ${MESSAGE_FTS_SESSION_FILTER_SQL}message_history_fts.session_id = ?1
+                WHERE ${MESSAGE_FTS_SESSION_FILTER_SQL}message_history_fts.session_id = ?
                    AND message_history_fts MATCH ?
                    AND map.message_time_ms BETWEEN ? AND ?
             ),
@@ -630,6 +719,65 @@ function getMessageSearchDiagnosticStatementWithDateRange(db: Database): Prepare
     return statement;
 }
 
+const MESSAGE_FTS_VISIBLE = messageTextVisibleInRequestSql(
+    "message_history_fts.session_id",
+    "message_history_fts.message_id",
+    "CAST(message_history_fts.message_ordinal AS INTEGER)",
+    "?",
+);
+
+function getVisibilityFtsStatement(
+    db: Database,
+    sessionFirst: boolean,
+    dated: boolean,
+    diagnostics: boolean,
+): PreparedStatement {
+    let statements = visibilityFtsStatements.get(db);
+    if (!statements) {
+        statements = new Map();
+        visibilityFtsStatements.set(db, statements);
+    }
+    const key = `${sessionFirst}:${dated}:${diagnostics}`;
+    let statement = statements.get(key);
+    if (statement) return statement;
+    const from = `FROM message_history_fts${
+        dated
+            ? `
+        JOIN message_fts_rowid_map AS map
+          ON map.session_id = message_history_fts.session_id
+         AND map.fts_rowid = message_history_fts.rowid`
+            : ""
+    }
+        WHERE ${sessionFirst || dated ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ?
+        AND message_history_fts MATCH ?${dated ? " AND map.message_time_ms BETWEEN ? AND ?" : ""}`;
+    const columns = `message_history_fts.message_ordinal AS messageOrdinal,
+        message_history_fts.message_id AS messageId, message_history_fts.role AS role,
+        message_history_fts.content AS content, bm25(message_history_fts) AS ftsRank`;
+    statement = db.prepare(
+        diagnostics
+            ? `
+        WITH matches AS MATERIALIZED (
+            SELECT ${columns}, ${MESSAGE_FTS_VISIBLE} AS visible ${from}
+        ), eligible AS (
+            SELECT * FROM matches WHERE NOT visible
+            ORDER BY ftsRank, CAST(messageOrdinal AS INTEGER) LIMIT ?
+        ), summary AS (
+            SELECT COUNT(*) AS suppressedCount FROM matches WHERE visible
+        )
+        SELECT messageOrdinal, messageId, role, content, ftsRank, suppressedCount, 0 AS summaryOnly
+        FROM eligible CROSS JOIN summary
+        UNION ALL
+        SELECT NULL, NULL, NULL, NULL, NULL, suppressedCount, 1 FROM summary
+        WHERE NOT EXISTS (SELECT 1 FROM eligible)
+        ORDER BY summaryOnly, ftsRank, messageOrdinal
+    `
+            : `SELECT ${columns} ${from} AND NOT (${MESSAGE_FTS_VISIBLE})
+        ORDER BY ftsRank, CAST(messageOrdinal AS INTEGER) LIMIT ?`,
+    );
+    statements.set(key, statement);
+    return statement;
+}
+
 function getBatchedFtsCountStatement(
     db: Database,
     queryCount: number,
@@ -660,7 +808,7 @@ function getBatchedFtsCountStatement(
                 (_, index) =>
                     `SELECT ${index} AS queryIndex, COUNT(*) AS count
                        FROM message_history_fts${joinSql}
-                      WHERE ${sessionFirst || dateRange !== null ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ${index === 0 ? "?1" : "?"}
+                      WHERE ${sessionFirst || dateRange !== null ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ?
                          AND message_history_fts MATCH ?${dateSql}${cutoffSql}`,
             ).join("\nUNION ALL\n"),
         );
@@ -691,6 +839,7 @@ function countSessionFtsMatchesBatch(
     if (ftsQueries.length === 0) return [];
     const bindings: unknown[] = [];
     for (const query of ftsQueries) {
+        if (sessionFirst || dateRange !== null) bindings.push(sessionId);
         bindings.push(sessionId, contentOnlyMessageQuery(query));
         if (dateRange !== null) bindings.push(dateRange.from, dateRange.to);
         if (cutoff !== null) bindings.push(cutoff);
@@ -734,6 +883,29 @@ function getMessageOrdinal(value: number | string | undefined): number | null {
     return null;
 }
 
+const EXPLICIT_MEMORY_BACKFILL_WAIT_MS = 5_000;
+
+async function waitForMemoryBackfill(
+    args: Parameters<typeof ensureMemoryEmbeddings>[0],
+    explicitSearch: boolean | undefined,
+) {
+    const backfill = ensureMemoryEmbeddings(args);
+    if (!explicitSearch) return backfill;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        // Bound the caller's wait, not the write: a late vector is still useful to the next search.
+        const deadline = new Promise<typeof args.existingEmbeddings>((resolve) => {
+            timer = setTimeout(
+                () => resolve(args.existingEmbeddings),
+                EXPLICIT_MEMORY_BACKFILL_WAIT_MS,
+            );
+        });
+        return await Promise.race([backfill, deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function getSemanticScores(args: {
     db: Database;
     projectPath: string;
@@ -745,8 +917,10 @@ async function getSemanticScores(args: {
      *  same query twice in parallel. */
     queryEmbedding: Float32Array | null;
     queryModelId?: string | null;
+    queryGeneration?: number;
     workspace?: SearchWorkspaceContext;
     backfillMemoryEmbeddings?: boolean;
+    explicitSearch?: boolean;
 }): Promise<Map<number, number>> {
     const semanticScores = new Map<number, number>();
 
@@ -759,21 +933,26 @@ async function getSemanticScores(args: {
         return semanticScores;
     }
 
+    const expectedEmbedding = { modelId: args.queryModelId, generation: args.queryGeneration };
     if (!args.workspace?.isWorkspaced) {
         const cachedEmbeddings = getProjectEmbeddings(args.db, args.projectPath, args.queryModelId);
         const embeddings =
             args.backfillMemoryEmbeddings === false
                 ? cachedEmbeddings
-                : await ensureMemoryEmbeddings({
-                      db: args.db,
-                      projectIdentity: args.projectPath,
-                      memories: args.memories,
-                      existingEmbeddings: cachedEmbeddings,
-                  });
+                : await waitForMemoryBackfill(
+                      {
+                          db: args.db,
+                          projectIdentity: args.projectPath,
+                          memories: args.memories,
+                          existingEmbeddings: cachedEmbeddings,
+                          expectedEmbedding,
+                      },
+                      args.explicitSearch,
+                  );
 
         for (const memory of args.memories) {
             const memoryEmbedding = embeddings.get(memory.id);
-            if (!memoryEmbedding) {
+            if (!memoryEmbedding || memoryEmbedding.modelId !== args.queryModelId) {
                 continue;
             }
 
@@ -801,12 +980,16 @@ async function getSemanticScores(args: {
     const ownMemories = memoriesByIdentity.get(args.projectPath) ?? [];
     if (ownMemories.length > 0 && args.backfillMemoryEmbeddings !== false) {
         const ownEmbeddings = getProjectEmbeddings(args.db, args.projectPath, args.queryModelId);
-        await ensureMemoryEmbeddings({
-            db: args.db,
-            projectIdentity: args.projectPath,
-            memories: ownMemories,
-            existingEmbeddings: ownEmbeddings,
-        });
+        await waitForMemoryBackfill(
+            {
+                db: args.db,
+                projectIdentity: args.projectPath,
+                memories: ownMemories,
+                existingEmbeddings: ownEmbeddings,
+                expectedEmbedding,
+            },
+            args.explicitSearch,
+        );
     }
 
     for (const identity of workspace.identities) {
@@ -896,17 +1079,21 @@ function mergeMemoryResults(args: {
     semanticScores: Map<number, number>;
     ftsScores: Map<number, number>;
     limit: number;
+    suppressionLimit?: number;
     visibleMemoryIds?: Set<number> | null;
     sourceNameByMemoryId?: ReadonlyMap<number, string>;
+    singleSourcePenalty?: number;
 }): { results: MemorySearchResult[]; suppressedVisibleIds: number[] } {
     const memoryById = new Map(args.memories.map((memory) => [memory.id, memory]));
     const candidateIds = new Set<number>([...args.semanticScores.keys(), ...args.ftsScores.keys()]);
-    const results: MemorySearchResult[] = [];
-    const suppressedVisibleIds: number[] = [];
+    const ranked: { memory: Memory; score: number; matchType: MemorySearchResult["matchType"] }[] =
+        [];
+    const suppressionLimit = args.suppressionLimit ?? 0;
+    const isVisible = (id: number) => args.visibleMemoryIds?.has(id) ?? false;
 
     for (const id of candidateIds) {
         const memory = memoryById.get(id);
-        if (!memory) {
+        if (!memory || (suppressionLimit === 0 && isVisible(id))) {
             continue;
         }
 
@@ -919,7 +1106,7 @@ function mergeMemoryResults(args: {
             score = SEMANTIC_WEIGHT * semanticScore + FTS_WEIGHT * ftsScore;
             matchType = "hybrid";
         } else if (semanticScore !== undefined) {
-            score = semanticScore * SINGLE_SOURCE_PENALTY;
+            score = semanticScore * (args.singleSourcePenalty ?? SINGLE_SOURCE_PENALTY);
             matchType = "semantic";
         } else if (ftsScore !== undefined) {
             score = ftsScore * SINGLE_SOURCE_PENALTY;
@@ -930,34 +1117,37 @@ function mergeMemoryResults(args: {
             continue;
         }
 
-        // Record candidates before dropping them so an empty result can explain
-        // that search worked and the matching memories are already in context.
-        if (args.visibleMemoryIds?.has(id)) {
-            suppressedVisibleIds.push(id);
-            continue;
-        }
-
-        results.push({
-            source: "memory",
-            content: previewText(memory.content),
-            score,
-            memoryId: memory.id,
-            category: memory.category,
-            matchType,
-            sourceName: args.sourceNameByMemoryId?.get(memory.id),
-        });
+        ranked.push({ memory, score, matchType });
     }
 
+    ranked.sort((left, right) =>
+        right.score !== left.score ? right.score - left.score : left.memory.id - right.memory.id,
+    );
+    // ctx_search adds a line naming memories it left out because the agent already
+    // sees them. A visible memory is named there only if it ranks within the
+    // request's limit among all candidates; it never takes a slot from a hidden hit.
+    const suppressedVisibleIds = ranked
+        .slice(0, suppressionLimit)
+        .map(({ memory }) => memory.id)
+        .filter(isVisible);
+    const hidden =
+        suppressionLimit === 0 ? ranked : ranked.filter(({ memory }) => !isVisible(memory.id));
     return {
-        results: results
-            .sort((left, right) => {
-                if (right.score !== left.score) {
-                    return right.score - left.score;
-                }
-                return left.memoryId - right.memoryId;
-            })
-            .slice(0, args.limit),
-        suppressedVisibleIds: suppressedVisibleIds.sort((left, right) => left - right),
+        results: hidden.slice(0, args.limit).map(({ memory, score, matchType }) =>
+            withMemoryHintContent(
+                {
+                    source: "memory",
+                    content: previewText(memory.content),
+                    score,
+                    memoryId: memory.id,
+                    category: memory.category,
+                    matchType,
+                    sourceName: args.sourceNameByMemoryId?.get(memory.id),
+                },
+                memory.content,
+            ),
+        ),
+        suppressedVisibleIds,
     };
 }
 
@@ -972,10 +1162,14 @@ async function searchMemories(args: {
      *  searchGitCommitsAsync — never embed twice for one query. */
     queryEmbedding: Float32Array | null;
     queryModelId?: string | null;
+    queryGeneration?: number;
     workspace?: SearchWorkspaceContext;
     visibleMemoryIds?: Set<number> | null;
+    suppressionLimit?: number;
     dateRange: InclusiveDateRange | null;
     backfillMemoryEmbeddings?: boolean;
+    explicitSearch?: boolean;
+    lanes?: SearchLanes;
 }): Promise<{ results: MemorySearchResult[]; suppressedVisibleIds: number[] }> {
     if (!args.memoryEnabled) {
         return { results: [], suppressedVisibleIds: [] };
@@ -1020,30 +1214,53 @@ async function searchMemories(args: {
         projectPath: args.projectPath,
         memories: semanticCandidates,
         backfillMemoryEmbeddings: args.backfillMemoryEmbeddings,
+        explicitSearch: args.explicitSearch,
         queryEmbedding: args.queryEmbedding,
         queryModelId: args.queryModelId,
+        queryGeneration: args.queryGeneration,
         workspace: args.workspace,
     });
 
+    const sourceNameByMemoryId = sourceNamesForSearchMemories({
+        memories,
+        projectPath: args.projectPath,
+        workspace: args.workspace ?? {
+            identities: [args.projectPath],
+            expandedIdentities: [args.projectPath],
+            namesByIdentity: new Map(),
+            canonicalIdentityByStoredPath: new Map([[args.projectPath, args.projectPath]]),
+            ownIdentities: [args.projectPath],
+            shareCategories: null,
+            isWorkspaced: false,
+        },
+    });
+    if (args.lanes) {
+        args.lanes.memory_fts = mergeMemoryResults({
+            memories,
+            semanticScores: new Map(),
+            ftsScores,
+            sourceNameByMemoryId,
+            limit: 25,
+            visibleMemoryIds: args.visibleMemoryIds,
+        }).results;
+        args.lanes.memory_vector = mergeMemoryResults({
+            memories,
+            semanticScores,
+            ftsScores: new Map(),
+            sourceNameByMemoryId,
+            singleSourcePenalty: 1,
+            limit: 25,
+            visibleMemoryIds: args.visibleMemoryIds,
+        }).results;
+    }
     return mergeMemoryResults({
         memories,
         semanticScores,
         ftsScores,
         limit: args.limit,
+        suppressionLimit: args.suppressionLimit,
         visibleMemoryIds: args.visibleMemoryIds,
-        sourceNameByMemoryId: sourceNamesForSearchMemories({
-            memories,
-            projectPath: args.projectPath,
-            workspace: args.workspace ?? {
-                identities: [args.projectPath],
-                expandedIdentities: [args.projectPath],
-                namesByIdentity: new Map(),
-                canonicalIdentityByStoredPath: new Map([[args.projectPath, args.projectPath]]),
-                ownIdentities: [args.projectPath],
-                shareCategories: null,
-                isWorkspaced: false,
-            },
-        }),
+        sourceNameByMemoryId,
     });
 }
 
@@ -1072,6 +1289,7 @@ interface NormalizedMessageRow {
 function normalizeMessageSearchRow(
     row: MessageSearchRow,
     cutoff: number | null,
+    includeDroppedTailMessages = false,
 ): NormalizedMessageRow | null {
     const messageOrdinal = getMessageOrdinal(row.messageOrdinal);
     if (
@@ -1083,7 +1301,7 @@ function normalizeMessageSearchRow(
         return null;
     }
     // Defense-in-depth: every SQL path applies the cutoff before LIMIT.
-    if (cutoff !== null && messageOrdinal > cutoff) return null;
+    if (cutoff !== null && messageOrdinal > cutoff && !includeDroppedTailMessages) return null;
     return {
         messageOrdinal,
         messageId: row.messageId,
@@ -1102,26 +1320,42 @@ function runMessageFtsQuery(
     cutoff: number | null,
     dateRange: InclusiveDateRange | null,
     sessionFirst: boolean,
+    includeDroppedTailMessages: boolean,
 ): NormalizedMessageRow[] {
     if (ftsQuery.length === 0) return [];
     let rawRows: unknown[];
     const matchQuery = contentOnlyMessageQuery(ftsQuery);
-    if (dateRange !== null) {
-        const bindings: unknown[] = [sessionId, matchQuery, dateRange.from, dateRange.to];
+    if (cutoff !== null && includeDroppedTailMessages) {
+        rawRows = getVisibilityFtsStatement(db, sessionFirst, dateRange !== null, false).all(
+            ...(sessionFirst || dateRange !== null ? [sessionId, sessionId] : [sessionId]),
+            matchQuery,
+            ...(dateRange ? [dateRange.from, dateRange.to] : []),
+            cutoff,
+            fetchLimit,
+        );
+    } else if (dateRange !== null) {
+        const bindings: unknown[] = [
+            sessionId,
+            sessionId,
+            matchQuery,
+            dateRange.from,
+            dateRange.to,
+        ];
         if (cutoff !== null) bindings.push(cutoff);
         bindings.push(fetchLimit);
         rawRows = getMessageSearchStatementWithDateRange(db, cutoff !== null).all(...bindings);
     } else {
+        const sessionBindings = sessionFirst ? [sessionId, sessionId] : [sessionId];
         rawRows =
             cutoff !== null
                 ? getMessageSearchStatementWithCutoff(db, sessionFirst).all(
-                      sessionId,
+                      ...sessionBindings,
                       matchQuery,
                       cutoff,
                       fetchLimit,
                   )
                 : getMessageSearchStatement(db, sessionFirst).all(
-                      sessionId,
+                      ...sessionBindings,
                       matchQuery,
                       fetchLimit,
                   );
@@ -1130,7 +1364,7 @@ function runMessageFtsQuery(
 
     const result: NormalizedMessageRow[] = [];
     for (const row of rows) {
-        const normalized = normalizeMessageSearchRow(row, cutoff);
+        const normalized = normalizeMessageSearchRow(row, cutoff, includeDroppedTailMessages);
         if (normalized) result.push(normalized);
     }
     return result;
@@ -1144,33 +1378,54 @@ function runMessageFtsQueryWithDiagnostics(args: {
     cutoff: number;
     dateRange: InclusiveDateRange | null;
     sessionFirst: boolean;
+    includeDroppedTailMessages: boolean;
 }): { rows: NormalizedMessageRow[]; suppressedCount: number } {
     if (args.ftsQuery.length === 0) return { rows: [], suppressedCount: 0 };
     const matchQuery = contentOnlyMessageQuery(args.ftsQuery);
     const rawRows = (
-        args.dateRange === null
-            ? getMessageSearchDiagnosticStatement(args.db, args.sessionFirst).all(
-                  args.sessionId,
+        args.includeDroppedTailMessages
+            ? getVisibilityFtsStatement(
+                  args.db,
+                  args.sessionFirst,
+                  args.dateRange !== null,
+                  true,
+              ).all(
+                  args.cutoff,
+                  ...(args.sessionFirst || args.dateRange !== null
+                      ? [args.sessionId, args.sessionId]
+                      : [args.sessionId]),
                   matchQuery,
-                  args.cutoff,
+                  ...(args.dateRange ? [args.dateRange.from, args.dateRange.to] : []),
                   args.fetchLimit,
-                  args.cutoff,
               )
-            : getMessageSearchDiagnosticStatementWithDateRange(args.db).all(
-                  args.sessionId,
-                  matchQuery,
-                  args.dateRange.from,
-                  args.dateRange.to,
-                  args.cutoff,
-                  args.fetchLimit,
-                  args.cutoff,
-              )
+            : args.dateRange === null
+              ? getMessageSearchDiagnosticStatement(args.db, args.sessionFirst).all(
+                    ...(args.sessionFirst ? [args.sessionId, args.sessionId] : [args.sessionId]),
+                    matchQuery,
+                    args.cutoff,
+                    args.fetchLimit,
+                    args.cutoff,
+                )
+              : getMessageSearchDiagnosticStatementWithDateRange(args.db).all(
+                    args.sessionId,
+                    args.sessionId,
+                    matchQuery,
+                    args.dateRange.from,
+                    args.dateRange.to,
+                    args.cutoff,
+                    args.fetchLimit,
+                    args.cutoff,
+                )
     ).map((row) => row as MessageSearchRow);
     const suppressedCount = rawRows[0]?.suppressedCount ?? 0;
     const rows: NormalizedMessageRow[] = [];
     for (const row of rawRows) {
         if (row.summaryOnly === 1) continue;
-        const normalized = normalizeMessageSearchRow(row, args.cutoff);
+        const normalized = normalizeMessageSearchRow(
+            row,
+            args.cutoff,
+            args.includeDroppedTailMessages,
+        );
         if (normalized) rows.push(normalized);
     }
     return { rows, suppressedCount };
@@ -1182,17 +1437,22 @@ function getBatchedMessageSearchStatement(
     cutoff: number | null,
     dateRange: InclusiveDateRange | null,
     sessionFirst: boolean,
+    includeDroppedTailMessages: boolean,
 ): PreparedStatement {
     let statements = batchedMessageSearchStatements.get(db);
     if (!statements) {
         statements = new Map();
         batchedMessageSearchStatements.set(db, statements);
     }
-    const key = `${queryCount}:${cutoff === null ? "all" : "cutoff"}:${dateRange === null ? "all-dates" : "dated"}:${sessionFirst}`;
+    const key = `${queryCount}:${cutoff === null ? "all" : "cutoff"}:${dateRange === null ? "all-dates" : "dated"}:${sessionFirst}:${includeDroppedTailMessages}`;
     let statement = statements.get(key);
     if (!statement) {
         const cutoffSql =
-            cutoff === null ? "" : " AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?";
+            cutoff === null
+                ? ""
+                : includeDroppedTailMessages
+                  ? ` AND NOT (${MESSAGE_FTS_VISIBLE})`
+                  : " AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?";
         const joinSql =
             dateRange === null
                 ? ""
@@ -1210,7 +1470,7 @@ function getBatchedMessageSearchStatement(
                        message_history_fts.content AS content,
                        bm25(message_history_fts) AS ftsRank
                   FROM message_history_fts${joinSql}
-                 WHERE ${sessionFirst || dateRange !== null ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ${index === 0 ? "?1" : "?"}
+                 WHERE ${sessionFirst || dateRange !== null ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ?
                     AND message_history_fts MATCH ?${dateSql}${cutoffSql}
                  ORDER BY ftsRank
                  LIMIT ?
@@ -1233,10 +1493,12 @@ function runMessageFtsQueriesBatch(
     cutoff: number | null,
     dateRange: InclusiveDateRange | null,
     sessionFirst: boolean,
+    includeDroppedTailMessages: boolean,
 ): NormalizedMessageRow[][] {
     if (ftsQueries.length === 0) return [];
     const bindings: unknown[] = [];
     for (const query of ftsQueries) {
+        if (sessionFirst || dateRange !== null) bindings.push(sessionId);
         bindings.push(sessionId, contentOnlyMessageQuery(query));
         if (dateRange !== null) bindings.push(dateRange.from, dateRange.to);
         if (cutoff !== null) bindings.push(cutoff);
@@ -1248,6 +1510,7 @@ function runMessageFtsQueriesBatch(
         cutoff,
         dateRange,
         sessionFirst,
+        includeDroppedTailMessages,
     ).all(...bindings) as BatchedMessageSearchRow[];
     const result = Array.from({ length: ftsQueries.length }, () => [] as NormalizedMessageRow[]);
     for (const row of rows) {
@@ -1258,7 +1521,7 @@ function runMessageFtsQueriesBatch(
         ) {
             continue;
         }
-        const normalized = normalizeMessageSearchRow(row, cutoff);
+        const normalized = normalizeMessageSearchRow(row, cutoff, includeDroppedTailMessages);
         if (normalized) result[row.queryIndex].push(normalized);
     }
     return result;
@@ -1296,12 +1559,14 @@ function searchMessages(args: {
     limit: number;
     /** Only return messages with ordinal ≤ this value. Omit or -1 to search all indexed messages. */
     maxOrdinal?: number;
+    includeDroppedTailMessages?: boolean;
     /** Literal probes to additionally query (multi-probe recall). Empty = the
      * original single-query behavior (unchanged for NL queries / hot path). */
     probes?: string[];
     relaxedRecall?: boolean;
     diagnostics?: UnifiedSearchDiagnostics;
     dateRange: InclusiveDateRange | null;
+    capture?: { limit: number; results: MessageSearchResult[] };
 }): MessageSearchResult[] {
     return withMessageFtsSessionFilter(args.db, args.sessionId, (sessionFirst) =>
         mergeCjkMessageMatches(
@@ -1364,8 +1629,14 @@ function searchMessagesInSnapshot(
     sessionFirst: boolean,
 ): MessageSearchResult[] {
     const cutoff = args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null;
-    const fetchLimit =
-        args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.limit * 3 : args.limit;
+    const includeDroppedTailMessages = args.includeDroppedTailMessages === true;
+    const baselineFetchLimit = cutoff !== null ? args.limit * 3 : args.limit;
+    const captureFetchLimit = args.capture
+        ? cutoff !== null
+            ? args.capture.limit * 3
+            : args.capture.limit
+        : 0;
+    const fetchLimit = Math.max(baselineFetchLimit, captureFetchLimit);
 
     const baseQuery = sanitizeFtsQuery(args.query.trim());
     const probes = args.probes ?? [];
@@ -1383,6 +1654,7 @@ function searchMessagesInSnapshot(
                       cutoff,
                       dateRange: args.dateRange,
                       sessionFirst,
+                      includeDroppedTailMessages,
                   })
                 : {
                       rows: runMessageFtsQuery(
@@ -1393,6 +1665,7 @@ function searchMessagesInSnapshot(
                           cutoff,
                           args.dateRange,
                           sessionFirst,
+                          includeDroppedTailMessages,
                       ),
                       suppressedCount: 0,
                   };
@@ -1412,16 +1685,27 @@ function searchMessagesInSnapshot(
                       cutoff,
                       args.dateRange,
                       sessionFirst,
+                      includeDroppedTailMessages,
                   );
-        const filtered = rows.slice(0, args.limit);
-        return filtered.map((row, rank) => ({
-            source: "message" as const,
-            content: previewText(row.content),
-            score: linearDecayScore(rank, filtered.length),
-            messageOrdinal: row.messageOrdinal,
-            messageId: row.messageId,
-            role: row.role,
-        }));
+        const renderRows = (limit: number) => {
+            const filtered = rows.slice(0, limit);
+            return filtered.map(
+                (row, rank): MessageSearchResult => ({
+                    source: "message",
+                    content:
+                        matchedSearchSnippet(row.content, args.query) || previewText(row.content),
+                    score: linearDecayScore(rank, filtered.length),
+                    messageOrdinal: row.messageOrdinal,
+                    messageId: row.messageId,
+                    role: row.role,
+                    ...(includeDroppedTailMessages && cutoff !== null && row.messageOrdinal > cutoff
+                        ? { droppedFromContext: true }
+                        : {}),
+                }),
+            );
+        };
+        if (args.capture) args.capture.results = renderRows(args.capture.limit);
+        return renderRows(args.limit);
     }
 
     // Multi-probe: run the full query plus every literal probe as separate FTS
@@ -1450,6 +1734,7 @@ function searchMessagesInSnapshot(
                   cutoff,
                   dateRange: args.dateRange,
                   sessionFirst,
+                  includeDroppedTailMessages,
               })
             : null;
     if (args.diagnostics) {
@@ -1467,6 +1752,7 @@ function searchMessagesInSnapshot(
         cutoff,
         args.dateRange,
         sessionFirst,
+        includeDroppedTailMessages,
     );
 
     const queryLists: Array<{ rows: NormalizedMessageRow[]; weight: number }> = [];
@@ -1487,54 +1773,62 @@ function searchMessagesInSnapshot(
         queryIndex += 1;
     });
 
-    const fused = new Map<string, { row: NormalizedMessageRow; score: number }>();
-    for (const list of queryLists) {
-        list.rows.forEach((row, rank) => {
-            const rrf = list.weight / (RRF_K + rank);
-            const existing = fused.get(row.messageId);
-            if (existing) {
-                existing.score += rrf;
-            } else {
-                fused.set(row.messageId, { row, score: rrf });
-            }
-        });
-    }
+    const rankProbeLists = (rowLimit: number, resultLimit: number) => {
+        const fused = new Map<string, { row: NormalizedMessageRow; score: number }>();
+        for (const list of queryLists) {
+            list.rows.slice(0, rowLimit).forEach((row, rank) => {
+                const rrf = list.weight / (RRF_K + rank);
+                const existing = fused.get(row.messageId);
+                if (existing) {
+                    existing.score += rrf;
+                } else {
+                    fused.set(row.messageId, { row, score: rrf });
+                }
+            });
+        }
 
-    // Verbatim boost: a message that literally contains a probe is exactly what
-    // a symbol/command lookup wants surfaced first. Worth one rank-0 appearance
-    // of the BEST (most discriminative) matching probe — rank-domain currency,
-    // so it reorders within the band instead of saturating the scale.
-    for (const entry of fused.values()) {
-        let best = 0;
-        for (const probe of probes) {
-            const weight = probeWeights.get(probe) ?? 0;
-            if (weight > best && containsProbeVerbatim(entry.row.content, [probe])) {
-                best = weight;
+        // Verbatim matches get one extra first-place contribution from their most
+        // discriminative probe, rather than a large fixed bonus that would flatten
+        // the differences between ranks.
+        for (const entry of fused.values()) {
+            let best = 0;
+            for (const probe of probes) {
+                const weight = probeWeights.get(probe) ?? 0;
+                if (weight > best && containsProbeVerbatim(entry.row.content, [probe])) {
+                    best = weight;
+                }
+            }
+            if (best > 0) {
+                entry.score += best * VERBATIM_RANK_BONUS;
             }
         }
-        if (best > 0) {
-            entry.score += best * VERBATIM_RANK_BONUS;
-        }
-    }
 
-    const ranked = [...fused.values()]
-        .sort((a, b) =>
-            b.score !== a.score ? b.score - a.score : a.row.messageOrdinal - b.row.messageOrdinal,
-        )
-        .slice(0, args.limit);
+        const ranked = [...fused.values()]
+            .sort((a, b) =>
+                b.score !== a.score
+                    ? b.score - a.score
+                    : a.row.messageOrdinal - b.row.messageOrdinal,
+            )
+            .slice(0, resultLimit);
 
-    // Map fused RRF scores into the same linear 0..1 band the single-query path
-    // emits (linearDecayScore), so the unified ranker sees comparable scales
-    // from both message paths and source boosts behave consistently. Rank is
-    // what RRF actually determines; the band keeps cross-source comparability.
-    return ranked.map((entry, rank) => ({
-        source: "message" as const,
-        content: previewText(entry.row.content),
-        score: linearDecayScore(rank, ranked.length),
-        messageOrdinal: entry.row.messageOrdinal,
-        messageId: entry.row.messageId,
-        role: entry.row.role,
-    }));
+        // Convert probe-fused message ranks to the same linear scores as ordinary
+        // message FTS results, preserving comparability with the other sources.
+        return ranked.map((entry, rank) => ({
+            source: "message" as const,
+            content:
+                matchedSearchSnippet(entry.row.content, args.query) ||
+                previewText(entry.row.content),
+            score: linearDecayScore(rank, ranked.length),
+            messageOrdinal: entry.row.messageOrdinal,
+            messageId: entry.row.messageId,
+            role: entry.row.role,
+            ...(includeDroppedTailMessages && cutoff !== null && entry.row.messageOrdinal > cutoff
+                ? { droppedFromContext: true as const }
+                : {}),
+        }));
+    };
+    if (args.capture) args.capture.results = rankProbeLists(captureFetchLimit, args.capture.limit);
+    return rankProbeLists(baselineFetchLimit, args.limit);
 }
 
 const NOTE_SEARCHABLE_STATUSES: Note["status"][] = ["active", "pending", "ready"];
@@ -1708,7 +2002,7 @@ function searchNotes(args: {
     }));
 }
 
-function searchCompartmentChunks(args: {
+async function searchCompartmentChunks(args: {
     db: Database;
     sessionId: string;
     projectPath: string;
@@ -1717,24 +2011,109 @@ function searchCompartmentChunks(args: {
     maxOrdinal?: number;
     modelId?: string | null;
     dateRange: InclusiveDateRange | null;
-}): CompartmentSearchResult[] {
-    if (!args.queryEmbedding || args.limit <= 0 || !args.modelId || args.modelId === "off")
+    warmOnly?: boolean;
+    deferWarmup?: boolean;
+    signal?: AbortSignal;
+    timings?: UnifiedSearchStepTimings;
+    diagnostics?: AutoSearchDiagnostics;
+    reportDiagnostics?: () => void;
+}): Promise<CompartmentSearchResult[]> {
+    if (args.limit <= 0 || !args.modelId || args.modelId === "off") {
+        if (args.timings) args.timings.chunkPool = "off";
+        if (args.diagnostics) args.diagnostics.pool = "off";
+        args.reportDiagnostics?.();
         return [];
+    }
+    if (!args.queryEmbedding) {
+        if (args.timings) args.timings.chunkPool = "no-vector";
+        if (args.diagnostics) args.diagnostics.pool = "no-vector";
+        args.reportDiagnostics?.();
+        // A missing query vector skips scoring, not warmup. Register the scope
+        // for the worker's post-result upkeep, or start warming it directly
+        // when no worker will do the upkeep.
+        if (args.warmOnly) {
+            if (args.deferWarmup)
+                trackCompartmentChunkSearchPool(
+                    args.db,
+                    args.sessionId,
+                    args.projectPath,
+                    args.modelId,
+                );
+            else
+                void warmCompartmentChunkSearchPool(
+                    args.db,
+                    args.sessionId,
+                    args.projectPath,
+                    args.modelId,
+                );
+        }
+        return [];
+    }
     const cutoff = args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null;
-    const rows = loadCompartmentChunkEmbeddingsForSearch(
-        args.db,
-        args.sessionId,
-        args.projectPath,
-        args.modelId,
-        args.dateRange,
-    );
+    let rows: StoredCompartmentChunkEmbedding[];
+    if (args.warmOnly) {
+        const warm = peekCompartmentChunkSearchPool(
+            args.db,
+            args.sessionId,
+            args.projectPath,
+            args.modelId,
+            args.dateRange,
+            args.diagnostics,
+        );
+        if (warm === null) {
+            if (args.timings) args.timings.chunkPool = "cold";
+            if (args.diagnostics) {
+                args.diagnostics.pool = "cold";
+                args.diagnostics.poolRows = 0;
+            }
+            args.reportDiagnostics?.();
+            // The peek already registered the scope. The worker's post-result
+            // upkeep can warm it without contending with this search.
+            if (!args.deferWarmup)
+                void warmCompartmentChunkSearchPool(
+                    args.db,
+                    args.sessionId,
+                    args.projectPath,
+                    args.modelId,
+                );
+            return [];
+        }
+        if (args.timings) args.timings.chunkPool = "warm";
+        if (args.diagnostics) {
+            args.diagnostics.pool = "warm";
+            args.diagnostics.poolRows = warm.length;
+        }
+        args.reportDiagnostics?.();
+        rows = warm;
+    } else {
+        try {
+            rows = await loadCompartmentChunkEmbeddingsForSearch(
+                args.db,
+                args.sessionId,
+                args.projectPath,
+                args.modelId,
+                args.dateRange,
+                args.signal,
+            );
+        } catch (error) {
+            // The caller gave up; the caller's own abort check discards the search.
+            if (args.signal?.aborted) return [];
+            throw error;
+        }
+        if (args.timings) args.timings.chunkPool = "loaded";
+    }
     if (rows.length === 0) return [];
 
     const byCompartment = new Map<
         number,
         { row: StoredCompartmentChunkEmbedding; score: number }
     >();
+    let sliceStarted = performance.now();
     for (const row of rows) {
+        if (performance.now() - sliceStarted >= 4) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sliceStarted = performance.now();
+        }
         if (cutoff !== null && row.endOrdinal > cutoff) {
             continue;
         }
@@ -1845,10 +2224,9 @@ function mergeMessageAndCompartmentResults(args: {
         )
         .slice(0, args.limit);
 
-    return ranked.map((entry, rank) => ({
-        ...entry.result,
-        score: linearDecayScore(rank, ranked.length),
-    }));
+    // Fusion decides ordering, not relevance. In particular, rank one must not
+    // turn a weak cosine match into a perfect similarity score.
+    return ranked.map((entry) => entry.result);
 }
 
 function getSourceBoost(result: UnifiedSearchResult): number {
@@ -1927,15 +2305,23 @@ function searchGitCommits(args: {
     queryEmbedding: Float32Array | null;
     queryModelId?: string | null;
     dateRange: InclusiveDateRange | null;
+    lanes?: SearchLanes;
 }): GitCommitSearchResult[] {
     if (args.limit <= 0) return [];
 
+    const lanes = args.lanes;
     const hits = searchGitCommitsSync(args.db, args.projectPath, args.query, {
         limit: args.limit,
         queryEmbedding: args.queryEmbedding,
         queryModelId: args.queryModelId,
         from: args.dateRange?.from,
         to: args.dateRange?.to,
+        captureLanes: lanes
+            ? (fts, vector) => {
+                  lanes.git_fts = fts.map(toGitCommitResult);
+                  lanes.git_vector = vector.map(toGitCommitResult);
+              }
+            : undefined,
     });
     return hits.map(toGitCommitResult);
 }
@@ -1953,6 +2339,7 @@ function searchPrimers(args: {
     queryEmbedding: Float32Array | null;
     queryModelId: string | null;
     dateRange: InclusiveDateRange | null;
+    lanes?: SearchLanes;
 }): PrimerSearchResult[] {
     const primers = getActivePrimers(args.db, args.projectPath).filter((primer) =>
         timestampIsInRange(primer.createdAt, args.dateRange),
@@ -1975,12 +2362,36 @@ function searchPrimers(args: {
                 ftsQuery,
                 args.projectPath,
                 ...(args.dateRange === null ? [] : [args.dateRange.from, args.dateRange.to]),
-                args.limit * 3,
+                args.lanes ? Math.max(args.limit * 3, 225) : args.limit * 3,
             ) as Array<{ id: number; rank: number }>;
-        rows.forEach((row, index) => {
-            ftsRanks.set(row.id, linearDecayScore(index, rows.length));
+        const baselineRows = rows.slice(0, args.limit * 3);
+        baselineRows.forEach((row, index) => {
+            ftsRanks.set(row.id, linearDecayScore(index, baselineRows.length));
         });
+        if (args.lanes) {
+            const byId = new Map(primers.map((primer) => [primer.id, primer]));
+            args.lanes.primer_fts = rows
+                .flatMap((row, index) => {
+                    const primer = byId.get(row.id);
+                    return primer
+                        ? [
+                              {
+                                  source: "primer" as const,
+                                  primerId: primer.id,
+                                  content: previewText(primerText(primer)),
+                                  question: primer.question,
+                                  support: primer.totalSupport,
+                                  lastObservedAt: primer.lastObservedAt,
+                                  matchType: "fts" as const,
+                                  score: linearDecayScore(index, rows.length),
+                              },
+                          ]
+                        : [];
+                })
+                .slice(0, 25);
+        }
     }
+    const vectorResults: PrimerSearchResult[] = [];
     const scored = primers
         .map((primer) => {
             const semantic =
@@ -1991,6 +2402,17 @@ function searchPrimers(args: {
                           cosineSimilarity(args.queryEmbedding, primer.questionEmbedding),
                       )
                     : 0;
+            if (args.lanes && semantic > 0)
+                vectorResults.push({
+                    source: "primer",
+                    primerId: primer.id,
+                    content: previewText(primerText(primer)),
+                    question: primer.question,
+                    support: primer.totalSupport,
+                    lastObservedAt: primer.lastObservedAt,
+                    matchType: "semantic",
+                    score: semantic,
+                });
             const fts = ftsRanks.get(primer.id) ?? 0;
             if (semantic <= 0 && fts <= 0) return null;
             const score =
@@ -2011,6 +2433,10 @@ function searchPrimers(args: {
         .filter((result): result is PrimerSearchResult => result !== null)
         .sort((a, b) => b.score - a.score || b.support - a.support || a.primerId - b.primerId)
         .slice(0, args.limit);
+    if (args.lanes)
+        args.lanes.primer_vector = vectorResults
+            .sort((a, b) => b.score - a.score || b.support - a.support || a.primerId - b.primerId)
+            .slice(0, 25);
     return scored;
 }
 
@@ -2138,6 +2564,12 @@ export async function unifiedSearch(
     query: string,
     options: UnifiedSearchOptions = {},
 ): Promise<UnifiedSearchResult[]> {
+    const messageIndexEpoch = getMessageIndexEpoch(sessionId);
+    const messageIndexWasSearchable = isMessageIndexSearchable(sessionId);
+    const messageIndexStillCurrent = () =>
+        messageIndexWasSearchable &&
+        isMessageIndexSearchable(sessionId) &&
+        getMessageIndexEpoch(sessionId) === messageIndexEpoch;
     const trimmedQuery = query.trim();
     const measurementStartedAt = Date.now();
     if (trimmedQuery.length === 0 || options.signal?.aborted) {
@@ -2145,6 +2577,17 @@ export async function unifiedSearch(
     }
 
     const limit = normalizeLimit(options.limit);
+    const reranker =
+        options.explicitSearch && options.rerank !== false && isProseQuery(trimmedQuery)
+            ? await prepareReranker(
+                  projectPath,
+                  sessionId,
+                  options.rerankConnectionFile,
+                  options.rerankClient,
+                  options.rerankConfig,
+              )
+            : null;
+    const lanes = reranker || options.captureRerankLanes ? emptySearchLanes() : undefined;
     const dateRange = normalizeDateRange(options.from, options.to);
     const tierLimit = Math.max(limit * 3, DEFAULT_UNIFIED_SEARCH_LIMIT);
     if (options.diagnostics) {
@@ -2223,13 +2666,17 @@ export async function unifiedSearch(
     // Multi-probe recall is opt-in for explicit searches only. NL queries
     // yield no probes, so this is a no-op for them regardless of the flag.
     const messageProbes = options.explicitSearch ? extractLiteralProbes(trimmedQuery) : [];
+    const timings = options.stepTimings;
+    let stepStartedAt = performance.now();
     let messageResults: MessageSearchResult[] = [];
-    if (runMessages) {
+    if (runMessages && messageIndexStillCurrent()) {
         const messageRequest: MessageHistorySearchRequest = {
             sessionId,
             query: trimmedQuery,
             limit: tierLimit,
+            captureLimit: lanes ? 75 : undefined,
             maxOrdinal: options.maxMessageOrdinal,
+            includeDroppedTailMessages: options.includeDroppedTailMessages,
             probes: messageProbes,
             relaxedRecall: options.explicitSearch,
             collectDiagnostics: options.diagnostics !== undefined,
@@ -2250,12 +2697,25 @@ export async function unifiedSearch(
         if (options.diagnostics) {
             options.diagnostics.suppressedLiveMessageMatches = outcome.suppressedLiveMessageMatches;
         }
-        messageResults = outcome.results;
+        messageResults = outcome.results.filter(
+            (result) => result.messageId !== options.excludeMessageId,
+        );
+        if (lanes) lanes.message_fts = (outcome.laneResults ?? outcome.results).slice(0, 25);
+        if (timings) timings.messageMs = performance.now() - stepStartedAt;
+        recordAutoSearchLane(
+            options.autoSearchDiagnostics,
+            "messages",
+            trimmedQuery,
+            messageResults,
+        );
+        options.onAutoSearchDiagnostics?.();
     }
 
     // Wait for the single embed call (if any) and then run the two
     // embedding-dependent searches in parallel using the same vector.
+    stepStartedAt = performance.now();
     const capturedQuery = await queryEmbeddingPromise;
+    if (timings && needsEmbedding) timings.vectorWaitMs = performance.now() - stepStartedAt;
     // A provider may ignore cancellation and resolve after the hint deadline.
     // Do not turn that late vector into another synchronous database scan.
     if (options.signal?.aborted) return [];
@@ -2275,21 +2735,42 @@ export async function unifiedSearch(
         queryContract?.chunkModelId ??
         options.chunkModelIdOverride ??
         embeddingSnapshot?.chunkModelId;
+    stepStartedAt = performance.now();
+    if (timings) timings.chunkPool = "off";
+    if (options.autoSearchDiagnostics && !runCompartmentChunks)
+        options.autoSearchDiagnostics.pool = "off";
     const compartmentResults = runCompartmentChunks
-        ? searchCompartmentChunks({
+        ? await searchCompartmentChunks({
               db,
               sessionId,
               projectPath,
               queryEmbedding,
-              limit: tierLimit,
+              limit: lanes ? Math.max(tierLimit, 25) : tierLimit,
               maxOrdinal: options.maxMessageOrdinal,
               modelId: chunkModelId && chunkModelId !== "off" ? chunkModelId : null,
               dateRange,
+              warmOnly: options.chunkPoolWarmOnly,
+              deferWarmup: options.deferChunkPoolWarmup,
+              signal: options.signal,
+              timings,
+              diagnostics: options.autoSearchDiagnostics,
+              reportDiagnostics: options.onAutoSearchDiagnostics,
           })
         : [];
+    if (runCompartmentChunks)
+        recordAutoSearchLane(
+            options.autoSearchDiagnostics,
+            "summaries",
+            trimmedQuery,
+            compartmentResults,
+        );
+    options.onAutoSearchDiagnostics?.();
+    if (timings && runCompartmentChunks) timings.chunkMs = performance.now() - stepStartedAt;
+    stepStartedAt = performance.now();
+    if (lanes) lanes.chunk_vector = compartmentResults.slice(0, 25);
     const messageLikeResults = mergeMessageAndCompartmentResults({
         messages: messageResults,
-        compartments: compartmentResults,
+        compartments: compartmentResults.slice(0, tierLimit),
         limit: tierLimit,
     });
 
@@ -2304,9 +2785,14 @@ export async function unifiedSearch(
                   queryEmbedding,
                   queryModelId:
                       embeddingModelId && embeddingModelId !== "off" ? embeddingModelId : null,
+                  queryGeneration: queryContract?.generation ?? embeddingSnapshot?.generation,
                   workspace,
                   visibleMemoryIds: options.visibleMemoryIds,
+                  suppressionLimit:
+                      options.diagnostics && options.visibleMemoryIds?.size ? limit : undefined,
                   backfillMemoryEmbeddings: options.backfillMemoryEmbeddings,
+                  explicitSearch: options.explicitSearch,
+                  lanes,
                   dateRange,
               })
             : Promise.resolve({
@@ -2324,6 +2810,7 @@ export async function unifiedSearch(
                       queryModelId:
                           embeddingModelId && embeddingModelId !== "off" ? embeddingModelId : null,
                       dateRange,
+                      lanes,
                   }),
               )
             : Promise.resolve([] as GitCommitSearchResult[]),
@@ -2338,6 +2825,7 @@ export async function unifiedSearch(
                       queryModelId:
                           embeddingModelId && embeddingModelId !== "off" ? embeddingModelId : null,
                       dateRange,
+                      lanes,
                   }),
               )
             : Promise.resolve([] as PrimerSearchResult[]),
@@ -2348,7 +2836,7 @@ export async function unifiedSearch(
                       sessionId,
                       projectPath,
                       query: trimmedQuery,
-                      limit: tierLimit,
+                      limit: lanes ? Math.max(tierLimit, 25) : tierLimit,
                       probes: messageProbes,
                       dateRange,
                   }),
@@ -2356,10 +2844,21 @@ export async function unifiedSearch(
             : Promise.resolve([] as NoteSearchResult[]),
     ]);
 
+    if (timings) timings.otherLanesMs = performance.now() - stepStartedAt;
+    if (runMemory)
+        recordAutoSearchLane(
+            options.autoSearchDiagnostics,
+            "memory",
+            trimmedQuery,
+            memoryOutcome.results,
+        );
+    if (runGitCommits)
+        recordAutoSearchLane(options.autoSearchDiagnostics, "git", trimmedQuery, gitCommitResults);
+    options.onAutoSearchDiagnostics?.();
     if (options.diagnostics) {
         options.diagnostics.suppressedVisibleMemoryIds = memoryOutcome.suppressedVisibleIds;
     }
-    const results = [
+    let results = [
         ...memoryOutcome.results,
         ...primerResults,
         ...messageLikeResults,
@@ -2369,16 +2868,45 @@ export async function unifiedSearch(
         .sort(compareUnifiedResults)
         .slice(0, limit);
 
+    const originalResults = results;
+    const originalLatencyMs = Date.now() - measurementStartedAt;
+    if (lanes) {
+        lanes.notes = noteResults.slice(0, 25);
+        options.captureRerankLanes?.(lanes);
+    }
+    if (reranker && lanes) {
+        const pool = fuseSearchLanes(lanes).slice(
+            0,
+            "remote" in reranker ? reranker.remote.top_n : 20,
+        );
+        try {
+            results = await rerankSearchResults(
+                reranker,
+                trimmedQuery,
+                results,
+                pool,
+                candidateTexts(db, sessionId, projectPath, pool, trimmedQuery),
+                limit,
+                options.signal,
+                options.onRerankSkipped,
+            );
+        } catch {
+            if ("remote" in reranker)
+                remoteRerankSkipped("candidate_validation", options.onRerankSkipped);
+            else logRerankFallback("candidate_validation");
+        }
+    }
+
     if (!options.measurementDisabled) {
         void recordShadowMeasurement({
             db,
             sessionId,
             projectPath,
             query: trimmedQuery,
-            options,
-            primaryResults: results,
+            options: { ...options, rerank: false, captureRerankLanes: undefined },
+            primaryResults: originalResults,
             primaryQuery: queryContract,
-            primaryLatencyMs: Date.now() - measurementStartedAt,
+            primaryLatencyMs: originalLatencyMs,
             search: unifiedSearch,
         });
     }
@@ -2409,6 +2937,17 @@ export async function unifiedSearch(
         }
     }
 
+    // Worker, embedding and reranking awaits can outlive a tree navigation.
+    // Only raw-message hits depend on this index; retain every other lane.
+    if (!messageIndexStillCurrent())
+        results = results.filter((result) => result.source !== "message");
+
+    if (options.autoHint) {
+        return results.map((result) => ({
+            ...result,
+            relevanceScore: autoSearchRelevance(trimmedQuery, result),
+        }));
+    }
     return results;
 }
 
@@ -2469,10 +3008,12 @@ function formatUnifiedSearchResult(
             result.snippet ? `Snippet: ${result.snippet}` : result.content,
         ].join("\n");
     }
-    const expandStart = Math.max(1, result.messageOrdinal - 3);
-    const expandEnd = result.messageOrdinal + 3;
+    const expandStart = result.droppedFromContext
+        ? result.messageOrdinal
+        : Math.max(1, result.messageOrdinal - 3);
+    const expandEnd = result.droppedFromContext ? result.messageOrdinal : result.messageOrdinal + 3;
     return [
-        `[${index}] [message] score=${result.score.toFixed(2)} ordinal=${result.messageOrdinal} range=${expandStart}-${expandEnd} role=${result.role}`,
+        `[${index}] [message] score=${result.score.toFixed(2)} ordinal=${result.messageOrdinal} range=${expandStart}-${expandEnd} role=${result.role}${result.droppedFromContext ? ` (dropped from context; recover with ctx_expand(message=${result.messageOrdinal}))` : ""}`,
         result.content,
     ].join("\n");
 }
@@ -2483,9 +3024,7 @@ function formatSearchDiagnosticLines(
 ): string[] {
     if (!diagnostics) return [];
     const lines: string[] = [];
-    const visibleIds = [...diagnostics.suppressedVisibleMemoryIds].sort(
-        (left, right) => left - right,
-    );
+    const visibleIds = diagnostics.suppressedVisibleMemoryIds;
     if (visibleIds.length > 0) {
         const count = visibleIds.length;
         const noun = count === 1 ? "match" : "matches";
@@ -2535,7 +3074,7 @@ export function formatSearchResults(
     if (diagnosticLines.length > 0) bodyParts.push(diagnosticLines.join("\n"));
     if (results.some((result) => result.source === "message" || result.source === "compartment")) {
         bodyParts.push(
-            "Use ctx_expand(start, end) with the range from any message result above to read the full conversation context.",
+            "Use ctx_expand(start, end) with the range from any message result above to read the conversation context. If the host no longer holds those messages, ctx_expand returns indexed text from the search archive only, with no surrounding messages or tool output.",
         );
     }
     if (

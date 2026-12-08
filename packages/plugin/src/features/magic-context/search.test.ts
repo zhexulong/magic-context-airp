@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { activeEmbeddingSessions } from "../../hooks/magic-context/embed-session-state";
 import { Database } from "../../shared/sqlite";
 
 let queryEmbedding: Float32Array | null = null;
@@ -17,13 +18,23 @@ import {
 } from "./compartment-chunk-embedding";
 import { appendCompartments, getCompartments, replaceSessionFacts } from "./compartment-storage";
 import { getMemoryById, insertMemory, resetEmbeddingCacheForTests, saveEmbedding } from "./memory";
+import {
+    __resetLocalEmbeddingPoolingForTests,
+    __setLocalEmbeddingPoolingForTests,
+} from "./memory/local-embedding-pooling";
 import { ensureMessagesIndexed } from "./message-index";
 import { runMigrations } from "./migrations";
 import {
     _resetProjectEmbeddingRegistryForTests,
     registerProjectEmbedding,
 } from "./project-embedding-registry";
-import { parseIdShapedQuery, type UnifiedSearchOptions, unifiedSearch } from "./search";
+import {
+    createUnifiedSearchDiagnostics,
+    formatSearchResults,
+    parseIdShapedQuery,
+    type UnifiedSearchOptions,
+    unifiedSearch,
+} from "./search";
 import { initializeDatabase } from "./storage-db";
 import { addNote, dismissNote, updateNote } from "./storage-notes";
 import { createPrimer } from "./storage-primers";
@@ -102,6 +113,7 @@ afterEach(() => {
     rawMessagesBySession.clear();
     resetEmbeddingCacheForTests();
     _resetProjectEmbeddingRegistryForTests();
+    __resetLocalEmbeddingPoolingForTests();
 });
 
 describe("unifiedSearch", () => {
@@ -113,6 +125,140 @@ describe("unifiedSearch", () => {
 
     afterEach(() => {
         closeQuietly(db);
+    });
+
+    function seedSuppressionSearch() {
+        const projectPath = "git:suppression-search";
+        const snapshot = registerEmbeddingProject(db, projectPath);
+        const seed = (content: string, vector?: number[]) => {
+            const { id } = insertMemory(db, { projectPath, category: "ARCHITECTURE", content });
+            if (vector) saveEmbedding(db, id, new Float32Array(vector), snapshot.modelId);
+            return id;
+        };
+        const weak = Array.from({ length: 12 }, (_, i) => seed(`remote topic ${i}`, [1, 8]));
+        const runnerUp = seed("nearer topic", [4, 3]);
+        const best = seed("nearest topic", [1, 0]);
+        const hybrid = seed("lantern lantern lantern", [3, 4]);
+        const semantic = seed("related topic", [3, 4]);
+        const lexical = seed("lantern beside several unrelated words");
+        const visible = new Set([...weak, runnerUp, best]);
+        queryEmbedding = new Float32Array([1, 0]);
+        const run = (options: UnifiedSearchOptions = {}) =>
+            unifiedSearch(db, "session-suppression", projectPath, "lantern", {
+                sources: ["memory"],
+                embeddingEnabled: true,
+                embedQuery,
+                isEmbeddingRuntimeEnabled,
+                backfillMemoryEmbeddings: false,
+                countRetrievals: false,
+                measurementDisabled: true,
+                visibleMemoryIds: visible,
+                ...options,
+            });
+        return { run, weak, best, runnerUp, hybrid, semantic, lexical, visible };
+    }
+
+    it("only reports visible vector matches in the request's top memory ranks", async () => {
+        const { run, best, runnerUp, weak } = seedSuppressionSearch();
+        const diagnostics = createUnifiedSearchDiagnostics();
+        const hits = await run({ limit: 3, diagnostics });
+
+        // A hidden hybrid hit takes the middle slot. Weak positive vectors are
+        // outside the limit, even though the search scores all of them.
+        expect(formatSearchResults("lantern", hits, "session-suppression", diagnostics)).toContain(
+            `Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids ${best}, ${runnerUp}).`,
+        );
+        await run({ diagnostics });
+        expect(diagnostics.suppressedVisibleMemoryIds).toEqual([
+            best,
+            runnerUp,
+            ...weak.slice(0, 5),
+        ]);
+    });
+
+    it("keeps hidden hits and their rerank lanes unchanged when reporting visible matches", async () => {
+        const { run, hybrid, semantic, lexical } = seedSuppressionSearch();
+        const hits = await run({
+            limit: 3,
+            diagnostics: createUnifiedSearchDiagnostics(),
+            captureRerankLanes: (lanes) => {
+                expect(lanes.memory_fts).toMatchObject([
+                    { memoryId: hybrid, score: 0.8, matchType: "fts" },
+                    { memoryId: lexical, score: 0.4, matchType: "fts" },
+                ]);
+                expect(lanes.memory_vector).toMatchObject([
+                    { memoryId: hybrid, score: 0.6, matchType: "semantic" },
+                    { memoryId: semantic, score: 0.6, matchType: "semantic" },
+                ]);
+            },
+        });
+        expect(hits).toMatchObject([
+            { memoryId: hybrid, score: 0.72, matchType: "hybrid" },
+            { memoryId: semantic, score: 0.48, matchType: "semantic" },
+            { memoryId: lexical, score: 0.4, matchType: "fts" },
+        ]);
+    });
+
+    it("omits the note when no visible memory makes the top ranks", async () => {
+        const { run, best, visible } = seedSuppressionSearch();
+        visible.delete(best);
+        const diagnostics = createUnifiedSearchDiagnostics();
+        const hits = await run({ limit: 1, diagnostics });
+
+        expect(hits).toMatchObject([{ memoryId: best }]);
+        expect(
+            formatSearchResults("lantern", hits, "session-suppression", diagnostics),
+        ).not.toContain("Memories:");
+    });
+
+    it.each([false, true])("memory hint scores use full text (%s)", async (embeddingEnabled) => {
+        const snapshot = registerEmbeddingProject(db, "/repo/hint-preview");
+        const fullContent = `${"unrelated ".repeat(40)}historian cache wiring`;
+        const memory = insertMemory(db, {
+            projectPath: "/repo/hint-preview",
+            category: "WORKFLOW_RULES",
+            content: fullContent,
+        });
+        saveEmbedding(db, memory.id, new Float32Array([1, 0]), snapshot.modelId);
+        queryEmbedding = new Float32Array([1, 0]);
+        const options: UnifiedSearchOptions = {
+            sources: ["memory"],
+            embeddingEnabled,
+            embedQuery,
+            isEmbeddingRuntimeEnabled,
+            memoryEnabled: true,
+            gitCommitsEnabled: false,
+            countRetrievals: false,
+            measurementDisabled: true,
+        };
+        const explicit = await unifiedSearch(
+            db,
+            "session-1",
+            "/repo/hint-preview",
+            "historian cache wiring",
+            options,
+        );
+        const hints = await unifiedSearch(
+            db,
+            "session-1",
+            "/repo/hint-preview",
+            "historian cache wiring",
+            { ...options, autoHint: true },
+        );
+        expect(explicit).toHaveLength(1);
+        expect(hints).toHaveLength(1);
+        expect(explicit[0]).toMatchObject({
+            source: "memory",
+            memoryId: memory.id,
+            matchType: embeddingEnabled ? "hybrid" : "fts",
+        });
+        expect(explicit[0].content.length).toBe(220);
+        expect(explicit[0].content).not.toContain("historian");
+        const { relevanceScore, ...hintDisplay } = hints[0];
+        expect(relevanceScore).toBe(0.8000000000000002);
+        expect(hintDisplay).toEqual(explicit[0]);
+        expect(JSON.stringify(explicit)).not.toContain("historian");
+        expect(formatSearchResults("query", explicit, "session-1")).not.toContain("historian");
     });
 
     it("returns promoted Primers through explicit recall search", async () => {
@@ -1719,6 +1865,74 @@ describe("unifiedSearch", () => {
             endOrdinal: 2,
             matchType: "semantic",
         });
+    });
+
+    it("never returns an inactive history chunk stored under an old pooling identity", async () => {
+        const sessionId = "ses-inactive-pooling";
+        const projectPath = "/repo/inactive-pooling";
+        activeEmbeddingSessions.delete(sessionId);
+        expect(activeEmbeddingSessions.has(sessionId)).toBe(false);
+        rawMessagesBySession.set(sessionId, [
+            {
+                ordinal: 1,
+                id: "u1",
+                role: "user",
+                parts: [{ type: "text", text: "queue saturation problem" }],
+            },
+            {
+                ordinal: 2,
+                id: "a2",
+                role: "assistant",
+                parts: [{ type: "text", text: "bounded drains with backpressure" }],
+            },
+        ]);
+        ensureMessagesIndexed(db, sessionId, readMessages);
+        const localModel = "mock-model";
+        __setLocalEmbeddingPoolingForTests(localModel, {
+            status: "ready",
+            pooling: "mean",
+            normalize: true,
+            declared: true,
+            reason: "fixture mean pooling",
+        });
+        const oldSnapshot = registerEmbeddingProject(db, projectPath);
+        const oldCompartmentId = seedCompartmentChunkEmbedding(
+            db,
+            sessionId,
+            projectPath,
+            new Float32Array([0, 1]),
+            oldSnapshot.chunkModelId,
+        );
+
+        __setLocalEmbeddingPoolingForTests(localModel, {
+            status: "ready",
+            pooling: "cls",
+            normalize: true,
+            declared: true,
+            reason: "fixture CLS pooling",
+        });
+        const currentSnapshot = registerEmbeddingProject(db, projectPath);
+        expect(currentSnapshot.chunkModelId).not.toBe(oldSnapshot.chunkModelId);
+        queryEmbedding = new Float32Array([0, 1]);
+
+        const results = await unifiedSearch(db, sessionId, projectPath, "hydraulic flow", {
+            limit: 5,
+            memoryEnabled: true,
+            embeddingEnabled: true,
+            readMessages,
+            embedQuery,
+            isEmbeddingRuntimeEnabled,
+            sources: ["message"],
+            maxMessageOrdinal: 2,
+        });
+
+        expect(embeddingQueries).toEqual(["hydraulic flow"]);
+        expect(
+            results.some(
+                (result) =>
+                    result.source === "compartment" && result.compartmentId === oldCompartmentId,
+            ),
+        ).toBe(false);
     });
 
     it("deduplicates FTS hits inside semantic compartment ranges and keeps a snippet", async () => {

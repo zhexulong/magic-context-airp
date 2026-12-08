@@ -15,6 +15,7 @@ import { configSaveBlocker } from "./config-save-guard";
 import { configDefault, configSchemaNode, defaultLabel, defaultPlaceholder } from "./config-schema";
 import type { DreamTaskConfig, DreamTaskModelConfig } from "./DreamerTasksField";
 import DreamerTasksField from "./DreamerTasksField";
+import { resolveProbeDimensions } from "./embedding-probe-dimensions";
 import HarnessModelFields, { type Harness, modelCatalogForHarness } from "./HarnessModelFields";
 import HelpPopover from "./HelpPopover";
 import { LANGUAGE_OPTIONS } from "./languages";
@@ -22,6 +23,7 @@ import ModelRoutes from "./ModelRoutes";
 import PerModelTable from "./PerModelTable";
 import ProtectedTools from "./ProtectedTools";
 import { PER_MODEL_KEYS, type PerModelValues } from "./per-model-overrides";
+import RadioButtonGroup from "./RadioButtonGroup";
 import SearchPicker from "./SearchPicker";
 import StringList from "./StringList";
 import { structuredConfigSaveContent } from "./structured-save";
@@ -39,6 +41,12 @@ const USER_DEFAULT_CONFIG = `{
 }`;
 
 type ConfigTarget = "user" | "projects";
+
+const EMBEDDING_PROVIDER_OPTIONS = [
+  { value: "local", label: "Local" },
+  { value: "openai-compatible", label: "OpenAI Compatible" },
+  { value: "off", label: "Off" },
+] as const;
 
 function loadConfigTarget(): ConfigTarget {
   try {
@@ -279,6 +287,7 @@ function ConfigForm(props: {
    */
   type EmbeddingProbeOutcome =
     | { kind: "ok"; status: number; dimensions: number | null }
+    | { kind: "dimensions_mismatch"; status: number; requested: number; returned: number }
     | { kind: "auth_failed"; status: number; preview: string }
     | { kind: "endpoint_unsupported"; status: number; preview: string }
     | { kind: "http_error"; status: number; preview: string }
@@ -301,6 +310,11 @@ function ConfigForm(props: {
         return {
           ok: true,
           message: `✓ Connected (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
+        };
+      case "dimensions_mismatch":
+        return {
+          ok: false,
+          message: `Endpoint returned ${outcome.returned}-dim vectors but embedding.dimensions is ${outcome.requested} — this model or endpoint ignores the dimensions parameter; remove it or pick a model that supports it`,
         };
       case "auth_failed":
         return {
@@ -719,25 +733,14 @@ function ConfigForm(props: {
                                       <span class="config-field-desc">
                                         Provider for memory semantic search
                                       </span>
-                                      <div style={{ display: "flex", gap: "6px" }}>
-                                        <For each={["local", "openai-compatible", "off"] as const}>
-                                          {(opt) => (
-                                            <button
-                                              class={`btn sm ${embeddingProvider() === opt ? "primary" : ""}`}
-                                              onClick={() =>
-                                                handleFieldChange("embedding.provider", opt)
-                                              }
-                                              type="button"
-                                            >
-                                              {opt === "local"
-                                                ? "Local"
-                                                : opt === "openai-compatible"
-                                                  ? "OpenAI Compatible"
-                                                  : "Off"}
-                                            </button>
-                                          )}
-                                        </For>
-                                      </div>
+                                      <RadioButtonGroup
+                                        label="Embedding Provider"
+                                        options={EMBEDDING_PROVIDER_OPTIONS}
+                                        value={embeddingProvider()}
+                                        onChange={(opt) =>
+                                          handleFieldChange("embedding.provider", opt)
+                                        }
+                                      />
                                       <Show when={embeddingProvider() === "local"}>
                                         <div class="config-field">
                                           <div class="config-field-header">
@@ -879,6 +882,14 @@ function ConfigForm(props: {
                                               getNestedValue(formData(), "embedding.truncate") ??
                                                 "",
                                             ).trim();
+                                            // Raw-JSONC-only field, but the probe must
+                                            // request the same width the runtime will.
+                                            // An invalid value pauses registration at
+                                            // runtime, so it is an error here rather
+                                            // than a silent fallback to the default.
+                                            const probeDimensions = resolveProbeDimensions(
+                                              getNestedValue(formData(), "embedding.dimensions"),
+                                            );
                                             if (!endpoint || !model) {
                                               setEmbeddingTestResult({
                                                 ok: false,
@@ -886,6 +897,14 @@ function ConfigForm(props: {
                                               });
                                               return;
                                             }
+                                            if (!probeDimensions.ok) {
+                                              setEmbeddingTestResult({
+                                                ok: false,
+                                                message: probeDimensions.message,
+                                              });
+                                              return;
+                                            }
+                                            const dimensions = probeDimensions.dimensions;
                                             setEmbeddingTestResult({
                                               ok: false,
                                               message: "Testing...",
@@ -904,6 +923,7 @@ function ConfigForm(props: {
                                                   apiKey: apiKey || null,
                                                   inputType: inputType || null,
                                                   truncate: truncate || null,
+                                                  dimensions,
                                                   // Backend trust boundary: only "user"
                                                   // scope expands tokens + probes. The
                                                   // button is hidden for projects, but
@@ -1187,6 +1207,7 @@ function ConfigForm(props: {
                       <button
                         type="button"
                         class={`tab-pill ${backgroundHarness() === harness ? "active" : ""}`}
+                        aria-pressed={backgroundHarness() === harness}
                         onClick={() => setBackgroundHarness(harness)}
                       >
                         {harness === "opencode" ? "OpenCode" : harness === "pi" ? "Pi" : "OMP"}
@@ -1293,6 +1314,7 @@ function ConfigForm(props: {
                       <button
                         type="button"
                         class={`tab-pill ${dreamerHarness() === "opencode" ? "active" : ""}`}
+                        aria-pressed={dreamerHarness() === "opencode"}
                         onClick={() => setDreamerHarness("opencode")}
                       >
                         OpenCode
@@ -1300,6 +1322,7 @@ function ConfigForm(props: {
                       <button
                         type="button"
                         class={`tab-pill ${dreamerHarness() === "pi" ? "active" : ""}`}
+                        aria-pressed={dreamerHarness() === "pi"}
                         onClick={() => setDreamerHarness("pi")}
                       >
                         Pi
@@ -1307,6 +1330,7 @@ function ConfigForm(props: {
                       <button
                         type="button"
                         class={`tab-pill ${dreamerHarness() === "omp" ? "active" : ""}`}
+                        aria-pressed={dreamerHarness() === "omp"}
                         onClick={() => setDreamerHarness("omp")}
                       >
                         OMP
@@ -2226,6 +2250,7 @@ export default function ConfigEditor(props: {
         <button
           type="button"
           class={`tab-pill ${configTarget() === "user" ? "active" : ""}`}
+          aria-pressed={configTarget() === "user"}
           onClick={() => selectConfigTarget("user")}
         >
           User Config
@@ -2233,6 +2258,7 @@ export default function ConfigEditor(props: {
         <button
           type="button"
           class={`tab-pill ${configTarget() === "projects" ? "active" : ""}`}
+          aria-pressed={configTarget() === "projects"}
           onClick={() => selectConfigTarget("projects")}
         >
           Project Configs

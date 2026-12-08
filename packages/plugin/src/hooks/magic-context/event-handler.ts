@@ -6,6 +6,7 @@ import {
     detectOverflow,
     detectThinkingBindingMismatch,
     isPrefixBoundThinkingModel,
+    isProviderRateLimit,
 } from "../../features/magic-context/overflow-detection";
 import { observeSessionActivity } from "../../features/magic-context/session-activity";
 import { resolveSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
@@ -45,6 +46,8 @@ import {
 } from "../../features/magic-context/transform-decision-log";
 import type { ContextUsage, SessionMeta } from "../../features/magic-context/types";
 import { captureWindowReport } from "../../features/magic-context/window-report-ledger";
+import { forgetUnpublishedAutoSearchNoHint } from "../../shared/auto-search-lifecycle";
+import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { log, sessionLog } from "../../shared/logger";
 import {
     getSdkContextLimit,
@@ -72,26 +75,38 @@ import {
     resolveContextLimit,
     resolveContextWindowGeometry,
     resolveModelKey,
+    resolveOpenCodeOverflowLimit,
     resolveSessionId,
 } from "./event-resolvers";
 import { armBindingRecoverySafely, armLatestThinkingRecovery } from "./latest-thinking-recovery";
-import { lkgProviderInputTotal, noteLkgProviderResponse } from "./lkg-measured-request";
+import {
+    clearLkgMeasuredRequest,
+    lkgProviderInputTotal,
+    noteLkgProviderResponse,
+} from "./lkg-measured-request";
 import { dropSlot } from "./lkg-slot";
 import { clearNoteNudgeTriggerOnly } from "./note-nudger";
 import {
     recordOpenCodeProvenInputFloor,
     resolveOpenCodeProvenInputFloor,
 } from "./opencode-proven-floor";
+import {
+    holdOverflowResendHint,
+    noteServedRecoveryForOverflowHint,
+    PROVIDER_OVERFLOW_NOTICE,
+} from "./provider-overflow-notice";
 import { readRawSessionMessages } from "./read-session-chunk";
 import {
     clearTrackedOpenCodeSession,
     findLastAssistantModelFromOpenCodeDb,
+    latestTrackedOpenCodeAssistantId,
     observeOpenCodeTurnEvent,
 } from "./read-session-db";
 import { forgetRawSessionOrdinalWatermark } from "./read-session-raw";
 import { invalidateTrueRawTokenCache } from "./read-session-true-raw-tokens";
 import { type NotificationParams, sendStatusNotification } from "./send-session-notification";
 import { isAnthropicFamilyRoute } from "./sentinel";
+import { dropServedRecord } from "./served-check";
 import { clearMessageTokensCache } from "./transform";
 import { resetDegradedCacheCount } from "./transform-postprocess-phase";
 
@@ -143,6 +158,7 @@ export interface EventHandlerDeps {
     // deps after it has already null-checked and disabled MC on storage failure,
     // so by this point db is always a live handle.
     db: import("../../shared/sqlite").Database;
+    getLiveModel?: (sessionId: string) => { providerID: string; modelID: string } | undefined;
     /** The in-process client OpenCode hands the plugin; Channel 2 delivers through it. */
     client?: unknown;
     /** Channel 1 per-session metric baseline; read for the Channel 2 ceiling-nudge wording. */
@@ -190,9 +206,9 @@ async function deliverChannel2IfPending(deps: EventHandlerDeps, sessionId: strin
         // `pending` intent exists, a client is wired, and a subagent run is still
         // active.
         const baseline = deps.channel1StateBySession?.get(sessionId);
-        // A reduce after the persisted generation invalidates its U/T values.
-        // Hold the pending intent until a cache-busting pass rewalks the final
-        // rendered tail; delivery must never burn the cap from stale mass.
+        // Context reduction makes the last measured token counts stale. Wait for
+        // a successful refresh rather than using the pre-reduction estimate to
+        // consume a reminder delivery opportunity.
         if (baseline?.reducedSinceRefresh) return;
         const delivered = await maybeDeliverChannel2(sessionId, {
             db: deps.db,
@@ -214,7 +230,7 @@ function cleanupRemovedMessageState(
     sessionId: string,
     messageId: string,
 ): MessageRemovedCleanupResult {
-    return deps.db
+    const result = deps.db
         .transaction(() => {
             const removedTagNumbers = deleteTagsByMessageId(deps.db, sessionId, messageId);
             deleteTemporalDecision(deps.db, sessionId, messageId);
@@ -290,6 +306,8 @@ function cleanupRemovedMessageState(
             };
         })
         .immediate();
+    forgetUnpublishedAutoSearchNoHint(sessionId, messageId);
+    return result;
 }
 
 export function createEventHandler(deps: EventHandlerDeps) {
@@ -300,6 +318,27 @@ export function createEventHandler(deps: EventHandlerDeps) {
     // ascend, so an older id arriving late must not overwrite the newer step's
     // prompt size.
     const newestUsageMessageIdBySession = new Map<string, string>();
+    const notifiedStepBySession = new BoundedSessionMap<string>(1000);
+    async function notifyProviderOverflow(
+        sessionId: string,
+        stepId: string | undefined,
+        error: unknown,
+    ) {
+        if (!stepId || deps.internalChildSessions?.has(sessionId) || isProviderRateLimit(error))
+            return;
+        // The host can report one failed assistant step on two event types.
+        // Count by step so the next rejection can still show a hint before recovery finishes.
+        const previous = notifiedStepBySession.get(sessionId);
+        if (previous !== undefined && stepId <= previous) return;
+        notifiedStepBySession.set(sessionId, stepId);
+        if (holdOverflowResendHint(sessionId)) return;
+        await sendStatusNotification(deps.client, sessionId, PROVIDER_OVERFLOW_NOTICE, {
+            toastDurationMs: 15_000,
+            toastTitle: "Magic Context",
+            toastVariant: "error",
+            liveOnly: true,
+        });
+    }
     return async (input: { event: { type: string; properties?: unknown } }): Promise<void> => {
         evictExpiredUsageEntries(deps.contextUsageMap);
         observeOpenCodeTurnEvent(input.event.type, input.event.properties);
@@ -369,7 +408,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                         !deps.compactionOff &&
                         isAnthropicFamilyRoute(model?.providerID, model?.modelID)
                     ) {
-                        armLatestThinkingRecovery(deps.db, errInfo.sessionID);
+                        armLatestThinkingRecovery(deps.db, errInfo.sessionID, model?.modelID);
                         dropSlot(errInfo.sessionID, "latest-thinking-recovery-arm");
                         deps.onSessionCacheInvalidated?.(errInfo.sessionID);
                     }
@@ -418,23 +457,38 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 // still propagates to OpenCode / the parent agent through the
                 // normal event pipeline; that's the right recovery surface.
                 const sessionMeta = getOrCreateSessionMeta(deps.db, errInfo.sessionID);
+                // Legacy session.error may omit the model. getLiveModel can
+                // identify the outgoing model even on its first turn.
+                const liveModel =
+                    detection.coldRequestCap && (!errInfo.providerID || !errInfo.modelID)
+                        ? deps.getLiveModel?.(errInfo.sessionID)
+                        : undefined;
+                const liveModelMatches =
+                    liveModel &&
+                    (!errInfo.providerID || liveModel.providerID === errInfo.providerID) &&
+                    (!errInfo.modelID || liveModel.modelID === errInfo.modelID);
+                const providerID =
+                    errInfo.providerID ?? (liveModelMatches ? liveModel.providerID : undefined);
+                const modelID =
+                    errInfo.modelID ?? (liveModelMatches ? liveModel.modelID : undefined);
                 const overflowModelKey =
-                    resolveModelKey(errInfo.providerID, errInfo.modelID) ??
+                    resolveModelKey(providerID, modelID) ??
                     sessionMeta.lastObservedModelKey ??
                     undefined;
+                const reportedLimit = resolveOpenCodeOverflowLimit(detection, providerID, modelID, {
+                    db: deps.db,
+                    sessionID: errInfo.sessionID,
+                });
                 if (sessionMeta.isSubagent) {
                     // Subagents can't run historian, so we skip the recovery
                     // flag — but the reported limit is still useful data for
                     // pressure math (consumed by resolveContextLimit via
                     // getOverflowState). Record it without arming recovery.
-                    if (
-                        typeof detection.reportedLimit === "number" &&
-                        detection.reportedLimit > 0
-                    ) {
+                    if (reportedLimit) {
                         recordDetectedContextLimit(
                             deps.db,
                             errInfo.sessionID,
-                            detection.reportedLimit,
+                            reportedLimit,
                             overflowModelKey,
                             detection.reportedLimitProvenance,
                         );
@@ -453,14 +507,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     // is still useful for raw-usage math (the sidebar's only
                     // numeric source in this mode), so record it without
                     // arming, exactly like the subagent path above.
-                    if (
-                        typeof detection.reportedLimit === "number" &&
-                        detection.reportedLimit > 0
-                    ) {
+                    if (reportedLimit) {
                         recordDetectedContextLimit(
                             deps.db,
                             errInfo.sessionID,
-                            detection.reportedLimit,
+                            reportedLimit,
                             overflowModelKey,
                             detection.reportedLimitProvenance,
                         );
@@ -475,7 +526,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 recordOverflowDetected(
                     deps.db,
                     errInfo.sessionID,
-                    detection.reportedLimit,
+                    reportedLimit,
                     overflowModelKey,
                     "provider_overflow",
                     detection.reportedLimitProvenance,
@@ -504,6 +555,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     `overflow detected via session.error: reportedLimit=${detection.reportedLimit ?? "unknown"} provenance=${detection.reportedLimitProvenance ?? "n/a"} pattern=${detection.matchedPattern ?? "n/a"} (previousRecovery=${existing.needsEmergencyRecovery})`,
                 );
                 deps.onSessionCacheInvalidated?.(errInfo.sessionID);
+                await notifyProviderOverflow(
+                    errInfo.sessionID,
+                    latestTrackedOpenCodeAssistantId(errInfo.sessionID),
+                    errInfo.error,
+                );
             } catch (error) {
                 sessionLog(errInfo.sessionID, "event session.error handling failed:", error);
             }
@@ -591,7 +647,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     !deps.compactionOff &&
                     isAnthropicFamilyRoute(info.providerID, info.modelID)
                 ) {
-                    armLatestThinkingRecovery(deps.db, info.sessionID);
+                    armLatestThinkingRecovery(deps.db, info.sessionID, info.modelID);
                     dropSlot(info.sessionID, "latest-thinking-recovery-arm");
                     deps.onSessionCacheInvalidated?.(info.sessionID);
                     return;
@@ -647,19 +703,22 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             error: info.error,
                         });
                         const overflowModelKey = resolveModelKey(info.providerID, info.modelID);
+                        const reportedLimit = resolveOpenCodeOverflowLimit(
+                            detection,
+                            info.providerID,
+                            info.modelID,
+                            { db: deps.db, sessionID: info.sessionID },
+                        );
                         const metaForOverflow = getOrCreateSessionMeta(deps.db, info.sessionID);
                         if (metaForOverflow.isSubagent) {
                             // Still record the detected limit (useful for
                             // pressure math), but don't arm recovery — see
                             // session.error path above.
-                            if (
-                                typeof detection.reportedLimit === "number" &&
-                                detection.reportedLimit > 0
-                            ) {
+                            if (reportedLimit) {
                                 recordDetectedContextLimit(
                                     deps.db,
                                     info.sessionID,
-                                    detection.reportedLimit,
+                                    reportedLimit,
                                     overflowModelKey,
                                     detection.reportedLimitProvenance,
                                 );
@@ -671,14 +730,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                         } else if (deps.compactionOff) {
                             // Compaction-off: record the limit only, never arm
                             // recovery (mirrors the session.error path above).
-                            if (
-                                typeof detection.reportedLimit === "number" &&
-                                detection.reportedLimit > 0
-                            ) {
+                            if (reportedLimit) {
                                 recordDetectedContextLimit(
                                     deps.db,
                                     info.sessionID,
-                                    detection.reportedLimit,
+                                    reportedLimit,
                                     overflowModelKey,
                                     detection.reportedLimitProvenance,
                                 );
@@ -692,7 +748,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             recordOverflowDetected(
                                 deps.db,
                                 info.sessionID,
-                                detection.reportedLimit,
+                                reportedLimit,
                                 overflowModelKey,
                                 "provider_overflow",
                                 detection.reportedLimitProvenance,
@@ -722,6 +778,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                                 `overflow detected via message.updated: reportedLimit=${detection.reportedLimit ?? "unknown"} provenance=${detection.reportedLimitProvenance ?? "n/a"} pattern=${detection.matchedPattern ?? "n/a"}`,
                             );
                             deps.onSessionCacheInvalidated?.(info.sessionID);
+                            await notifyProviderOverflow(
+                                info.sessionID,
+                                info.messageID,
+                                info.error,
+                            );
                         }
                     } catch (error) {
                         sessionLog(
@@ -804,15 +865,14 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 const modelKey = resolveModelKey(info.providerID, info.modelID);
                 const updates: Partial<SessionMeta> = {};
                 // last_response_time is the idle clock for the provider cache:
-                // the scheduler's TTL execute and the ttl_idle HARD fold both
-                // measure from it. Usage proves the provider served a request;
+                // the cache-expiry status, the system date refresh and OpenCode
+                // 2's idle host checkpoint measure from it. Usage proves the provider served a request;
                 // successful completion above also proves it when usage is absent. OpenCode
                 // creates the assistant message for a new request with zero
                 // tokens before it runs that request's transform, and a request
                 // the provider refuses (a spent quota) ends with zero tokens.
                 // Stamping on those made the first pass after a long idle look
-                // like it followed a fresh response, so it deferred and queued
-                // drops never applied.
+                // like it followed a fresh response.
                 if (hasUsageTokens && !responseFailed) {
                     updates.lastResponseTime = responseTime;
                 }
@@ -1211,6 +1271,9 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 });
 
                 deps.onSessionCacheInvalidated?.(info.sessionID);
+                // The host removed a message (a revert or an edit): the next
+                // request differs from the last one on purpose.
+                dropServedRecord(info.sessionID, "host_edit");
                 sessionLog(
                     info.sessionID,
                     "event message.removed: cleared session injection cache",
@@ -1228,6 +1291,8 @@ export function createEventHandler(deps: EventHandlerDeps) {
             }
 
             dropSlot(sessionId, "session.compacted");
+            // A native compaction rewrote the history the host sends.
+            dropServedRecord(sessionId, "native_compaction");
             try {
                 deps.compactionHandler.onCompacted(sessionId, deps.db);
             } catch (error) {
@@ -1273,6 +1338,10 @@ export function createEventHandler(deps: EventHandlerDeps) {
             }
 
             dropSlot(sessionId, "session.deleted");
+            dropServedRecord(sessionId, "session_deleted");
+            clearLkgMeasuredRequest(sessionId);
+            notifiedStepBySession.delete(sessionId);
+            noteServedRecoveryForOverflowHint(sessionId);
             clearTrackedOpenCodeSession(sessionId);
             try {
                 // Commit the retry marker before any deletion work. clearSession removes
@@ -1295,7 +1364,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     // clearSession's session_meta DELETE wipes it automatically — no
                     // separate CAS-clear needed here.
                     removeCompactionMarkerForSession(deps.db, sessionId);
-                    clearSession(deps.db, sessionId, deps.rustSessionCleanup === true);
+                    clearSession(deps.db, sessionId, deps.rustSessionCleanup === true, true);
                 }
             } catch (error) {
                 sessionLog(sessionId, "event session.deleted persistence failed:", error);

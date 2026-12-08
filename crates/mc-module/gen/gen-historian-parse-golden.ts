@@ -1,3 +1,4 @@
+import "./quiet-live-log";
 /**
  * Generate the historian OUTPUT PARSER parity golden for the Rust mc-module port.
  *
@@ -9,12 +10,13 @@
  *
  * Every case is a single complete `<output>` document: the Rust parser additionally
  * rejects outputs without one root, which the TypeScript parser does not check.
- * Side-channel anchor prefixes (`[at_compartment=N] fact`) are Rust-only and are kept
- * out of these cases.
+ * A user observation such as `* [at_compartment=1] Prefers short answers` is
+ * only parsed with an anchor in Rust, so observation bullets here are bare.
  *
  * Run: bun crates/mc-module/gen/gen-historian-parse-golden.ts
+ * Check: bun crates/mc-module/gen/gen-historian-parse-golden.ts --check
  */
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const pluginDir = join(import.meta.dir, "..", "..", "..", "packages", "plugin");
@@ -27,7 +29,7 @@ const { parseCompartmentOutput } = parserMod as {
 
 interface ParsedTs {
     compartments: Array<Record<string, unknown>>;
-    facts: Array<{ category: string; content: string }>;
+    facts: Array<{ category: string; content: string; originCompartmentIndex?: number }>;
     droppedFactBlocks: number;
     droppedFacts: number;
     events: Array<{ kind: string; atCompartment: number | null; fields: Record<string, string> }>;
@@ -61,7 +63,7 @@ function normalize(parsed: ParsedTs) {
         facts: parsed.facts.map((f) => ({
             category: f.category,
             content: f.content,
-            origin_compartment_index: null,
+            origin_compartment_index: asNumber(f.originCompartmentIndex),
         })),
         dropped_fact_blocks: parsed.droppedFactBlocks,
         dropped_facts: parsed.droppedFacts,
@@ -236,12 +238,48 @@ ${tiers("first")}
 ${tiers("second")}
 </compartment>
 </compartments>
+<facts><PROJECT_RULES>
+* [at_compartment=1 messages=5-6] About third.
+* [at_compartment=2 messages=1,2] About first.
+* [at_compartment=3] About second.
+ * [at_compartment=0] Zero is not an anchor.
+* [at_compartment=9] Out of range stays.
+* [at_compartment=unknown] Unknown anchor is not part of the fact.
+* [at_compartment=2 messages=1,2,3,4] Too many ranges leave the anchor unknown.
+* [at_compartment=9007199254740992] An unsafe index leaves the anchor unknown.
+* [at_compartment=2 messages=9007199254740992] An unsafe range leaves the anchor unknown.
+* An old reply has no fact anchor.
+</PROJECT_RULES></facts>
 <events><causal_incident at_compartment="1"><summary>About third.</summary></causal_incident>
 <trajectory_correction at_compartment="3"><summary>About second.</summary></trajectory_correction>
 <causal_incident at_compartment="0"><summary>Zero stays.</summary></causal_incident>
 <causal_incident at_compartment="9"><summary>Out of range stays.</summary></causal_incident></events>
 <primer_candidates><primer at_compartment="2">How did the first part go?</primer></primer_candidates>
 <meta><unprocessed_from>7</unprocessed_from></meta>
+</output>`,
+    },
+    {
+        label: "leading fact anchor groups are stripped even when malformed",
+        text: `<output>
+<compartments><compartment start="1" end="2" title="Only">${tiers("done")}</compartment></compartments>
+<facts><PROJECT_RULES>
+* [at_compartment=1]
+* \`[at_compartment=1]\`
+* **[at_compartment=1]**
+* \`[at_compartment=1]\` Backticks.
+* **[at_compartment=1]** Bold.
+* [AT_COMPARTMENT=1] Upper case.
+* [at_compartment=-1] Negative.
+* [at_compartment=1, messages=1] Comma.
+* [at_compartment=1 source=1] Unknown field.
+* [at_compartment=1 messages=1--2] Malformed range.
+* [at_compartment=2] \`[at_compartment=1]\` **[at_compartment=3]** First index wins.
+* [at_compartment=unknown] [at_compartment=1] First unknown wins.
+* at_compartment=1: Bare key.
+* [WIP] Unrelated brackets.
+* [at_compartment] No assignment.
+</PROJECT_RULES></facts>
+<meta><unprocessed_from>3</unprocessed_from></meta>
 </output>`,
     },
 ];
@@ -253,6 +291,13 @@ const golden = cases.map((spec) => ({
 }));
 
 const outPath = join(import.meta.dir, "..", "testdata", "historian-parse-golden.json");
-writeFileSync(outPath, `${JSON.stringify(golden, null, 2)}\n`);
-// eslint-disable-next-line no-console
-console.log(`wrote ${golden.length} historian parse cases → ${outPath}`);
+const output = `${JSON.stringify(golden, null, 2)}\n`;
+if (process.argv.includes("--check")) {
+    if (!existsSync(outPath) || readFileSync(outPath, "utf8") !== output) {
+        throw new Error("historian parse golden drift; run bun crates/mc-module/gen/gen-historian-parse-golden.ts");
+    }
+    console.log(`historian parse golden up to date: ${golden.length} cases`);
+} else {
+    writeFileSync(outPath, output);
+    console.log(`wrote ${golden.length} historian parse cases → ${outPath}`);
+}

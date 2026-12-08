@@ -29,6 +29,9 @@ pub struct MessageRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkLine {
     pub ordinal: u64,
+    /// Hashes from this raw message, not from a merged display block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_hashes: Vec<String>,
     /// The real flat block id (`<mid>#<index>`) of the line's last block. This is empty
     /// only when the raw message has no flat blocks and therefore cannot anchor a
     /// compartment boundary.
@@ -141,10 +144,8 @@ pub struct ParsedCompartment {
 pub struct FactCandidate {
     pub category: String,
     pub content: String,
-    /// Optional forward-compatible anchor. Current TypeScript facts are
-    /// unanchored; when absent and the last compartment is discarded during
-    /// boundary healing, the fact is skipped because its source compartment
-    /// cannot be proven.
+    /// One-based position after sorting. If the last compartment lacked
+    /// lookahead, only an anchor to an earlier kept compartment can publish.
     #[serde(default)]
     pub origin_compartment_index: Option<u64>,
 }
@@ -396,7 +397,7 @@ pub fn parse_compartment_output(
         for item_caps in fact_item_regex().captures_iter(block) {
             let raw = item_caps.get(1).map(|m| m.as_str()).unwrap_or_default();
             let unescaped = unescape_xml(raw.trim());
-            let (origin_compartment_index, content) = split_anchor_prefix(&unescaped);
+            let (origin_compartment_index, content) = split_fact_anchor_prefix(&unescaped);
             if !content.is_empty() {
                 facts.push(FactCandidate {
                     category: category.to_string(),
@@ -467,8 +468,7 @@ pub fn parse_compartment_output(
     // emits them out of order, re-point each in-range anchor at the same
     // compartment's sorted position, since every consumer indexes the sorted
     // list. Out-of-range anchors are left for validation to discard. Mirrors the
-    // TypeScript parser; the Rust-only fact and observation anchors use the same
-    // convention and are remapped too.
+    // TypeScript parser. Rust-only observation anchors use the same convention.
     let mut emitted_order: Vec<usize> = (0..compartments.len()).collect();
     emitted_order.sort_by_key(|&emitted| compartments[emitted].start_message);
     let mut sorted_position = vec![0_u64; compartments.len()];
@@ -602,6 +602,31 @@ pub fn validate_historian_output(
     }
 
     let mut compartments = emitted;
+    for compartment in &mut compartments {
+        let supported = chunk
+            .lines
+            .iter()
+            .filter(|line| {
+                line.ordinal >= compartment.start_message && line.ordinal <= compartment.end_message
+            })
+            .flat_map(|line| line.commit_hashes.iter().map(String::as_str))
+            .collect();
+        compartment.title =
+            crate::historian_hashes::remove_unsupported_hashes(&compartment.title, &supported);
+        compartment.content =
+            crate::historian_hashes::remove_unsupported_hashes(&compartment.content, &supported);
+        for tier in [
+            &mut compartment.p1,
+            &mut compartment.p2,
+            &mut compartment.p3,
+            &mut compartment.p4,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *tier = crate::historian_hashes::remove_unsupported_hashes(tier, &supported);
+        }
+    }
     let emitted_count = compartments.len();
     let mut discarded_last = false;
     if !options.in_emergency && !options.force_keep_last_compartment && compartments.len() >= 2 {
@@ -638,22 +663,24 @@ pub fn validate_historian_output(
     }
 
     let persisted_count = compartments.len() as u64;
+    let trusted_fact_count = if options.force_keep_last_compartment {
+        Some(persisted_count.saturating_sub(1))
+    } else {
+        discarded_last.then_some(persisted_count)
+    };
     let facts = parsed
         .facts
         .into_iter()
         .filter(|fact| {
-            !options.force_keep_last_compartment
-                && keep_side_channel(
-                    fact.origin_compartment_index,
-                    persisted_count,
-                    discarded_last,
-                )
+            trusted_fact_count.is_none_or(|count| {
+                matches!(fact.origin_compartment_index, Some(index) if (1..=count).contains(&index))
+            })
         })
         .collect();
-    // A discarded lookahead compartment invalidates the whole producer output's anchors.
-    // Keeping any side channel here would make a later re-read double-store it. A forced final
-    // wrapup chunk has the same weak lookahead for promotions, while retaining earlier anchored
-    // events that do not point at the final compartment.
+    // Unlike facts, events, primer candidates and user observations of a run
+    // that discarded its last compartment are all dropped. A forced final keep
+    // retains only the events anchored before the final compartment, and no
+    // primer candidates or user observations.
     let events = parsed
         .events
         .into_iter()
@@ -1354,6 +1381,54 @@ fn split_anchor_prefix(text: &str) -> (Option<u64>, String) {
     (None, text.trim().to_string())
 }
 
+// A fact anchor is [at_compartment=N] or [at_compartment=N messages=A-B,C],
+// where N is a positive safe integer and messages has at most three safe-integer
+// ordinals or ranges. Strip leading anchor groups (plain, backticked, or bold);
+// only the first decides the index, even if it is invalid.
+fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, String) {
+    let mut first_group = None;
+    let mut content = text.trim();
+    while let Some((group, tail)) = leading_fact_anchor_group(content) {
+        first_group.get_or_insert(group);
+        content = tail;
+    }
+    let Some(caps) = first_group.and_then(|group| fact_anchor_value_regex().captures(group)) else {
+        return (None, content.to_string());
+    };
+    let safe_ordinal = |value: &str| {
+        value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&index| index < (1_u64 << 53))
+    };
+    let ranges_valid = caps.get(2).is_none_or(|ranges| {
+        ranges.as_str().split(',').count() <= 3
+            && ranges
+                .as_str()
+                .split([',', '-'])
+                .all(|end| safe_ordinal(end).is_some())
+    });
+    let anchor = ranges_valid
+        .then(|| safe_ordinal(&caps[1]).filter(|&index| index > 0))
+        .flatten();
+    (anchor, content.to_string())
+}
+
+fn leading_fact_anchor_group(text: &str) -> Option<(&str, &str)> {
+    let wrapper = if text.starts_with('`') {
+        "`"
+    } else if text.starts_with("**") {
+        "**"
+    } else {
+        ""
+    };
+    let inner = text.strip_prefix(wrapper)?;
+    let group = fact_anchor_group_regex().find(inner)?;
+    let tail = inner[group.end()..].strip_prefix(wrapper)?.trim();
+    Some((group.as_str(), tail))
+}
+
 /// Decode the five predefined XML entities in a single left-to-right pass, so
 /// every entity is decoded exactly once. Chained replacements that decode
 /// `&amp;` first would turn the escaped literal `&amp;lt;` into `<` instead of
@@ -1595,6 +1670,21 @@ fn side_channel_anchor_regex() -> &'static Regex {
     })
 }
 
+fn fact_anchor_group_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\[[ \t]*at_compartment[ \t]*=[^\]\r\n]*\]").unwrap())
+}
+
+fn fact_anchor_value_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\[[ \t]*at_compartment[ \t]*=[ \t]*([0-9]+)(?:[ \t]+messages[ \t]*=[ \t]*([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*))?[ \t]*\]$",
+        )
+        .unwrap()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,6 +1761,7 @@ mod tests {
                     ordinal,
                     message_id: format!("msg-{ordinal}"),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 })
                 .collect(),
             present_ordinals: (start..=end).collect(),
@@ -1959,16 +2050,19 @@ full narrative
                     ordinal: 1,
                     message_id: "m1#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 1,
                     message_id: "m1-dup#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 2,
                     message_id: "m2#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
             ],
             present_ordinals: vec![1, 1, 2],
@@ -1986,16 +2080,19 @@ full narrative
                     ordinal: 1,
                     message_id: "m1#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 3,
                     message_id: "m3#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
                 ChunkLine {
                     ordinal: 2,
                     message_id: "m2#0".into(),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 },
             ],
             present_ordinals: vec![1, 2, 3],
@@ -2152,6 +2249,7 @@ full narrative
                     ordinal,
                     message_id: format!("m{ordinal}#0"),
                     anchorable: true,
+                    commit_hashes: Vec::new(),
                 })
                 .collect(),
             present_ordinals: vec![1, 2, 100],
@@ -2167,11 +2265,84 @@ full narrative
         assert_eq!(validated.unprocessed_from, 3);
     }
 
+    /// The historian prompt must say what `<unprocessed_from>` holds when nothing is
+    /// left unprocessed; otherwise small models guess `0` or the last index and an
+    /// otherwise complete chunk fails validation. The prompt prescribes chunk end + 1,
+    /// so that exact value must validate, while a chunk that leaves a trailing suffix
+    /// uncovered must still name that suffix's first message.
     #[test]
-    fn zero_side_channel_anchor_is_suppressed() {
+    fn fully_covered_chunk_validates_with_the_prompt_prescribed_boundary() {
+        assert!(
+            crate::historian_prompt::HISTORIAN_SYSTEM_PROMPT.contains(
+                "If every message in the chunk is covered by a compartment, nothing is unprocessed: set `<unprocessed_from>` to the chunk's last message index + 1."
+            ),
+            "historian system prompt must define the fully covered <unprocessed_from> value"
+        );
+
+        let covered = xml(
+            &[(54353, 54428, "first"), (54429, 54431, "second")],
+            54432,
+            "",
+        );
+        validate_historian_output(
+            &covered,
+            &chunk(54353, 54431),
+            &[],
+            ValidateOptions::default(),
+        )
+        .expect("a fully covered chunk with chunk end + 1 publishes");
+
+        let zero = validate_historian_output(
+            &xml(&[(1, 10, "all")], 0, ""),
+            &chunk(1, 10),
+            &[],
+            ValidateOptions::default(),
+        )
+        .expect_err("0 is not the prescribed completion value");
+        assert!(zero
+            .message
+            .contains("<unprocessed_from> 0 is outside chunk 1-10"));
+
+        let last = validate_historian_output(
+            &xml(&[(1, 10, "all")], 10, ""),
+            &chunk(1, 10),
+            &[],
+            ValidateOptions::default(),
+        )
+        .expect_err("the last covered index is not the prescribed completion value");
+        assert!(last
+            .message
+            .contains("<unprocessed_from> 10 does not match completed chunk boundary 11"));
+    }
+
+    #[test]
+    fn uncovered_tail_still_requires_its_first_message_as_the_boundary() {
+        let correct = validate_historian_output(
+            &xml(&[(1, 6, "prefix")], 7, ""),
+            &chunk(1, 10),
+            &[],
+            ValidateOptions::default(),
+        )
+        .expect("the first uncovered message is the correct boundary");
+        assert_eq!(correct.unprocessed_from, 7);
+
+        let claims_complete = validate_historian_output(
+            &xml(&[(1, 6, "prefix")], 11, ""),
+            &chunk(1, 10),
+            &[],
+            ValidateOptions::default(),
+        )
+        .expect_err("chunk end + 1 cannot claim completion over an uncovered tail");
+        assert!(claims_complete
+            .message
+            .contains("<unprocessed_from> 11 does not match next uncovered message 7"));
+    }
+
+    #[test]
+    fn ordinary_publication_keeps_zero_anchor_facts_but_not_other_zero_anchors() {
         let extra = r#"
 <facts><PROJECT_RULES>
-* [at_compartment=0] Drop the zero rule.
+* [at_compartment=0] Keep the zero rule.
 * [at_compartment=1] Keep the first rule.
 </PROJECT_RULES></facts>
 <events>
@@ -2192,8 +2363,9 @@ full narrative
             validate_historian_output(&text, &chunk(1, 2), &[], ValidateOptions::default())
                 .expect("valid compartment publishes");
 
-        assert_eq!(validated.facts.len(), 1);
-        assert_eq!(validated.facts[0].content, "Keep the first rule.");
+        assert_eq!(validated.facts.len(), 2);
+        assert_eq!(validated.facts[0].content, "Keep the zero rule.");
+        assert_eq!(validated.facts[1].content, "Keep the first rule.");
         assert_eq!(validated.events.len(), 1);
         assert_eq!(validated.events[0].kind, "trajectory_correction");
         assert_eq!(validated.user_observations.len(), 1);
@@ -2209,7 +2381,7 @@ full narrative
     }
 
     #[test]
-    fn discarded_last_suppresses_every_side_channel_for_the_whole_run() {
+    fn discarded_last_keeps_retained_facts_and_suppresses_other_side_channels() {
         let extra = r#"
 <facts>
 <PROJECT_RULES>
@@ -2236,10 +2408,67 @@ full narrative
                 .expect("discard-last should still make forward progress");
 
         assert!(result.discarded_last);
-        assert!(result.facts.is_empty());
+        assert_eq!(result.facts.len(), 1);
+        assert_eq!(result.facts[0].content, "Keep the earlier rule.");
         assert!(result.events.is_empty());
         assert!(result.user_observations.is_empty());
         assert!(result.primer_candidates.is_empty());
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FactSelectionCase {
+        name: String,
+        compartments: Vec<(u64, u64)>,
+        chunk_end: u64,
+        force_keep: bool,
+        stored_ends: Vec<u64>,
+        stored_facts: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct FactSelectionCases {
+        facts: Vec<String>,
+        cases: Vec<FactSelectionCase>,
+    }
+
+    #[test]
+    fn fact_publication_matches_typescript_for_complete_discard_and_forced_replies() {
+        let cases: FactSelectionCases = serde_json::from_str(include_str!(
+            "../testdata/historian-fact-selection-cases.json"
+        ))
+        .expect("read shared fact publication cases");
+        let bullets: Vec<_> = cases.facts.iter().map(|fact| format!("* {fact}")).collect();
+        let extra = format!(
+            "<facts><PROJECT_RULES>\n{}\n</PROJECT_RULES></facts>",
+            bullets.join("\n")
+        );
+        for case in cases.cases {
+            let ranges: Vec<_> = case
+                .compartments
+                .iter()
+                .map(|&(start, end)| (start, end, "summary"))
+                .collect();
+            let output = xml(&ranges, ranges.last().unwrap().1 + 1, &extra);
+            let result = validate_historian_output(
+                &output,
+                &chunk(1, case.chunk_end),
+                &[],
+                ValidateOptions {
+                    force_keep_last_compartment: case.force_keep,
+                    ..ValidateOptions::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{}: {error:?}", case.name));
+            let ends: Vec<_> = result
+                .compartments
+                .iter()
+                .map(|summary| summary.end_message)
+                .collect();
+            let facts: Vec<_> = result.facts.into_iter().map(|fact| fact.content).collect();
+            assert_eq!(ends, case.stored_ends, "{}", case.name);
+            assert_eq!(facts, case.stored_facts, "{}", case.name);
+        }
     }
 
     #[test]

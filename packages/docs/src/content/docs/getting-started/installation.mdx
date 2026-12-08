@@ -14,6 +14,10 @@ The setup wizard detects which harnesses you have installed, configures the plug
 - **Pi >= 0.74.0** — for Pi installs
 - **OMP >= 17.1.7** — for Oh My Pi installs
 
+If you sign in to Oh My Pi with ChatGPT (Codex), use Oh My Pi 18.4.4 or newer for WebSocket follow-ups. On an older supported version, turn off WebSockets with `omp config set providers.openaiWebsockets off`.
+
+On Oh My Pi older than 18.3.2, spawned task agents are managed as full sessions, because the host does not tell extensions which sessions it spawned; update Oh My Pi to avoid the extra summaries.
+
 ## Run setup
 
 ```bash
@@ -30,6 +34,8 @@ The wizard auto-detects OpenCode, Pi, and OMP. It then:
 6. Writes a shared `magic-context.jsonc` with sensible defaults
 
 Target one harness explicitly with `--harness opencode`, `--harness pi`, or `--harness omp`.
+
+When setup succeeds in an interactive terminal, it offers to install the Magic Context Dashboard desktop app, verified against its release signature; pass `--dashboard` to install it without asking or `--no-dashboard` to skip the offer.
 
 :::note
 **Why is compaction disabled?** Magic Context manages context itself. Host compaction would interfere with the historian and double-compress history. Setup turns it off automatically. OMP's automatic memory backend is also disabled because two memory injectors would duplicate context and writes. Existing OMP memory data is not deleted.
@@ -86,6 +92,10 @@ If plugin registration or config writing fails, the prior OMP settings are resto
 
 </TabItem>
 </Tabs>
+
+Project artifacts such as historian dumps and dreamer documentation proposals live in `.cortexkit/magic-context/`. When writing artifacts, Magic Context creates a `.gitignore` inside that directory containing `*`, hiding both the artifacts and the ignore file itself. The sibling `.cortexkit/magic-context.jsonc` remains trackable. Setup does not edit the repository-root `.gitignore`; existing ignore rules are left unchanged.
+
+On the next artifact write, Magic Context removes its old fenced block from `.cortexkit/.gitignore`, preserving other modules' entries. If only whitespace remains, it deletes the shared file.
 
 ## Manual setup (OpenCode)
 
@@ -151,7 +161,7 @@ Add `--force` to automatically fix what doctor can — it clears stale plugin ca
 
 ## Model configuration
 
-The setup wizard helps you pick models for the historian and dreamer. Historian summary quality depends on this separate model, so use one that follows structured summarization instructions reliably. A model that bills per request can keep background-work cost flat. Magic Context uses only your explicit `fallback_models` before the live session model; see the [historian configuration reference](/reference/configuration/#historian).
+The setup wizard helps you pick models for the historian and dreamer. Historian summary quality depends on this separate model, so use one that follows structured summarization instructions reliably. A model that bills per request can keep background-work cost flat. A configured historian uses only its primary and explicit `fallback_models`, reporting failure when they are exhausted rather than using the session model. With no historian model, OpenCode inherits the session model; Pi and Oh My Pi do not summarize. See the [historian configuration reference](/reference/configuration/#historian).
 
 ## Dashboard
 

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { writeJsonAtomically } from "../../src/write-json-atomically";
 import { join } from "node:path";
 import { openDatabase } from "../../../plugin/src/features/magic-context/storage";
 import { getDataDir } from "../../../plugin/src/shared/data-path";
@@ -25,9 +26,14 @@ export default {
         await context.session.hook("context", (draft: any) => { hook.apply(draft); });
         let agentsReady: Promise<void> | undefined;
         const executor = await createV2HiddenCompletionExecutor(
-            { ...context.session, removeSession: nativeSessionRemove(context.session) },
+            {
+                ...context.session,
+                createHolder: (input) => context.session.create(input),
+                removeSession: nativeSessionRemove(context.session),
+            },
             {
                 db, projectIdentity: directory, directory, hook,
+                hostVersion: context.app?.version,
                 ensureAgent: () => (agentsReady ??= context.agent.reload()),
                 openReader: () => new V2StoreReader(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest")),
             },
@@ -67,7 +73,7 @@ export default {
                 catch { await Bun.sleep(20); continue; }
                 unlinkSync(commandPath);
                 const result = await run(command);
-                writeFileSync(join(directory, `hidden-child-result-${command.seq}.json`), JSON.stringify(result));
+                writeJsonAtomically(join(directory, `hidden-child-result-${command.seq}.json`), result);
             }
         })();
     },

@@ -1,14 +1,16 @@
 /// <reference types="bun-types" />
 
 import { afterAll, beforeAll, expect, it } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../src/test-db";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createTestTempDir } from "../../plugin/src/shared/test-temp-dir";
 import { TestHarness } from "../src/harness";
+import { markerWorkerBundleFixture } from "../src/marker-worker-bundle-fixture";
 import { buildMockHistorianPayload, findHistorianOrdinalRange } from "../src/mock-historian";
 import { assertOpenPaths } from "../src/opencode2-runner/spawn";
+import { requestCtxFlush } from "../src/scenario-hosts";
 
 /**
  * A native OpenCode compaction (`/compact`) on a Magic Context session.
@@ -64,19 +66,29 @@ function bigUsage(text: string) {
 }
 
 let h: TestHarness;
+let bundle: ReturnType<typeof markerWorkerBundleFixture>;
 
 beforeAll(async () => {
-    h = await TestHarness.create({
-        magicContextConfig: { execute_threshold_percentage: 40 },
-        // Keep only the newest turn after the summary, so the stored boundary sits
-        // before the host window (a large session's usual shape). A retained tail
-        // that reaches back past the boundary lets the trim cut the summary rows.
-        openCodeConfigExtra: { compaction: { auto: false, prune: false, tail_turns: 1 } },
-    });
+    bundle = markerWorkerBundleFixture();
+    const previousEntry = process.env.MC_E2E_PLUGIN_ENTRY;
+    process.env.MC_E2E_PLUGIN_ENTRY = bundle.entry;
+    try {
+        h = await TestHarness.create({
+            magicContextConfig: { execute_threshold_percentage: 40 },
+            // Keep only the newest turn after the summary, so the stored boundary sits
+            // before the host window (a large session's usual shape). A retained tail
+            // that reaches back past the boundary lets the trim cut the summary rows.
+            openCodeConfigExtra: { compaction: { auto: false, prune: false, tail_turns: 1 } },
+        });
+    } finally {
+        if (previousEntry === undefined) delete process.env.MC_E2E_PLUGIN_ENTRY;
+        else process.env.MC_E2E_PLUGIN_ENTRY = previousEntry;
+    }
 });
 
 afterAll(async () => {
-    await h.dispose();
+    await h?.dispose();
+    bundle?.dispose();
 });
 
 function readBaseline(sessionId: string): {
@@ -105,13 +117,19 @@ function readSystemHash(sessionId: string): string {
     return row?.hash == null ? "" : String(row.hash);
 }
 
-function latestCompartmentEnd(sessionId: string): string | null {
+/**
+ * The end of the newest compartment published by `at` (ms). The historian keeps
+ * running after a fold, so a compartment it publishes later shows in the history
+ * delta message (m[1]), not in the folded baseline (m[0]), and must not count
+ * against the fold's boundary.
+ */
+function compartmentEndAt(sessionId: string, at: number): string | null {
     const row = h
         .contextDb()
         .prepare(
-            "SELECT end_message_id AS id FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT 1",
+            "SELECT end_message_id AS id FROM compartments WHERE session_id = ? AND created_at <= ? ORDER BY sequence DESC LIMIT 1",
         )
-        .get(sessionId) as { id: string | null } | null;
+        .get(sessionId, at) as { id: string | null } | null;
     return row?.id ?? null;
 }
 
@@ -119,7 +137,7 @@ function latestCompartmentEnd(sessionId: string): string | null {
 function hostSummaryRow(
     sessionId: string,
 ): { id: string; parentId: string; completedAt: number } | null {
-    const db = new Database(join(h.dataDir, "opencode", "opencode.db"), { readonly: true });
+    const db = openTestDb(join(h.dataDir, "opencode", "opencode.db"), { readonly: true });
     try {
         const row = db
             .prepare(
@@ -143,10 +161,42 @@ function pluginLog(): string {
 }
 
 function mainRequestBodies(): string[] {
+    return mainRequests().map((body) => JSON.stringify(body));
+}
+
+function mainRequests(): Record<string, unknown>[] {
     return h
         .requests()
         .filter((request) => !isHistorianRequest(request.body))
-        .map((request) => JSON.stringify(request.body));
+        .map((request) => request.body);
+}
+
+/** A request body without its cache breakpoints, which move to the newest message on every request. */
+function withoutCacheBreakpoints(body: Record<string, unknown> | undefined): Record<string, unknown> {
+    return JSON.parse(
+        JSON.stringify(body ?? {}, (key, value) => (key === "cache_control" ? undefined : value)),
+    );
+}
+
+/**
+ * The next request keeps everything the previous one sent: the same system
+ * prompt and tools, and the previous messages byte for byte, followed only by
+ * the new turn.
+ */
+function expectAppendOnly(
+    previous: Record<string, unknown> | undefined,
+    next: Record<string, unknown> | undefined,
+): void {
+    const before = withoutCacheBreakpoints(previous);
+    const after = withoutCacheBreakpoints(next);
+    expect(JSON.stringify(after.system)).toBe(JSON.stringify(before.system));
+    expect(JSON.stringify(after.tools)).toBe(JSON.stringify(before.tools));
+    const beforeMessages = before.messages as unknown[];
+    const afterMessages = after.messages as unknown[];
+    expect(afterMessages.length).toBeGreaterThan(beforeMessages.length);
+    expect(JSON.stringify(afterMessages.slice(0, beforeMessages.length))).toBe(
+        JSON.stringify(beforeMessages),
+    );
 }
 
 function assertThrowawayDatabasePaths(databases: string[], dataDir: string): void {
@@ -262,7 +312,76 @@ it(
         const beforeCompaction = readBaseline(sessionId);
         expect(beforeCompaction.hasM0).toBe(true);
         expect(beforeCompaction.boundary).not.toBeNull();
-        expect(mainRequestBodies().at(-1)).toContain(HISTORY_SENTINEL);
+        expect(mainRequestBodies().at(-1), pluginLog().slice(-40000)).toContain(HISTORY_SENTINEL);
+
+        // Missing marker-candidate discovery must not replace new history with an old request.
+        await h.waitFor(() => pluginLog().includes("candidate worker unavailable"), {
+            timeoutMs: 5_000, label: "missing marker worker diagnostic",
+        });
+        expect(pluginLog().match(/\[ERROR\] compaction-marker: candidate worker unavailable/g)).toHaveLength(1);
+        expect(pluginLog()).not.toContain("transform refused degraded pass");
+        expect(pluginLog()).not.toContain("compaction-marker-drain-failure");
+        const markerState = () => h.contextDb().prepare(
+            "SELECT NULLIF(compaction_marker_state,'') AS marker, NULLIF(pending_compaction_marker_state,'') AS pending FROM session_meta WHERE session_id=?",
+        ).get(sessionId) as { marker: string | null; pending: string | null };
+        expect(markerState().marker).toBeNull();
+        expect(markerState().pending).not.toBeNull();
+
+        // Put the candidate worker back. A pending marker moves only on a pass that
+        // may rewrite the cached prefix anyway, because the moved marker's summary
+        // row is served right after the history head. The mock keeps reporting 93.8%
+        // usage, which is high enough to force a rebuild once. That rebuild already
+        // ran, before the worker came back, and nothing new is queued since, so
+        // ordinary prompts have no rewrite permission: the marker stays pending and
+        // each request only appends to the last one.
+        bundle.restoreWorker();
+        let previousRequest = mainRequests().at(-1);
+        expect(previousRequest).toBeDefined();
+        for (let pass = 1; pass <= 3; pass++) {
+            const prompt = `marker recovery ordinary pass ${pass}`;
+            await h.sendPrompt(sessionId, prompt);
+            const request = mainRequests().at(-1);
+            expect(JSON.stringify(request)).toContain(prompt);
+            expect(JSON.stringify(request)).toContain(HISTORY_SENTINEL);
+            expectAppendOnly(previousRequest, request);
+            expect(markerState().marker).toBeNull();
+            expect(markerState().pending).not.toBeNull();
+            previousRequest = request;
+        }
+
+        // `/ctx-flush` makes the next pass a rebuild the user asked for, and the
+        // pending marker moves on it. Discovery of the summary rows the move
+        // replaces runs in the background; it restarted when the worker came
+        // back and finishes in milliseconds on a session this size. A flush pass
+        // is repeated only when its own log says discovery was not ready yet.
+        let flushPasses = 0;
+        while (markerState().marker === null && flushPasses < 3) {
+            flushPasses++;
+            const logOffset = pluginLog().length;
+            await requestCtxFlush(h, sessionId);
+            const prompt = `marker recovery after /ctx-flush ${flushPasses}`;
+            await h.sendPrompt(sessionId, prompt);
+            const passLog = () => pluginLog().slice(logOffset);
+            const permitted = `[magic-context][${sessionId}] rewrite permission: allowed=true`;
+            // A pass's log lines are written together once buffered, so when its
+            // permission line is on disk its drain line is too.
+            await h
+                .waitFor(() => passLog().includes(permitted), {
+                    timeoutMs: 5_000,
+                    label: "flush pass permission log line",
+                })
+                .catch(() => undefined);
+            expect(passLog()).toContain(permitted);
+            expect(JSON.stringify(mainRequests().at(-1))).toContain(prompt);
+            expect(JSON.stringify(mainRequests().at(-1))).toContain(HISTORY_SENTINEL);
+            if (markerState().marker === null)
+                expect(passLog(), passLog()).toContain(
+                    "compaction-marker drain: candidate preparation deferred",
+                );
+        }
+        expect(markerState().marker, pluginLog().slice(-40000)).not.toBeNull();
+        expect(markerState().pending).toBeNull();
+        console.log(`marker worker recovery: moved on /ctx-flush pass ${flushPasses}`);
 
         // Native compaction. The mock answers the summary request.
         h.mock.setDefault(smallUsage(HOST_SUMMARY_SENTINEL));
@@ -292,13 +411,16 @@ it(
         const first = served[0] as string;
 
         // The first pass after the compaction folded: the cached baseline is newer
-        // than the host summary, and its boundary is the latest compartment end.
+        // than the host summary, and its boundary is the end of the newest
+        // compartment that existed when it folded.
         const summary = hostSummaryRow(sessionId);
         expect(summary).not.toBeNull();
         const after = readBaseline(sessionId);
         expect(after.hasM0).toBe(true);
         expect(after.materializedAt).toBeGreaterThan(summary?.completedAt ?? Number.POSITIVE_INFINITY);
-        expect(after.boundary).toBe(latestCompartmentEnd(sessionId));
+        expect(after.boundary, pluginLog().slice(-40000)).toBe(
+            compartmentEndAt(sessionId, after.materializedAt),
+        );
 
         // Which history is rendered does not change: the compartments stay in m[0]
         // and the host summary row is still left off the wire.
@@ -310,12 +432,20 @@ it(
         expect(first).toContain("## Magic Context");
 
         // The transform recognised the host's own compaction pair at the window head.
-        expect(pluginLog()).toContain(
-            `native host compaction heads the window (request ${summary?.parentId}, summary ${summary?.id},`,
-        );
+        // The plugin buffers log writes for up to half a second, so each log check
+        // waits for its line; a missing line still fails on the assertion after it.
+        const headLine = `native host compaction heads the window (request ${summary?.parentId}, summary ${summary?.id},`;
+        await h.waitFor(() => pluginLog().includes(headLine), { timeoutMs: 5000, label: "host compaction head log line" }).catch(() => undefined);
+        expect(pluginLog()).toContain(headLine);
 
         // Exactly one fold after the compaction: the next pass replays it.
+        const logOffsetBeforeSecondPrompt = pluginLog().length;
         await h.sendPrompt(sessionId, "second prompt after the native compaction");
+        // A pass's lines are buffered together, so once its scheduler line is on
+        // disk the rest of that pass's lines are too.
+        const secondPassLogged = () =>
+            pluginLog().slice(logOffsetBeforeSecondPrompt).includes(`[magic-context][${sessionId}] transform scheduler:`);
+        await h.waitFor(secondPassLogged, { timeoutMs: 5000, label: "second pass scheduler log line" }).catch(() => undefined);
         const lines = pluginLog().split("\n");
         const compactedAt = lines.findIndex((line) => line.includes("compaction-marker: removed on session cleanup"));
         expect(compactedAt).toBeGreaterThan(-1);

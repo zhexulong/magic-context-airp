@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
@@ -21,11 +21,76 @@ import {
 	PLUGIN,
 	isolation,
 	spawnOpencode2,
+	type OpenCode2Handoff,
 	waitForPluginActive,
 	waitForPluginLog,
 } from "../../src/opencode2-runner/spawn";
 
-async function checkStorageBoot(blocked: boolean) {
+const HEARTBEAT_INTERVAL_MS = 10;
+const HEARTBEAT_LIMIT_MS = 1000;
+
+type HeartbeatGap = { durationMs: number; endedAtMs: number };
+type HeartbeatDecision =
+	| { action: "pass" | "repeat" }
+	| { action: "fail"; reason: "host-gap" | "second-pause" };
+
+function decideHeartbeat(
+	host: HeartbeatGap,
+	reference: HeartbeatGap,
+	repeated: boolean,
+): HeartbeatDecision {
+	if (host.durationMs < HEARTBEAT_LIMIT_MS) return { action: "pass" };
+	const overlapMs =
+		Math.min(host.endedAtMs, reference.endedAtMs) -
+		Math.max(
+			host.endedAtMs - host.durationMs,
+			reference.endedAtMs - reference.durationMs,
+		);
+	if (overlapMs <= 0 || reference.durationMs < host.durationMs / 2)
+		return { action: "fail", reason: "host-gap" };
+	return repeated
+		? { action: "fail", reason: "second-pause" }
+		: { action: "repeat" };
+}
+
+function startReferenceClock(trace: string) {
+	// Use wall-clock timestamps so the gaps can be compared across processes.
+	let lastBeat = Date.now();
+	let longestGap: HeartbeatGap = { durationMs: 0, endedAtMs: lastBeat };
+	let stopped = false;
+	const beat = () => {
+		const now = Date.now();
+		const durationMs = now - lastBeat;
+		if (durationMs > longestGap.durationMs)
+			longestGap = { durationMs, endedAtMs: now };
+		lastBeat = now;
+	};
+	const stop = () => {
+		stopped = true;
+		clearInterval(timer);
+	};
+	const readLog = () => {
+		const log = readFileSync(trace, "utf8");
+		if (!stopped && log.includes("setup-end")) {
+			beat();
+			stop();
+		}
+		return log;
+	};
+	const timer = setInterval(() => {
+		beat();
+		if (existsSync(trace)) readLog();
+	}, HEARTBEAT_INTERVAL_MS);
+	return {
+		get longestGap() {
+			return longestGap;
+		},
+		readLog,
+		stop,
+	};
+}
+
+async function checkStorageBootAttempt(blocked: boolean, repeated: boolean) {
 	const probeDelayMs = blocked ? 10_000 : 2_000;
 	const parent = join(tmpdir(), "magic-context", "boot-readiness");
 	mkdirSync(parent, { recursive: true });
@@ -44,7 +109,7 @@ async function checkStorageBoot(blocked: boolean) {
 	const dbPath = join(storage, "context.db");
 	if (!openDatabase(dbPath)) throw new Error("could not seed isolated storage");
 	closeDatabase();
-	const db = new Database(dbPath);
+	const db = openTestDb(dbPath);
 	db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(
 		LATEST_SUPPORTED_VERSION,
 	);
@@ -92,7 +157,34 @@ const mark = (text) => appendFileSync(${JSON.stringify(trace)}, text + "\\n");
 probes.__setRpcIdentityTestHooks({ platform: "win32", execFileSync: (file) => file === "powershell" ? facts : '"opencode.exe","${blockerPid}"', processListExecFileSync: () => { mark("sync-start"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000); mark("sync-end"); return facts; } });
 const asyncHook = probes["__setAsyncProcessProbeForTests"];
 if (asyncHook) asyncHook(async () => { mark("async-start"); await new Promise(resolve => setTimeout(resolve, ${probeDelayMs})); mark("async-end"); return ${blocked ? "facts" : 'JSON.stringify([{ ProcessId: process.pid, ParentProcessId: 1, CommandLine: "opencode serve", CreationDate: "2026-01-01T00:00:00Z" }])'}; });
-export default { id: "opencode-magic-context", async setup(context) { mark("setup-start " + Date.now()); let lastBeat = Date.now(); let maxGap = 0; const beat = () => { const now = Date.now(); maxGap = Math.max(maxGap, now - lastBeat); lastBeat = now; }; const heartbeat = setInterval(beat, 10); try { const dispose = await setup(context); mark("setup-end " + Date.now()); return dispose; } finally { beat(); clearInterval(heartbeat); mark("heartbeat-max " + maxGap); } } };
+export default {
+  id: "opencode-magic-context",
+  async setup(context) {
+    mark("setup-start " + Date.now());
+    let lastBeat = Date.now();
+    let maxGap = 0;
+    let maxGapEndedAt = lastBeat;
+    const beat = () => {
+      const now = Date.now();
+      const gap = now - lastBeat;
+      if (gap > maxGap) {
+        maxGap = gap;
+        maxGapEndedAt = now;
+      }
+      lastBeat = now;
+    };
+    const heartbeat = setInterval(beat, ${HEARTBEAT_INTERVAL_MS});
+    try {
+      const dispose = await setup(context);
+      mark("setup-end " + Date.now());
+      return dispose;
+    } finally {
+      beat();
+      clearInterval(heartbeat);
+      mark("heartbeat-max " + maxGap + " " + maxGapEndedAt);
+    }
+  },
+};
 `,
 	);
 	const built = await Bun.build({
@@ -114,7 +206,12 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 		],
 	});
 	if (!built.success) throw new Error(built.logs.join("\n"));
-	const host = await spawnOpencode2({
+	// Observe HTTP handoff, not fixture readiness, so the guard's activation gate
+	// cannot consume the slow-setup interval before these responsiveness samples.
+	let observe!: (host: OpenCode2Handoff) => void;
+	const handoff = new Promise<OpenCode2Handoff>((resolve) => { observe = resolve; });
+	const ready = spawnOpencode2({
+		onHandoff: observe,
 		existingIsolation: fixture,
 		includeMagicContext: false,
 		probePlugin: plugin,
@@ -125,11 +222,14 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 			memory: { enabled: false },
 		},
 	});
+	const readyResult = ready.then(() => undefined, (error: unknown) => error);
+	const host = await Promise.race([handoff, ready]);
 	const headers = {
 		authorization: `Basic ${btoa(`opencode:${host.password}`)}`,
 	};
 	const client = OpenCode.make({ baseUrl: host.url, headers });
 	let releaseLock: ReturnType<typeof setTimeout> | undefined;
+	const referenceClock = startReferenceClock(trace);
 	try {
 		// Activation is lazy on this host; drive it while sampling HTTP from outside
 		// the host process, so a blocked host event loop cannot delay our timeout.
@@ -152,7 +252,7 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 		const setupDeadline = Date.now() + 30_000;
 		while (
 			(!existsSync(trace) ||
-				!readFileSync(trace, "utf8").includes("setup-start")) &&
+				!referenceClock.readLog().includes("setup-start")) &&
 			Date.now() < setupDeadline
 		)
 			await Bun.sleep(10);
@@ -172,7 +272,7 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 			.then((session) => ({
 				id: session.id,
 				latencyMs: performance.now() - secondStarted,
-				setupPending: !readFileSync(trace, "utf8").includes("setup-end"),
+				setupPending: !referenceClock.readLog().includes("setup-end"),
 			}))
 			.catch((error: unknown) => ({
 				id: null,
@@ -191,7 +291,7 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 					signal: AbortSignal.timeout(2000),
 				});
 				if (!response.ok) failures.push(`HTTP ${response.status}`);
-				else if (!readFileSync(trace, "utf8").includes("setup-end"))
+				else if (!referenceClock.readLog().includes("setup-end"))
 					healthWhilePending++;
 			} catch (error) {
 				failures.push(String(error));
@@ -201,6 +301,8 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 		}
 		const session = await activation;
 		const second = await secondSession;
+		const probeLog = referenceClock.readLog();
+		referenceClock.stop();
 		clearTimeout(releaseLock);
 		if (db.inTransaction) db.exec("ROLLBACK");
 		const openFiles = execFileSync("lsof", ["-p", String(host.pid), "-Fn"], {
@@ -213,8 +315,12 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 			);
 		expect(databases.length).toBeGreaterThan(0);
 		for (const path of databases)
-			expect(path.slice(1).startsWith(fixture.root)).toBe(true);
-		const probeLog = readFileSync(trace, "utf8");
+			expect(path.slice(1).startsWith(fixture.root + "/")).toBe(true);
+		const heartbeat = /^heartbeat-max (\d+) (\d+)$/m.exec(probeLog);
+		const hostGap = heartbeat
+			? { durationMs: Number(heartbeat[1]), endedAtMs: Number(heartbeat[2]) }
+			: null;
+		const referenceGap = referenceClock.longestGap;
 		const evidence = {
 			root: fixture.root,
 			cliVersion,
@@ -225,6 +331,8 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 			second,
 			healthWhilePending,
 			probeLog,
+			hostGap,
+			referenceGap,
 			activationMs,
 			latencies,
 			failures,
@@ -244,16 +352,20 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 			Number(/setup-end (\d+)/.exec(probeLog)?.[1]) -
 			Number(/setup-start (\d+)/.exec(probeLog)?.[1]);
 		console.log(`Setup duration: ${setupMs} ms`);
-		expect(Number(/heartbeat-max (\d+)/.exec(probeLog)?.[1])).toBeLessThan(
-			1000,
-		);
+		if (!hostGap) throw new Error("Missing host heartbeat in probe log");
+		const decision = decideHeartbeat(hostGap, referenceGap, repeated);
+		const gaps = `host gap ${hostGap.durationMs} ms, reference gap ${referenceGap.durationMs} ms`;
+		if (decision.action === "repeat") return gaps;
+		if (decision.action === "fail" && decision.reason === "second-pause")
+			throw new Error(`Machine paused twice during storage setup (${gaps})`);
+		expect(hostGap.durationMs).toBeLessThan(HEARTBEAT_LIMIT_MS);
 		expect(failures).toEqual([]);
 		if (blocked) {
 			expect(healthWhilePending).toBeGreaterThan(0);
 			expect(second.setupPending).toBe(true);
 		}
 		expect(Math.max(...latencies)).toBeLessThan(2000);
-		const checked = new Database(dbPath, { readonly: true });
+		const checked = openTestDb(dbPath, { readonly: true });
 		expect(
 			checked
 				.query("SELECT MAX(version) AS version FROM schema_migrations")
@@ -300,11 +412,70 @@ export default { id: "opencode-magic-context", async setup(context) { mark("setu
 		console.error(`Host diagnostics: ${fixture.root}`);
 		throw error;
 	} finally {
+		referenceClock.stop();
 		clearTimeout(releaseLock);
 		db.close();
 		await host.stop();
+		const readinessError = await readyResult;
+		if (readinessError) throw readinessError;
 	}
 }
+
+async function checkStorageBoot(blocked: boolean) {
+	const paused = await checkStorageBootAttempt(blocked, false);
+	if (paused) {
+		console.log(
+			`Machine paused during storage setup (${paused}); repeating once on a fresh host.`,
+		);
+		await checkStorageBootAttempt(blocked, true);
+	}
+}
+
+const delayedHost = { durationMs: 1706, endedAtMs: 3000 };
+const samePause = { durationMs: 1500, endedAtMs: 2900 };
+
+test.each([
+	[
+		"passes a healthy host",
+		{ durationMs: 80, endedAtMs: 3000 },
+		samePause,
+		false,
+		{ action: "pass" },
+	],
+	[
+		"repeats an overlapping pause",
+		delayedHost,
+		samePause,
+		false,
+		{ action: "repeat" },
+	],
+	[
+		"fails a host-only block",
+		delayedHost,
+		{ durationMs: 20, endedAtMs: 2900 },
+		false,
+		{ action: "fail", reason: "host-gap" },
+	],
+	[
+		"fails a non-overlapping pause",
+		delayedHost,
+		{ durationMs: 1500, endedAtMs: 4500 },
+		false,
+		{ action: "fail", reason: "host-gap" },
+	],
+	[
+		"fails a second overlapping pause",
+		delayedHost,
+		samePause,
+		true,
+		{ action: "fail", reason: "second-pause" },
+	],
+] as const)(
+	"storage boot heartbeat %s",
+	(_label, host, reference, repeated, expected) => {
+		expect(decideHeartbeat(host, reference, repeated)).toEqual(expected);
+	},
+);
 
 test(
 	"OpenCode 2 serves HTTP and a second session while storage setup waits ten seconds",
@@ -348,7 +519,7 @@ test.each([
 		if (!openDatabase(dbPath))
 			throw new Error("could not seed isolated storage");
 		closeDatabase();
-		const seed = new Database(dbPath);
+		const seed = openTestDb(dbPath);
 		try {
 			seed
 				.prepare("DELETE FROM schema_migrations WHERE version = ?")
@@ -397,7 +568,7 @@ test.each([
 			expect(log).toContain("migration worker ready");
 			expect(log).toContain("async open main-thread migration-body count: 0");
 			expect(log).not.toContain("migration worker could not start");
-			const checked = new Database(dbPath, { readonly: true });
+			const checked = openTestDb(dbPath, { readonly: true });
 			try {
 				expect(
 					checked

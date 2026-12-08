@@ -1,10 +1,11 @@
-import { harnessOwnsOpenCodeStore } from "../../shared/harness";
+import { getHarness, harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import {
     assertOpenCodeStoreGeneration,
     claimOpenCodeDbDiagnosticOnce,
     clearOpenCodeDbReadFailure,
     type OpenCodeDbPathResolution,
+    type OpenCodeHostGeneration,
     openCodeDbPathExists,
     recordOpenCodeDbReadFailure,
     resolveOpenCodeDbPath,
@@ -49,63 +50,75 @@ export interface LatestPersistedMessage {
  * A Pi or OMP process never reads OpenCode's store (see harnessOwnsOpenCodeStore),
  * so it reports the store as absent there, exactly as on a Pi-only install.
  */
-export function openCodeDbExists(): boolean {
-    return harnessOwnsOpenCodeStore() && openCodeDbPathExists(resolveOpenCodeDbPath());
+export function openCodeDbExists(generation: OpenCodeHostGeneration = "v1"): boolean {
+    return harnessOwnsOpenCodeStore() && openCodeDbPathExists(resolveOpenCodeDbPath(generation));
 }
 
-let cachedReadOnlyDb: { path: string; db: Database } | null = null;
+// One cached read-only handle per store generation. The v1 handle serves every
+// OpenCode 1 reader in this module; the v2 handle serves only the readers that
+// also know the OpenCode 2 schema.
+const cachedReadOnlyDbs: Record<OpenCodeHostGeneration, { path: string; db: Database } | null> = {
+    v1: null,
+    v2: null,
+};
 
-function closeCachedReadOnlyDb(): void {
-    if (!cachedReadOnlyDb) {
+function closeCachedReadOnlyDb(generation: OpenCodeHostGeneration): void {
+    const cached = cachedReadOnlyDbs[generation];
+    if (!cached) {
         return;
     }
 
     try {
-        closeQuietly(cachedReadOnlyDb.db);
+        closeQuietly(cached.db);
     } catch (error) {
         log("[magic-context] failed to close cached OpenCode read-only DB:", error);
     } finally {
-        cachedReadOnlyDb = null;
+        cachedReadOnlyDbs[generation] = null;
     }
 }
 
-function getReadOnlySessionDb(): Database {
+function getReadOnlySessionDb(generation: OpenCodeHostGeneration = "v1"): Database {
     if (!harnessOwnsOpenCodeStore()) {
         throw new Error(
             "OpenCode session database is not readable from a Pi-compatible process; its history lives in Pi sessions",
         );
     }
-    const resolution = resolveOpenCodeDbPath();
+    const resolution = resolveOpenCodeDbPath(generation);
     const dbPath = resolution.path;
     if (!openCodeDbPathExists(resolution)) {
         throw new Error(
             `OpenCode session database is unavailable at ${dbPath} (source=${resolution.source})`,
         );
     }
-    if (cachedReadOnlyDb?.path === dbPath) {
-        return cachedReadOnlyDb.db;
+    const cached = cachedReadOnlyDbs[generation];
+    if (cached?.path === dbPath) {
+        return cached.db;
     }
 
-    closeCachedReadOnlyDb();
+    closeCachedReadOnlyDb(generation);
     const db = new Database(dbPath, { readonly: true });
     try {
-        assertOpenCodeStoreGeneration(db, "v1", dbPath);
+        assertOpenCodeStoreGeneration(db, generation, dbPath);
     } catch (error) {
         closeQuietly(db);
         throw error;
     }
-    cachedReadOnlyDb = { path: dbPath, db };
+    cachedReadOnlyDbs[generation] = { path: dbPath, db };
     clearOpenCodeDbReadFailure();
     return db;
 }
 
-export function withReadOnlySessionDb<T>(fn: (db: Database) => T): T {
-    return fn(getReadOnlySessionDb());
+export function withReadOnlySessionDb<T>(
+    fn: (db: Database) => T,
+    generation: OpenCodeHostGeneration = "v1",
+): T {
+    return fn(getReadOnlySessionDb(generation));
 }
 
 // Intentional: exported for tests; production relies on process-exit cleanup (same as closeDatabase)
 export function closeReadOnlySessionDb(): void {
-    closeCachedReadOnlyDb();
+    closeCachedReadOnlyDb("v1");
+    closeCachedReadOnlyDb("v2");
 }
 
 export function getRawSessionMessageCountFromDb(db: Database, sessionId: string): number {
@@ -257,6 +270,15 @@ function trackedMessages(session: TrackedSession): TurnStateMessage[] {
             },
             parts: [...message.parts.values()],
         }));
+}
+
+/** OpenCode's session.error omits its assistant ID; the turn events carry it. */
+export function latestTrackedOpenCodeAssistantId(sessionId: string): string | undefined {
+    let latest: string | undefined;
+    for (const message of trackedSessions.get(sessionId)?.messages.values() ?? []) {
+        if (message.role === "assistant" && (!latest || message.id > latest)) latest = message.id;
+    }
+    return latest;
 }
 
 function turnStatePart(part: Record<string, unknown>): unknown {
@@ -516,6 +538,34 @@ export function latestPersistedMessageForRecovery(
     });
 }
 
+/** The real-user turn anchor used by thinking recovery, without reading text
+ * payloads. Synthetic users and tool-result-only carriers cannot own a turn. */
+export function latestRealUserTurnIdFromOpenCodeDb(sessionId: string): string | undefined {
+    try {
+        return (
+            withReadOnlySessionDb((db) => {
+                const row = db
+                    .prepare(`SELECT m.id FROM message m
+                WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user'
+                  AND COALESCE(json_type(m.data, '$.synthetic'), 'null') != 'true'
+                  AND m.id NOT LIKE 'synth-user-%'
+                  AND NOT (EXISTS (SELECT 1 FROM part p WHERE p.message_id = m.id)
+                    AND NOT EXISTS (SELECT 1 FROM part p WHERE p.message_id = m.id
+                      AND COALESCE(json_type(p.data, '$.synthetic'), 'null') != 'true'
+                      AND COALESCE(json_type(p.data, '$.ignored'), 'null') != 'true'
+                      AND COALESCE(json_extract(p.data, '$.type'), '') NOT IN
+                          ('tool_result', 'toolResult', 'tool-result')))
+                ORDER BY m.time_created DESC, m.id DESC LIMIT 1`)
+                    .get(sessionId) as { id?: unknown } | null;
+                return typeof row?.id === "string" ? row.id : undefined;
+            }) ?? undefined
+        );
+    } catch {
+        // An unavailable or differently shaped host store is not proof of a turn.
+        return undefined;
+    }
+}
+
 export function hasNewerRealUserMessage(
     db: Database,
     sessionId: string,
@@ -616,6 +666,11 @@ interface MessageTimeRow {
  * Used by temporal-awareness to map compartment start/end message IDs to
  * wall-clock dates for `## start-end · date · title` headings in
  * `<session-history>`.
+ *
+ * An OpenCode 2 process reads its own store (native, or a v1 store the 2.x host
+ * migrated) from `session_message`, the table the v2 store reader uses. Reading
+ * the v1 `message` table there either refuses on the store-generation guard (a
+ * native v2 store) or reads rows the 2.x host no longer writes (a migrated one).
  */
 export function getMessageTimesFromOpenCodeDb(
     sessionId: string,
@@ -625,21 +680,30 @@ export function getMessageTimesFromOpenCodeDb(
     if (messageIds.length === 0 || !harnessOwnsOpenCodeStore()) return result;
 
     try {
-        withReadOnlySessionDb((db) => {
-            // SQLite limits on IN (?, ?, ...) are high (~999 by default) so a
-            // single batched query is safe for any realistic compartment count.
-            const placeholders = messageIds.map(() => "?").join(",");
-            const rows = db
-                .prepare(
-                    `SELECT id, time_created FROM message WHERE session_id = ? AND id IN (${placeholders})`,
-                )
-                .all(sessionId, ...messageIds) as MessageTimeRow[];
-            for (const row of rows) {
-                if (typeof row.id === "string" && typeof row.time_created === "number") {
-                    result.set(row.id, row.time_created);
-                }
+        const placeholders = messageIds.map(() => "?").join(",");
+        // Unary + excludes the session index from planning. The requested
+        // primary keys, not the size of the session, must bound this lookup.
+        const rows =
+            getHarness() === "opencode2"
+                ? (getReadOnlySessionDb("v2")
+                      .prepare(
+                          `SELECT id, COALESCE(time_created, json_extract(data, '$.time.created')) AS time_created
+                             FROM session_message WHERE +session_id = ? AND id IN (${placeholders})`,
+                      )
+                      .all(sessionId, ...messageIds) as MessageTimeRow[])
+                : withReadOnlySessionDb(
+                      (db) =>
+                          db
+                              .prepare(
+                                  `SELECT id, time_created FROM message WHERE +session_id = ? AND id IN (${placeholders})`,
+                              )
+                              .all(sessionId, ...messageIds) as MessageTimeRow[],
+                  );
+        for (const row of rows) {
+            if (typeof row.id === "string" && typeof row.time_created === "number") {
+                result.set(row.id, row.time_created);
             }
-        });
+        }
     } catch (error) {
         logProbeFailureOnce(resolveOpenCodeDbPath(), error);
     }

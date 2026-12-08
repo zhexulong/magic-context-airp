@@ -2,10 +2,16 @@ import {
     type AutoSearchHintNoHintReason,
     appendAutoSearchHintDecision,
 } from "../../features/magic-context/storage-meta-persisted";
-import { cancelAutoSearchWork } from "../../shared/auto-search-lifecycle";
+import {
+    cancelAutoSearchWork,
+    rememberUnpublishedAutoSearchNoHint,
+} from "../../shared/auto-search-lifecycle";
 import { assertTransformWrite, type Database } from "../../shared/sqlite";
 
-export const AUTO_SEARCH_TIMEOUT_MS = 3_000;
+export const AUTO_SEARCH_TIMEOUT_MS = 1_000;
+// Measured Voyage round trips exceed the warm hint budget. Late vectors must
+// yield to stored keyword results rather than keeping the user turn waiting.
+export const AUTO_SEARCH_VECTOR_TIMEOUT_MS = 200;
 const operationDeadlines = new WeakMap<AbortSignal, number>();
 
 export function autoSearchDeadlineUnixMs(signal?: AbortSignal): number {
@@ -67,6 +73,7 @@ export function persistAutoSearchSkip(
     // The SQLite write may have failed because the pass expired. Recheck before
     // suppressing future searches for this message in the process-local cache.
     assertTransformWrite();
+    if (!ok) rememberUnpublishedAutoSearchNoHint(sessionId, messageId, reason);
     const persistence = Promise.resolve(ok);
     messages.set(messageId, persistence);
     return persistence;

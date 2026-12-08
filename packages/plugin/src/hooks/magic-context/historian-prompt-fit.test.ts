@@ -1,9 +1,27 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import {
+    getMemoriesByProject,
+    insertMemory,
+} from "../../features/magic-context/memory/storage-memory";
 import type { Memory } from "../../features/magic-context/memory/types";
+import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
+import { initializeDatabase } from "../../features/magic-context/storage-db";
+import * as catalog from "../../shared/models-dev-cache";
+import { Database } from "../../shared/sqlite";
 import { buildCompartmentAgentPrompt, COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import { calibrationForModelKey, providerMass } from "./decision-calibration";
-import { fitHistorianPrompt, type HistorianPromptFitArgs } from "./historian-prompt-fit";
-import { PRODUCER_WINDOW_REFUSAL_MARGIN, producerInputTokenLimit } from "./producer-window-guard";
+import * as budgets from "./derive-budgets";
+import {
+    fitHistorianPrompt,
+    type HistorianPromptFitArgs,
+    resolveHistorianProducerWindow,
+} from "./historian-prompt-fit";
+import { materializeM0 } from "./inject-compartments";
+import {
+    PRODUCER_WINDOW_REFUSAL_MARGIN,
+    producerInputTokenLimit,
+    producerPromptFailureReason,
+} from "./producer-window-guard";
 import * as formatting from "./read-session-formatting";
 import { estimateTokens } from "./read-session-formatting";
 import { buildReferenceBlocks, type ReferenceCompartment } from "./reference-retrieval";
@@ -43,6 +61,8 @@ function args(overrides: Partial<HistorianPromptFitArgs>): HistorianPromptFitArg
         lastOrdinal: 400,
         sessionCompartments: Array.from({ length: 6 }, (_, index) => compartment(index)),
         memories: Array.from({ length: 300 }, (_, index) => memory(index)),
+        // Most fit tests isolate producer trimming from the injection cap.
+        memoryInjectionBudgetTokens: 100_000,
         memoryEnabled: true,
         ...overrides,
     };
@@ -79,6 +99,192 @@ function limitOf(input: HistorianPromptFitArgs): number {
 }
 
 describe("fitHistorianPrompt", () => {
+    test("consults a catalog hint only when neither trusted input nor context is published", () => {
+        const hint = spyOn(catalog, "getSdkBelowFloorProducerHint").mockReturnValue({
+            context: 16_384,
+        });
+        const limits = spyOn(budgets, "resolveHistorianProducerLimits");
+        try {
+            for (const known of [{ context: 40_000 }, { input: 24_000 }]) {
+                limits.mockReturnValue(known);
+                expect(
+                    resolveHistorianProducerWindow(MODEL, undefined, 120_000, true).belowFloorHint,
+                ).toBeUndefined();
+            }
+            expect(hint).not.toHaveBeenCalled();
+            limits.mockReturnValue({});
+            expect(
+                resolveHistorianProducerWindow(MODEL, undefined, 120_000, true).belowFloorHint
+                    ?.context,
+            ).toBe(16_384);
+            expect(hint).toHaveBeenCalledTimes(1);
+        } finally {
+            limits.mockRestore();
+            hint.mockRestore();
+        }
+    });
+
+    test("a fitting below-floor hint neither skips nor sizes the request", () => {
+        const fit = fitHistorianPrompt(
+            args({
+                window: {
+                    modelKey: MODEL,
+                    maxOutputTokens: 0,
+                    belowFloorHint: { context: 16_384, output: 2_048, reserve: 2_048 },
+                },
+                fallbackWindows: [{ modelKey: "test/unknown", maxOutputTokens: 0 }],
+                skipUnfitCandidates: true,
+                systemPrompt: "Summarize the source.",
+                memoryEnabled: false,
+                sessionCompartments: [],
+                requestedChunkTokens: 10_000,
+            }),
+        );
+        expect(fit).toMatchObject({ ok: true, guarded: false, chunkTokens: 10_000 });
+        expect(fit.ok && fit.skipped).toBeUndefined();
+    });
+
+    test("a below-floor hint with no usable input defers to the next candidate", () => {
+        const fit = fitHistorianPrompt(
+            args({
+                window: {
+                    modelKey: MODEL,
+                    maxOutputTokens: 0,
+                    belowFloorHint: { context: 1, reserve: 2 },
+                },
+                fallbackWindows: [{ modelKey: "test/unknown", maxOutputTokens: 0 }],
+                skipUnfitCandidates: true,
+                memoryEnabled: false,
+                sessionCompartments: [],
+            }),
+        );
+        expect(fit).toMatchObject({ ok: true, guarded: false });
+        expect(fit.ok && fit.skipped?.get(0)?.reason).toContain("limit=0");
+    });
+
+    test("memory facts match the main project-memory block under its configured budget", () => {
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-memory-budget";
+        const projectPath = "/historian-fixture";
+        const memoryInjectionBudgetTokens = 600;
+        try {
+            for (let i = 0; i < 80; i += 1) {
+                insertMemory(db, {
+                    projectPath,
+                    category: "ARCHITECTURE",
+                    content: memory(i).content,
+                });
+            }
+            const main = materializeM0({
+                db,
+                sessionId,
+                projectPath,
+                projectDirectory: "",
+                state: getOrCreateSessionMeta(db, sessionId),
+                memoryInjectionBudgetTokens,
+            });
+            const input = {
+                ...args({
+                    sessionId,
+                    memories: () => getMemoriesByProject(db, projectPath, ["active", "permanent"]),
+                }),
+                memoryInjectionBudgetTokens,
+                memoryProject: { db, projectPath },
+            };
+            const fit = fitHistorianPrompt(input);
+            if (!fit.ok) throw new Error(fit.reason);
+            const mainBlock = main.m0Text.match(
+                /<project-memory>\n([\s\S]+?)\n<\/project-memory>/,
+            )?.[1];
+            expect(mainBlock).toBeDefined();
+            const mainFacts = [...mainBlock!.matchAll(/^#\d+: (.+)$/gm)].map((match) => match[1]);
+            expect(mainFacts.length).toBeGreaterThan(0);
+            expect(mainFacts.length).toBeLessThan(80);
+            const historianFacts = [...fit.projectMemory.matchAll(/^- (Fact \d+: .+)$/gm)].map(
+                (match) => match[1],
+            );
+            expect(historianFacts).toHaveLength(mainFacts.length);
+            expect(historianFacts.sort()).toEqual(mainFacts.sort());
+        } finally {
+            db.close();
+        }
+    });
+
+    test("the three historian seeds stay byte-identical across starts in one session", () => {
+        const results = [5107, 5113, 5124].map((chunkStart) =>
+            fitHistorianPrompt(args({ chunkStart, lastOrdinal: chunkStart + 5, memories: [] })),
+        );
+        const seedBlocks = results.map((fit) => {
+            if (!fit.ok) throw new Error(fit.reason);
+            expect(fit.kept.seeds).toBe(3);
+            return fit.seedExamples;
+        });
+        expect(new Set(seedBlocks).size).toBe(1);
+    });
+
+    test("memory-on loads the lazy pool once and preserves the supplied-array fit", () => {
+        const memories = [memory(0), memory(1)];
+        const input = args({ memories });
+        let reads = 0;
+        const fit = fitHistorianPrompt({
+            ...input,
+            memories: () => {
+                reads += 1;
+                return memories;
+            },
+        });
+        expect(reads).toBe(1);
+        expect(fit).toEqual(fitHistorianPrompt(input));
+        if (!fit.ok) throw new Error(fit.reason);
+        expect(fit.projectMemory).toContain("Fact 0:");
+    });
+
+    test("memory-off never loads project memories for fitting, even with an unknown window", () => {
+        for (const window of [args({}).window, { maxOutputTokens: 8_000 }]) {
+            const fit = fitHistorianPrompt(
+                args({
+                    window,
+                    memoryEnabled: false,
+                    memories: () => {
+                        throw new Error("project memories were read");
+                    },
+                }),
+            );
+            if (!fit.ok) throw new Error(fit.reason);
+            expect(fit.projectMemory).toBe("");
+            expect(fit.kept.memories).toBe(0);
+        }
+    });
+
+    test("memory-off final prompt rejects a supplied project-memory block", () => {
+        const prompt = buildCompartmentAgentPrompt({
+            seedExamples: "seed examples",
+            sessionReferences: "session references",
+            projectMemory: "<project-memory>private memory</project-memory>",
+            inputSource: "session transcript",
+            memoryEnabled: false,
+        });
+        expect(prompt).not.toContain("private memory");
+        expect(prompt).not.toContain("<project-memory>");
+        expect(prompt).toContain("session transcript");
+    });
+
+    test("render review: memory-off historian request must not contain project memories", () => {
+        const input = args({ memoryEnabled: false, memories: [memory(0)] });
+        const fit = fitHistorianPrompt(input);
+        if (!fit.ok) throw new Error(fit.reason);
+        const prompt = buildCompartmentAgentPrompt({
+            seedExamples: fit.seedExamples,
+            sessionReferences: fit.sessionReferences,
+            projectMemory: fit.projectMemory,
+            inputSource: "Messages 61-62:\n\nA new task.",
+            memoryEnabled: false,
+        });
+        expect(prompt).not.toContain("Fact 0:");
+        expect(prompt).not.toContain("<project-memory>");
+    });
+
     test("fit drops diverse examples before recent, and oldest recent first", () => {
         const input = args({
             memories: [],
@@ -128,12 +334,20 @@ describe("fitHistorianPrompt", () => {
         });
         const first = fitHistorianPrompt(input);
         const estimate = spyOn(formatting, "estimateTokens");
+        // The memory selector counts individual candidates separately from the
+        // producer fitter's cached system and assembled fixed user prompts.
+        const systemPrefix = COMPARTMENT_AGENT_SYSTEM_PROMPT.slice(0, 100);
+        const fixedPromptCounts = () =>
+            estimate.mock.calls.filter(
+                ([text]) =>
+                    text.startsWith(systemPrefix) || text.includes("\n\n<new_messages>\n\n"),
+            );
         try {
             const repeated = fitHistorianPrompt(structuredClone(input));
-            expect(estimate).toHaveBeenCalledTimes(0);
+            expect(fixedPromptCounts()).toHaveLength(0);
             expect(JSON.stringify(repeated)).toBe(JSON.stringify(first));
             const edited = fitHistorianPrompt({ ...input, systemPrompt: `${input.systemPrompt}!` });
-            expect(estimate.mock.calls.length).toBeGreaterThan(0);
+            expect(fixedPromptCounts().length).toBeGreaterThan(0);
             expect(edited.ok).toBe(true);
         } finally {
             estimate.mockRestore();
@@ -207,5 +421,100 @@ describe("fitHistorianPrompt", () => {
         expect(fit.ok && fit.guarded).toBe(false);
         expect(fit.ok && fit.chunkTokens).toBe(10_000);
         expect(fit.ok && fit.kept.memories).toBe(300);
+    });
+});
+
+/**
+ * The pre-send refusal each attempt applies, for a prompt carrying a chunk of
+ * exactly `fit.chunkTokens` local tokens.
+ */
+function refusalFor(
+    input: HistorianPromptFitArgs,
+    fit: ReturnType<typeof fitHistorianPrompt>,
+    window: HistorianPromptFitArgs["window"],
+): string | null {
+    if (!fit.ok) throw new Error(fit.reason);
+    const user = buildCompartmentAgentPrompt({
+        seedExamples: fit.seedExamples,
+        sessionReferences: fit.sessionReferences,
+        projectMemory: fit.projectMemory,
+        inputSource: `Messages ${input.chunkStart}-${input.lastOrdinal}:\n\n`,
+        memoryEnabled: input.memoryEnabled,
+    });
+    return producerPromptFailureReason({
+        sourceLocal: estimateTokens(user) + fit.chunkTokens,
+        systemLocal: estimateTokens(input.systemPrompt),
+        toolsLocal: 0,
+        modelKey: window.modelKey,
+        contextLimitTokens: window.contextLimitTokens,
+        inputLimitTokens: window.inputLimitTokens,
+        maxOutputTokens: window.maxOutputTokens,
+    });
+}
+
+describe("fitHistorianPrompt across the attempt chain", () => {
+    // A 200,000-token window with a 32,000-token output reserve and the 3%
+    // estimator margin leaves the small model an input limit of 162,960 tokens.
+    const small = {
+        modelKey: "opencode/small-free",
+        contextLimitTokens: 200_000,
+        maxOutputTokens: 32_000,
+    };
+    const large = {
+        modelKey: "google/large-flash",
+        contextLimitTokens: 1_000_000,
+        maxOutputTokens: 32_000,
+    };
+    // A chunk request the small window cannot hold.
+    const oversized = { requestedChunkTokens: 400_000, memories: [] };
+
+    test("a small primary gets a chunk that fits it ahead of a large fallback", () => {
+        const input = args({ ...oversized, window: small, fallbackWindows: [large] });
+        const fit = fitHistorianPrompt(input);
+        if (!fit.ok) throw new Error(fit.reason);
+        expect(limitOf(input)).toBe(162_960);
+        expect(fit.chunkTokens).toBeLessThan(400_000);
+        expect(refusalFor(input, fit, small)).toBeNull();
+        expect(refusalFor(input, fit, large)).toBeNull();
+    });
+
+    test("a large primary's chunk is also sized for a smaller fallback", () => {
+        const input = args({ ...oversized, window: large, fallbackWindows: [small] });
+        const fit = fitHistorianPrompt(input);
+        if (!fit.ok) throw new Error(fit.reason);
+        expect(fit.chunkTokens).toBeLessThan(400_000);
+        expect(refusalFor(input, fit, large)).toBeNull();
+        expect(refusalFor(input, fit, small)).toBeNull();
+        // Control: fitted for the primary alone, the fallback refuses the prompt.
+        const primaryOnly = fitHistorianPrompt({ ...input, fallbackWindows: [] });
+        expect(refusalFor(input, primaryOnly, small)).toContain("producer_prompt_exceeds_window");
+    });
+
+    test("a chain whose windows all hold the requested chunk keeps the fit unchanged", () => {
+        const input = args({ window: small, fallbackWindows: [large] });
+        expect(JSON.stringify(fitHistorianPrompt(input))).toBe(
+            JSON.stringify(fitHistorianPrompt({ ...input, fallbackWindows: undefined })),
+        );
+    });
+
+    test("a fallback too small for any prompt does not shrink the chunk", () => {
+        const tiny = { modelKey: "tiny/model", contextLimitTokens: 4_000, maxOutputTokens: 1_000 };
+        const input = args({ window: large, fallbackWindows: [tiny] });
+        expect(JSON.stringify(fitHistorianPrompt(input))).toBe(
+            JSON.stringify(fitHistorianPrompt({ ...input, fallbackWindows: [] })),
+        );
+    });
+
+    test("a known fallback window guards the chunk when the primary's window is unknown", () => {
+        const input = args({
+            ...oversized,
+            window: { modelKey: MODEL, maxOutputTokens: 8_000 },
+            fallbackWindows: [small],
+        });
+        const fit = fitHistorianPrompt(input);
+        if (!fit.ok) throw new Error(fit.reason);
+        expect(fit.guarded).toBe(true);
+        expect(fit.chunkTokens).toBeLessThan(400_000);
+        expect(refusalFor(input, fit, small)).toBeNull();
     });
 });

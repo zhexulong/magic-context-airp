@@ -1,7 +1,7 @@
 {
     "schema": 2,
     "source": {
-        "report": "docs/reports/parity-hunt-13.md#H13-03--H13-04",
+        "report": "Sanitized session-shape regression cases for folded tool pairs and signed thinking",
         "capture": "sanitized live OpenCode session structures",
         "sanitization": "Only provider family, role/item order, byte lengths, placeholder class, tool pairing, and signature presence are retained; no captured prose or identifiers are present. Tool arguments are synthetic fixture behavior."
     },
@@ -73,35 +73,6 @@
                         "input_tokens": 1600,
                         "output_tokens": 20
                     }
-                }
-            ],
-            "adjudications": [
-                {
-                    "pass": "isolated-assistant-dropped-placeholder",
-                    "axis": "reasoning_signature_shapes",
-                    "ts_only": ["thinking:nonzero_index:signed"],
-                    "rust_only": ["thinking:index_0:signed"],
-                    "decision": "intentional_difference",
-                    "reason": "Rust serves the provider-native signed-thinking vector verbatim; TS provider projection adds tag and blank text around it. Preserving native content-array positions is the signed-reasoning safety exception.",
-                    "source": "crates/mc-module/src/codec/opencode.rs:459-477,759-776"
-                },
-                {
-                    "pass": "raw-empty-assistant-text",
-                    "axis": "reasoning_signature_shapes",
-                    "ts_only": ["thinking:nonzero_index:signed"],
-                    "rust_only": ["thinking:index_0:signed"],
-                    "decision": "intentional_difference",
-                    "reason": "Rust serves the provider-native signed-thinking vector verbatim; TS provider projection adds tag and blank text around it. Preserving native content-array positions is the signed-reasoning safety exception.",
-                    "source": "crates/mc-module/src/codec/opencode.rs:459-477,759-776"
-                },
-                {
-                    "pass": "observe-empty-and-placeholder",
-                    "axis": "reasoning_signature_shapes",
-                    "ts_only": ["thinking:nonzero_index:signed"],
-                    "rust_only": ["thinking:index_0:signed"],
-                    "decision": "intentional_difference",
-                    "reason": "Rust serves the provider-native signed-thinking vector verbatim; TS provider projection adds tag and blank text around it. Preserving native content-array positions is the signed-reasoning safety exception.",
-                    "source": "crates/mc-module/src/codec/opencode.rs:459-477,759-776"
                 }
             ]
         },

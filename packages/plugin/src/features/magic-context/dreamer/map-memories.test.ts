@@ -1,12 +1,16 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
+import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { isolatedTestGitEnv } from "../../../shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import { insertMemory } from "../memory";
 import {
@@ -17,16 +21,20 @@ import {
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { getSubagentInvocations } from "../storage-subagent-invocations";
-import { acquireLease } from "./lease";
+import { acquireLease, renewLease } from "./lease";
 import {
     applyBatchMappings,
     computeMapBatchSliceMs,
     MAP_BATCH_FLOOR_MS,
     type MapMemoriesArgs,
     mapMemories,
+    parseMapMemoriesCompletion,
     selectMapMemoryInputs,
     shouldRequeueIndependentMapping,
+    validateClientMapMemories,
 } from "./map-memories";
+import { getDreamState, setDreamState } from "./storage-dream-state";
+import { DreamTokenBudgetExceeded, TOKEN_BUDGET_FINALIZE_MESSAGE } from "./token-budget";
 
 const tempDirs: string[] = [];
 
@@ -82,16 +90,21 @@ function scriptedMapClient(manifestFor: (promptCall: number, ids: number[]) => s
     client: unknown;
     promptCalls: () => number;
     promptIds: () => number[][];
+    promptModels: () => unknown[];
 } {
     let promptCalls = 0;
     let lastIds: number[] = [];
     const promptedIds: number[][] = [];
+    const promptedModels: unknown[] = [];
     return {
         client: {
             session: {
                 create: async () => ({ data: { id: "map-child" } }),
-                prompt: async (args: { body?: { parts?: Array<{ text?: string }> } }) => {
+                prompt: async (args: {
+                    body?: { parts?: Array<{ text?: string }>; model?: unknown };
+                }) => {
                     promptCalls += 1;
+                    promptedModels.push(args.body?.model);
                     const prompt = args.body?.parts?.[0]?.text ?? "";
                     lastIds = [...prompt.matchAll(/^\[(\d+)\]/gm)].map((match) => Number(match[1]));
                     promptedIds.push(lastIds);
@@ -105,6 +118,7 @@ function scriptedMapClient(manifestFor: (promptCall: number, ids: number[]) => s
         },
         promptCalls: () => promptCalls,
         promptIds: () => promptedIds,
+        promptModels: () => promptedModels,
     };
 }
 
@@ -145,7 +159,180 @@ function timeoutMapClient(
     };
 }
 
+/** Model elapsed time without waiting minutes for the real batch timers. */
+function timedMapExecutor(
+    args: MapMemoriesArgs,
+    advanceClock: (elapsedMs: number) => void,
+    durationFor: (ids: number[]) => number,
+    partialFor: (ids: number[]) => number[] = () => [],
+    completedFor: (ids: number[]) => number[] = (ids) => ids,
+) {
+    const calls: Array<{ ids: number[]; sliceMs: number }> = [];
+    let sliceMs = 0;
+    let text = "";
+    const executor: HiddenCompletionExecutor = {
+        capabilities: { tools: true, harness: "pi" },
+        open: async (run) => {
+            sliceMs = run.timeoutMs;
+            return { id: `timed-map-${calls.length}` };
+        },
+        attempt: async (_handle, request) => {
+            const prompt = request.body.parts.map((part) => part.text ?? "").join("");
+            const ids = [...prompt.matchAll(/^\[(\d+)\]/gm)].map((match) => Number(match[1]));
+            calls.push({ ids, sliceMs });
+            const durationMs = durationFor(ids);
+            const timedOut = durationMs > sliceMs;
+            const committedIds = timedOut ? partialFor(ids) : completedFor(ids);
+            text = `<mappings>${committedIds.map((id) => `<memory id="${id}" independent="true"/>`).join("")}${timedOut ? "" : "</mappings>"}`;
+            let elapsedMs = Math.min(durationMs, sliceMs);
+            // Simulate the heartbeat that would renew the lease during real work.
+            while (elapsedMs > 0) {
+                const step = Math.min(60_000, elapsedMs);
+                advanceClock(step);
+                elapsedMs -= step;
+                expect(renewLease(args.db, args.holderId, args.leaseKey)).toBe(true);
+            }
+            if (timedOut) throw new Error(`prompt timed out after ${sliceMs}ms`);
+        },
+        collect: async () => ({
+            text,
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            lengthCapped: false,
+        }),
+        close: async () => {},
+    };
+    return { executor, calls };
+}
+
 describe("mapMemories disposition", () => {
+    test("a child-start failure does not count or postpone an eligible mapping retry", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:map-start-failure-retry";
+            const dir = tempProject();
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "Mapping awaits a working transport.",
+            });
+            const key = `map-memories:retry:${projectIdentity}`;
+            const prior = {
+                [memory.id]: {
+                    content: createHash("sha256")
+                        .update(`ARCHITECTURE\n${memory.content}`)
+                        .digest("hex"),
+                    failures: 3,
+                    deferUntil: Date.now() - 1,
+                },
+            };
+            setDreamState(db, key, JSON.stringify(prior));
+            const args = mapArgs(db, dir, projectIdentity);
+            args.client = {
+                session: {
+                    create: async () => {
+                        throw new Error("transport offline");
+                    },
+                },
+            } as never;
+
+            expect(await mapMemories(args)).toMatchObject({
+                complete: false,
+                failureStage: "child-start",
+            });
+            expect(JSON.parse(getDreamState(db, key) ?? "null")).toEqual(prior);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir).map(({ id }) => id)).toEqual([
+                memory.id,
+            ]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("a timeout split and its repeated omissions count only one mapper failure per memory", async () => {
+        const db = freshDb();
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        try {
+            const projectIdentity = "git:map-split-retry-count";
+            const dir = tempProject();
+            for (let index = 0; index < 6; index += 1) {
+                insertMemory(db, {
+                    projectPath: projectIdentity,
+                    category: "ARCHITECTURE",
+                    content: `Split mapping fact ${index}.`,
+                });
+            }
+            const missing = selectMapMemoryInputs(db, projectIdentity, dir)[0]!.id;
+            const args = mapArgs(db, dir, projectIdentity);
+            args.deadline = now + 7 * MAP_BATCH_FLOOR_MS;
+            const mapper = timedMapExecutor(
+                args,
+                (ms) => (now += ms),
+                (ids) => (ids.length === 5 ? args.deadline - now + 1 : 1),
+                () => [],
+                (ids) => ids.filter((id) => id !== missing),
+            );
+            args.hiddenCompletionExecutor = mapper.executor;
+
+            await mapMemories(args);
+            expect(mapper.calls[0]?.ids).toHaveLength(5);
+            expect(mapper.calls[1]?.ids).toContain(missing);
+            expect(
+                JSON.parse(getDreamState(db, `map-memories:retry:${projectIdentity}`) ?? "null"),
+            ).toMatchObject({ [missing]: { failures: 1, deferUntil: 0 } });
+            expect(mapper.calls.at(-1)?.ids).toEqual([missing]);
+        } finally {
+            clock.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
+    test("repeated mapper omissions wait seven days at most and a later mapping clears the retry", async () => {
+        const db = freshDb();
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        try {
+            const projectIdentity = "git:map-seven-day-retry";
+            const dir = tempProject();
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "A mapping that repeatedly returns no decision.",
+            });
+            const key = `map-memories:retry:${projectIdentity}`;
+            setDreamState(
+                db,
+                key,
+                JSON.stringify({
+                    [memory.id]: {
+                        content: createHash("sha256")
+                            .update(`ARCHITECTURE\n${memory.content}`)
+                            .digest("hex"),
+                        failures: 20,
+                        deferUntil: now - 1,
+                    },
+                }),
+            );
+            const args = mapArgs(db, dir, projectIdentity);
+            args.client = scriptedMapClient(() => "<mappings></mappings>").client as never;
+            await mapMemories(args);
+            const dueAt = now + 7 * 24 * 3_600_000;
+            expect(JSON.parse(getDreamState(db, key) ?? "null")).toMatchObject({
+                [memory.id]: { failures: 21, deferUntil: dueAt },
+            });
+            now = dueAt - 1;
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toEqual([]);
+            now = dueAt;
+            const next = mapArgs(db, dir, projectIdentity);
+            next.client = successfulMapClient() as never;
+            expect(await mapMemories(next)).toMatchObject({ independent: 1, complete: true });
+            expect(JSON.parse(getDreamState(db, key) ?? "null")).toEqual({});
+        } finally {
+            clock.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
     test("banks a completed batch and reports the deadline remainder", async () => {
         const db = freshDb();
         try {
@@ -168,9 +355,9 @@ describe("mapMemories disposition", () => {
 
             expect(result).toEqual({
                 mapped: 0,
-                independent: 20,
+                independent: 5,
                 batches: 1,
-                remaining: 1,
+                remaining: 16,
                 complete: false,
                 stopReason: "deadline",
             });
@@ -179,13 +366,13 @@ describe("mapMemories disposition", () => {
         }
     });
 
-    test("floors a 12-batch default-deadline backfill and banks its first completed batch", async () => {
+    test("floors a large default-deadline backfill and banks its first completed batch", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:map-floor-primary";
             const dir = tempProject();
-            // 221 memories produce 12 batches. The old even split assigned only
-            // 100 seconds (1,200,000 / 12) to each batch, below the agentic floor.
+            // Even a large backlog must retain the four-minute floor.
+            // Smaller batches change throughput, not the latency allowance.
             const defaultDeadlineMs = 20 * 60 * 1000;
             expect(Math.floor(defaultDeadlineMs / 12)).toBe(100_000);
             expect(computeMapBatchSliceMs(defaultDeadlineMs, 12)).toBe(MAP_BATCH_FLOOR_MS);
@@ -212,13 +399,13 @@ describe("mapMemories disposition", () => {
             expect(promptCalls).toBe(1);
             expect(result).toEqual({
                 mapped: 0,
-                independent: 20,
+                independent: 5,
                 batches: 1,
-                remaining: 201,
+                remaining: 216,
                 complete: false,
                 stopReason: "deadline",
             });
-            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(201);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(216);
         } finally {
             closeQuietly(db);
         }
@@ -249,24 +436,167 @@ describe("mapMemories disposition", () => {
             expect(promptCalls).toBe(1);
             expect(result).toEqual({
                 mapped: 0,
-                independent: 20,
+                independent: 5,
                 batches: 1,
-                remaining: 1,
+                remaining: 16,
                 complete: false,
                 stopReason: "deadline",
             });
-            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(1);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(16);
         } finally {
             closeQuietly(db);
         }
     });
 
-    test("two consecutive batch timeouts trip the starvation circuit breaker", async () => {
+    test("size-dependent mapper drains the backlog by splitting timed-out batches", async () => {
+        const db = freshDb();
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        const logs = spyOn(logger, "log").mockImplementation(() => {});
+        try {
+            const projectIdentity = "git:map-size-dependent-timeout";
+            const dir = tempProject();
+            const ids = Array.from(
+                { length: 26 },
+                (_, index) =>
+                    insertMemory(db, {
+                        projectPath: projectIdentity,
+                        category: "ARCHITECTURE",
+                        content: `Batch-size mapping fact ${index}.`,
+                        sourceSessionId: "ses",
+                    }).id,
+            );
+            const args = mapArgs(db, dir, projectIdentity);
+            args.deadline = now + 7 * MAP_BATCH_FLOOR_MS;
+            // Large batches exhaust their slice; small batches avoid that investigation cost.
+            const mapper = timedMapExecutor(
+                args,
+                (elapsedMs) => (now += elapsedMs),
+                (batch) => (batch.length === 5 ? 300_000 : batch.length * 1_000),
+            );
+            args.hiddenCompletionExecutor = mapper.executor;
+
+            const result = await mapMemories(args);
+
+            expect(result).toMatchObject({ independent: 26, remaining: 0, complete: true });
+            expect(result.stopReason).toBeUndefined();
+            expect(mapper.calls.map((call) => call.ids.length)).toEqual([
+                ...Array.from({ length: 5 }, () => [5, 2, 2, 1]).flat(),
+                1,
+            ]);
+            expect(mapper.calls[0]?.sliceMs).toBe(280_000);
+            expect(mapper.calls[1]?.sliceMs).toBe(MAP_BATCH_FLOOR_MS);
+            expect(now).toBeLessThanOrEqual(args.deadline);
+            expect(getUnmappedMemoryIds(db, ids)).toEqual([]);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toEqual([]);
+            const splitLogs = logs.mock.calls
+                .map(([message]) => message)
+                .filter((message) => message.includes("splitting"));
+            expect(splitLogs).toHaveLength(5);
+            expect(splitLogs[0]).toContain(ids.slice(0, 5).join(","));
+            expect(splitLogs[0]).toContain("2+2+1");
+            expect(splitLogs[0]).toContain("timeout");
+        } finally {
+            logs.mockRestore();
+            clock.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
+    test("a timed-out partial commit splits only unmapped memories", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:map-partial-timeout-split";
+            const dir = tempProject();
+            const ids = Array.from(
+                { length: 5 },
+                (_, index) =>
+                    insertMemory(db, {
+                        projectPath: projectIdentity,
+                        category: "ARCHITECTURE",
+                        content: `Partial timeout mapping fact ${index}.`,
+                        sourceSessionId: "ses",
+                    }).id,
+            );
+            const args = mapArgs(db, dir, projectIdentity);
+            const orderedIds = selectMapMemoryInputs(db, projectIdentity, dir).map(
+                (memory) => memory.id,
+            );
+            const mapper = timedMapExecutor(
+                args,
+                () => {},
+                (batch) => (batch.length === 5 ? 1_000_000 : 1_000),
+                (batch) => batch.slice(0, 2),
+            );
+            args.hiddenCompletionExecutor = mapper.executor;
+
+            const result = await mapMemories(args);
+
+            expect(mapper.calls.map((call) => call.ids)).toEqual([
+                orderedIds,
+                orderedIds.slice(2, 4),
+                orderedIds.slice(4),
+            ]);
+            expect(result).toMatchObject({ independent: 5, remaining: 0, complete: true });
+            expect(getMemoryVerifications(db, ids).size).toBe(5);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("timeout splitting stops before a child cannot fit its floor in the task deadline", async () => {
+        const db = freshDb();
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        try {
+            const projectIdentity = "git:map-split-deadline";
+            const dir = tempProject();
+            for (let index = 0; index < 11; index += 1) {
+                insertMemory(db, {
+                    projectPath: projectIdentity,
+                    category: "ARCHITECTURE",
+                    content: `Split deadline mapping fact ${index}.`,
+                    sourceSessionId: "ses",
+                });
+            }
+            const args = mapArgs(db, dir, projectIdentity);
+            const ids = selectMapMemoryInputs(db, projectIdentity, dir).map((memory) => memory.id);
+            args.deadline = now + 2 * MAP_BATCH_FLOOR_MS;
+            const mapper = timedMapExecutor(
+                args,
+                (elapsedMs) => (now += elapsedMs),
+                (batch) => (batch.length > 2 ? 1_000_000 : 60_000),
+            );
+            args.hiddenCompletionExecutor = mapper.executor;
+
+            const result = await mapMemories(args);
+
+            expect(mapper.calls.map((call) => call.ids.length)).toEqual([5, 2]);
+            expect(mapper.calls.map((call) => call.sliceMs)).toEqual([
+                MAP_BATCH_FLOOR_MS,
+                MAP_BATCH_FLOOR_MS,
+            ]);
+            expect(result).toMatchObject({
+                independent: 2,
+                remaining: 9,
+                complete: false,
+                stopReason: "deadline",
+            });
+            expect(now).toBe(args.deadline - 180_000);
+            expect(getUnmappedMemoryIds(db, ids)).toHaveLength(9);
+        } finally {
+            clock.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
+    test("two consecutive singleton timeouts stop the run without deferring the memories", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:map-timeout-breaker";
             const dir = tempProject();
-            // Three batches prove the third is left unattempted by the two-timeout breaker.
+            // Multi-memory batches split; two consecutive singleton timeouts with
+            // no committed mappings stop the remaining work.
             for (let index = 0; index < 61; index += 1) {
                 insertMemory(db, {
                     projectPath: projectIdentity,
@@ -276,6 +606,9 @@ describe("mapMemories disposition", () => {
                 });
             }
             const args = mapArgs(db, dir, projectIdentity);
+            const initialIds = selectMapMemoryInputs(db, projectIdentity, dir).map(
+                (memory) => memory.id,
+            );
             let promptCalls = 0;
             args.client = timeoutMapClient(() => {
                 promptCalls += 1;
@@ -283,7 +616,7 @@ describe("mapMemories disposition", () => {
 
             const result = await mapMemories(args);
 
-            expect(promptCalls).toBe(2);
+            expect(promptCalls).toBe(4); // 5 -> 2 -> 1, 1; no unbounded singleton retry.
             expect(result).toEqual({
                 mapped: 0,
                 independent: 0,
@@ -291,13 +624,20 @@ describe("mapMemories disposition", () => {
                 remaining: 61,
                 complete: false,
                 stopReason: "timeout-circuit-breaker",
+                failure: expect.any(Error),
+                failureStage: "prompt",
             });
+            const selectable = selectMapMemoryInputs(db, projectIdentity, dir).map(
+                (memory) => memory.id,
+            );
+            expect(selectable).toEqual(initialIds);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir, true)).toHaveLength(61);
         } finally {
             closeQuietly(db);
         }
     });
 
-    test("two consecutive host request timeouts also trip the starvation circuit breaker", async () => {
+    test("two consecutive singleton host request timeouts also trip the starvation circuit breaker", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:map-host-timeout-breaker";
@@ -323,7 +663,7 @@ describe("mapMemories disposition", () => {
 
             const result = await mapMemories(args);
 
-            expect(promptCalls).toBe(2);
+            expect(promptCalls).toBe(4);
             expect(result.stopReason).toBe("timeout-circuit-breaker");
             expect(result.complete).toBe(false);
         } finally {
@@ -407,8 +747,8 @@ describe("mapMemories disposition", () => {
             }) as never;
 
             const first = await mapMemories(args);
-            expect(first).toMatchObject({ independent: 20, batches: 1, remaining: 21 });
-            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(21);
+            expect(first).toMatchObject({ independent: 5, batches: 1, remaining: 36 });
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(36);
 
             args.deadline = Date.now() + 2 * MAP_BATCH_FLOOR_MS;
             args.client = successfulMapClient() as never;
@@ -416,8 +756,8 @@ describe("mapMemories disposition", () => {
 
             expect(second).toEqual({
                 mapped: 0,
-                independent: 21,
-                batches: 2,
+                independent: 36,
+                batches: 8,
                 remaining: 0,
                 complete: true,
             });
@@ -427,13 +767,13 @@ describe("mapMemories disposition", () => {
         }
     });
 
-    test("commits a 19/20 closed subset and retries only its omitted id", async () => {
+    test("commits a 4/5 closed subset and retries only its omitted id", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:map-omission-retry";
             const dir = tempProject();
             const memoryIds: number[] = [];
-            for (let index = 0; index < 20; index += 1) {
+            for (let index = 0; index < 5; index += 1) {
                 memoryIds.push(
                     insertMemory(db, {
                         projectPath: projectIdentity,
@@ -451,7 +791,7 @@ describe("mapMemories disposition", () => {
                     // truncated, so its returned mappings can commit immediately. Only
                     // its one absent id is present in the retry prompt.
                     expect(ids).toHaveLength(1);
-                    expect(getMemoryVerifications(db, memoryIds).size).toBe(19);
+                    expect(getMemoryVerifications(db, memoryIds).size).toBe(4);
                     expect(getMemoryVerifications(db, ids).has(ids[0] as number)).toBe(false);
                 }
                 const returnedIds = call === 1 ? ids.slice(0, -1) : ids;
@@ -467,15 +807,15 @@ describe("mapMemories disposition", () => {
             const initialPrompt = promptIds[0];
             const retryPrompt = promptIds[1];
             if (!initialPrompt || !retryPrompt) throw new Error("missing prompt fixture");
-            expect(initialPrompt).toHaveLength(20);
+            expect(initialPrompt).toHaveLength(5);
             expect([...initialPrompt].sort((a, b) => a - b)).toEqual(
                 [...memoryIds].sort((a, b) => a - b),
             );
             expect(retryPrompt).toEqual([initialPrompt[initialPrompt.length - 1]]);
-            expect(progress).toEqual([19, 20]);
+            expect(progress).toEqual([4, 5]);
             expect(result).toEqual({
                 mapped: 0,
-                independent: 20,
+                independent: 5,
                 batches: 2,
                 remaining: 0,
                 complete: true,
@@ -485,7 +825,7 @@ describe("mapMemories disposition", () => {
         }
     });
 
-    test("leaves an id omitted again by its targeted retry for the next run", async () => {
+    test("retries only the omitted id and lets a later run resume it after one counted miss", async () => {
         const db = freshDb();
         try {
             const projectIdentity = "git:map-omission-resume";
@@ -516,9 +856,7 @@ describe("mapMemories disposition", () => {
             if (!initialPrompt || !retryPrompt) throw new Error("missing prompt fixture");
             expect(initialPrompt).toHaveLength(2);
             expect([...initialPrompt].sort((a, b) => a - b)).toEqual([first.id, second.id]);
-            // Mapping prioritizes by the memory query's recency ordering. The retry
-            // contract is that the unreturned id, rather than a fixed prompt position,
-            // is the one left for the next run.
+            // Only the unreturned id is retried. Two omissions in one run count as one miss.
             expect(retryPrompt).toEqual([second.id]);
             expect(firstResult).toEqual({
                 mapped: 0,
@@ -530,6 +868,13 @@ describe("mapMemories disposition", () => {
             expect(
                 selectMapMemoryInputs(db, projectIdentity, dir).map((memory) => memory.id),
             ).toEqual([second.id]);
+            expect(
+                selectMapMemoryInputs(db, projectIdentity, dir, true).map((memory) => memory.id),
+            ).toEqual([second.id]);
+            const key = `map-memories:retry:${projectIdentity}`;
+            expect(JSON.parse(getDreamState(db, key) ?? "null")).toMatchObject({
+                [second.id]: { failures: 1, deferUntil: 0 },
+            });
 
             const resumed = mapArgs(db, dir, projectIdentity);
             const complete = scriptedMapClient(
@@ -548,6 +893,7 @@ describe("mapMemories disposition", () => {
                 remaining: 0,
                 complete: true,
             });
+            expect(JSON.parse(getDreamState(db, key) ?? "null")).toEqual({});
         } finally {
             closeQuietly(db);
         }
@@ -561,8 +907,16 @@ describe("mapMemories disposition", () => {
             // The host rejects both in-repo untracked paths and paths outside the
             // repository. The mixed manifest proves the fallback is all-rejected,
             // not a special case for only one rejection reason.
-            execFileSync("git", ["init", "-q"], { windowsHide: true, cwd: dir });
-            execFileSync("git", ["add", "src/fact.ts"], { windowsHide: true, cwd: dir });
+            execFileSync("git", ["init", "-q"], {
+                windowsHide: true,
+                cwd: dir,
+                env: isolatedTestGitEnv(),
+            });
+            execFileSync("git", ["add", "src/fact.ts"], {
+                windowsHide: true,
+                cwd: dir,
+                env: isolatedTestGitEnv(),
+            });
             writeFileSync(
                 path.join(dir, "src", "untracked.ts"),
                 "export const draft = true;",
@@ -669,6 +1023,80 @@ describe("mapMemories disposition", () => {
 });
 
 describe("mapMemories retry-time validation", () => {
+    test.each([
+        "client",
+        "pi",
+    ] as const)("a closed empty manifest completes on the primary model and backs off uncertain ids (%s)", async (harness) => {
+        const db = freshDb();
+        try {
+            const projectIdentity = `git:map-empty-${harness}`;
+            const dir = tempProject();
+            const memoryIds = Array.from(
+                { length: 5 },
+                (_, index) =>
+                    insertMemory(db, {
+                        projectPath: projectIdentity,
+                        category: "ARCHITECTURE",
+                        content: `Uncertain fact ${index}.`,
+                        sourceSessionId: "ses",
+                    }).id,
+            );
+            const args = mapArgs(db, dir, projectIdentity);
+            const primary = { providerID: "anthropic", modelID: "claude-sonnet-4-6" };
+            args.model = "anthropic/claude-sonnet-4-6";
+            args.fallbackModels = ["openai/gpt-5"];
+            const manifest = "<mappings>\n</mappings>";
+            const scripted = scriptedMapClient(() => manifest);
+            const hiddenModels: unknown[] = [];
+            if (harness === "client") {
+                args.client = scripted.client as never;
+            } else {
+                args.hiddenCompletionExecutor = {
+                    capabilities: { tools: true, harness: "pi" },
+                    open: async () => ({ id: "empty-map-child" }),
+                    attempt: async (_handle, request) => {
+                        hiddenModels.push(request.body.model);
+                    },
+                    collect: async () => ({
+                        text: manifest,
+                        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                        lengthCapped: false,
+                    }),
+                    close: async () => {},
+                };
+            }
+
+            const result = await mapMemories(args);
+
+            // Omission handling retries once on the primary, not the fallback model.
+            expect(harness === "client" ? scripted.promptModels() : hiddenModels).toEqual([
+                primary,
+                primary,
+            ]);
+            expect(result).toEqual({
+                mapped: 0,
+                independent: 0,
+                batches: 0,
+                remaining: 5,
+                complete: false,
+            });
+            expect(
+                getSubagentInvocations(db, "ses-parent").map((invocation) => invocation.status),
+            ).toEqual(["completed", "completed"]);
+            expect(getMemoryVerifications(db, memoryIds).size).toBe(0);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toHaveLength(5);
+            await mapMemories(args);
+            expect(selectMapMemoryInputs(db, projectIdentity, dir)).toEqual([]);
+            expect(
+                selectMapMemoryInputs(db, projectIdentity, dir, true)
+                    .map((memory) => memory.id)
+                    .sort((a, b) => a - b),
+            ).toEqual(memoryIds);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     test("wrong-but-rooted empty parse fires the fallback model", async () => {
         const db = freshDb();
         try {
@@ -1177,8 +1605,16 @@ describe("map-memories module applier", () => {
         try {
             const projectIdentity = "git:module-map-fallback";
             const dir = tempProject();
-            execFileSync("git", ["init", "-q"], { windowsHide: true, cwd: dir });
-            execFileSync("git", ["add", "src/fact.ts"], { windowsHide: true, cwd: dir });
+            execFileSync("git", ["init", "-q"], {
+                windowsHide: true,
+                cwd: dir,
+                env: isolatedTestGitEnv(),
+            });
+            execFileSync("git", ["add", "src/fact.ts"], {
+                windowsHide: true,
+                cwd: dir,
+                env: isolatedTestGitEnv(),
+            });
             writeFileSync(
                 path.join(dir, "src", "untracked.ts"),
                 "export const draft = true;",
@@ -1398,6 +1834,141 @@ test("a budget-finalized mapping manifest banks its closed subset", async () => 
     }
 });
 
+test("a wrong-root finalize refuses fallback without claiming a retry and preserves earlier mappings", async () => {
+    const db = freshDb();
+    const log = spyOn(logger, "log").mockImplementation(() => {});
+    try {
+        const projectIdentity = "git:wrong-root-budget-map";
+        const dir = tempProject();
+        for (let index = 0; index < 15; index++)
+            insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: `Mapping fact ${index}.`,
+            });
+        const inputs = selectMapMemoryInputs(db, projectIdentity, dir);
+        const messages: unknown[] = [];
+        const models: unknown[] = [];
+        const states: Array<{ spent: number; finalizeFired: boolean }> = [];
+        let children = 0;
+        let sends = 0;
+        let aborted = false;
+        let batchIds: number[] = [];
+        const args = mapArgs(db, dir, projectIdentity);
+        args.tokenBudget = 2_500_000;
+        args.model = "nvidia/nemotron";
+        args.fallbackModels = ["other/fallback"];
+        args.onBudgetUpdate = (state) => states.push(state);
+        args.client = {
+            session: {
+                create: async () => {
+                    children++;
+                    sends = 0;
+                    aborted = false;
+                    messages.length = 0;
+                    return { data: { id: `map-budget-child-${children}` } };
+                },
+                messages: async () => ({ data: [...messages] }),
+                abort: async () => {
+                    aborted = true;
+                    return { data: true };
+                },
+                status: async () => {
+                    if (sends === 1 && !aborted) {
+                        if (messages.length === 1)
+                            messages.push({
+                                info: {
+                                    id: "step",
+                                    role: "assistant",
+                                    finish: "tool-calls",
+                                    tokens: { input: children === 1 ? 2_035_462 : 2_055_519 },
+                                    time: { completed: 1 },
+                                },
+                                parts: [{ type: "tool" }],
+                            });
+                        return { data: { [`map-budget-child-${children}`]: { type: "busy" } } };
+                    }
+                    if (sends === 2 && messages.length === 3) {
+                        const root = children === 1 ? "mappings" : "branch";
+                        messages.push({
+                            info: {
+                                id: "final",
+                                role: "assistant",
+                                finish: "stop",
+                                tokens: { input: children === 1 ? 100_000 : 110_593 },
+                                time: { completed: 2 },
+                            },
+                            parts: [
+                                {
+                                    type: "text",
+                                    text: `<${root}>${batchIds.map((id) => `<memory id="${id}" files="src/fact.ts"/>`).join("")}</${root}>`,
+                                },
+                            ],
+                        });
+                    }
+                    return { data: {} };
+                },
+                promptAsync: async (request: {
+                    body: { model: unknown; parts: Array<{ text: string }> };
+                }) => {
+                    sends++;
+                    models.push(request.body.model);
+                    const text = request.body.parts[0]?.text ?? "";
+                    if (sends === 1)
+                        batchIds = [...text.matchAll(/^\[(\d+)\]/gm)].map((match) =>
+                            Number(match[1]),
+                        );
+                    else expect(text).toBe(TOKEN_BUDGET_FINALIZE_MESSAGE);
+                    messages.push({
+                        info: { id: `user-${sends}`, role: "user" },
+                        parts: request.body.parts,
+                    });
+                    return { data: undefined };
+                },
+                delete: async () => ({}),
+            },
+        } as never;
+
+        let failure: unknown;
+        try {
+            await mapMemories(args);
+        } catch (error) {
+            failure = error;
+        }
+        expect(failure).toBeInstanceOf(DreamTokenBudgetExceeded);
+        expect(failure).toMatchObject({ sessionId: "map-budget-child-2", spent: 2_166_112 });
+        expect(states.at(-1)).toMatchObject({
+            spent: 2_166_112,
+            finalizeFired: true,
+            hardStopped: false,
+        });
+        // Finalization closes the child to retries even below the numeric hard cap.
+        expect(children).toBe(2);
+        expect(models).toEqual(Array(4).fill({ providerID: "nvidia", modelID: "nemotron" }));
+        const logs = log.mock.calls.map(([message]) => message);
+        expect(logs).toContain(
+            "[dreamer:map-memories] primary (nvidia/nemotron) failed validation/prompt: root <branch> unrecognized; expected <mappings> with <memory> entries; 1 fallback(s) configured, subject to remaining budget",
+        );
+        expect(logs.some((message) => message.includes("trying 1 fallback(s)"))).toBe(false);
+        expect(logs).toContain(
+            "[dreamer] map-memories: accepted partial manifest after token budget: 0/5",
+        );
+        const verifications = getMemoryVerifications(
+            db,
+            inputs.map((memory) => memory.id),
+        );
+        for (const memory of inputs.slice(0, 5))
+            expect(verifications.get(memory.id)?.files).toEqual(["src/fact.ts"]);
+        for (const memory of inputs.slice(5)) expect(verifications.has(memory.id)).toBe(false);
+        expect(selectMapMemoryInputs(db, projectIdentity, dir).map((memory) => memory.id)).toEqual(
+            inputs.slice(5).map((memory) => memory.id),
+        );
+    } finally {
+        log.mockRestore();
+        closeQuietly(db);
+    }
+}, 15_000);
+
 test("non-budget mapping rejects a 10/52 manifest without writes", async () => {
     const db = freshDb();
     try {
@@ -1425,4 +1996,105 @@ test("non-budget mapping rejects a 10/52 manifest without writes", async () => {
     } finally {
         closeQuietly(db);
     }
+});
+
+describe("map-memories whitespace-only output (regression: whitespace must not defeat validation)", () => {
+    const VALID = `<mappings><memory id="1" independent="true"/><memory id="2" files="src/fact.ts"/></mappings>`;
+    const IDS = new Set([1, 2]);
+    const wsMsg = {
+        info: { role: "assistant" },
+        parts: [{ type: "text", text: "\n\n\n\n\n\n\n" }],
+    };
+    const manifestMsg = { info: { role: "assistant" }, parts: [{ type: "text", text: VALID }] };
+    const toolMsg = {
+        info: { role: "assistant" },
+        parts: [{ type: "tool", tool: "grep", state: { status: "completed", input: {} } }],
+    };
+    const ids = (parsed: { id: number }[]) => parsed.map((entry) => entry.id);
+
+    // Hidden completion path: final documents stand alone; fragments use the transcript.
+    test("falls back to completion.text when messages are whitespace-only (the fix)", () => {
+        expect(ids(parseMapMemoriesCompletion(VALID, { messages: [wsMsg] }, IDS))).toEqual([1, 2]);
+    });
+    test("falls back to completion.text when messages are empty", () => {
+        expect(ids(parseMapMemoriesCompletion(VALID, { messages: [] }, IDS))).toEqual([1, 2]);
+    });
+    test("falls back to completion.text for tool-loop messages that carry no text part", () => {
+        expect(ids(parseMapMemoriesCompletion(VALID, { messages: [toolMsg] }, IDS))).toEqual([
+            1, 2,
+        ]);
+    });
+    test("a complete final manifest wins over stale nonempty transcript text", () => {
+        const stale = {
+            info: { role: "assistant" },
+            parts: [
+                { type: "text", text: '<mappings><memory id="99" independent="true"/></mappings>' },
+            ],
+        };
+        expect(ids(parseMapMemoriesCompletion(VALID, { messages: [stale] }, IDS))).toEqual([1, 2]);
+    });
+    test("an incomplete replacement is not rescued by an earlier complete manifest", () => {
+        expect(() =>
+            parseMapMemoriesCompletion("<mappings>", { messages: [manifestMsg] }, IDS),
+        ).toThrow("missing closing root tag");
+    });
+    test("prefers a real manifest carried by messages over completion.text (priority preserved)", () => {
+        const fromMessages = `<mappings><memory id="3" independent="true"/></mappings>`;
+        const parsed = parseMapMemoriesCompletion(
+            "ignored-text",
+            {
+                messages: [
+                    { info: { role: "assistant" }, parts: [{ type: "text", text: fromMessages }] },
+                ],
+            },
+            new Set([3]),
+        );
+        expect(ids(parsed)).toEqual([3]);
+    });
+    test("still rejects when neither messages nor completion.text carry a manifest", () => {
+        expect(() => parseMapMemoriesCompletion("", { messages: [wsMsg] }, IDS)).toThrow();
+    });
+
+    // Client path (validateOutput: assistantText(messages), no completion.text fallback).
+    test("rejects whitespace-only output as 'no output' rather than 'missing complete root' (the fix)", () => {
+        expect(() => validateClientMapMemories([wsMsg], IDS)).toThrow(
+            "map-memories returned no output",
+        );
+    });
+    test("rejects empty output as 'no output'", () => {
+        expect(() => validateClientMapMemories([], IDS)).toThrow("map-memories returned no output");
+    });
+    test("rejects tool-only output as 'no output' (client path has no fallback)", () => {
+        expect(() => validateClientMapMemories([toolMsg], IDS)).toThrow(
+            "map-memories returned no output",
+        );
+    });
+    test("accepts a valid manifest from messages", () => {
+        expect(ids(validateClientMapMemories([manifestMsg], IDS))).toEqual([1, 2]);
+    });
+    test("falls back to completion.text when completion carries no messages field (undefined, not [])", () => {
+        expect(ids(parseMapMemoriesCompletion(VALID, {}, IDS))).toEqual([1, 2]);
+    });
+    test("concatenates multiple text parts and still validates the manifest (un-trimmed join preserved)", () => {
+        const mixed = {
+            info: { role: "assistant" },
+            parts: [
+                { type: "text", text: "\n\n" },
+                { type: "text", text: VALID },
+            ],
+        };
+        expect(ids(parseMapMemoriesCompletion("ignored", { messages: [mixed] }, IDS))).toEqual([
+            1, 2,
+        ]);
+    });
+    test("client path rejects length-capped output before parsing (preserved guard)", () => {
+        const capped = {
+            info: { role: "assistant" },
+            parts: [{ type: "text", text: VALID }],
+            lengthCapped: true,
+        };
+        expect(() => validateClientMapMemories([capped], IDS)).toThrow(
+            "map-memories returned length-capped output",
+        );
+    });
 });

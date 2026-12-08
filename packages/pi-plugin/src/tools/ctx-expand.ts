@@ -35,6 +35,10 @@ import {
 	renderMessageByOrdinal,
 	renderVerboseRange,
 } from "@magic-context/core/tools/ctx-expand/render";
+import {
+	renderSearchArchive,
+	unresolvedLiveTailRefusal,
+} from "@magic-context/core/tools/ctx-expand/search-archive";
 import { unwrapImitatedReducedArgs } from "@magic-context/core/tools/unwrap-imitated-reduced-args";
 import { type Static, Type } from "typebox";
 import {
@@ -42,7 +46,12 @@ import {
 	piRawOrdinalOffsetSource,
 	resolvePiOrdinalAlignmentForContext,
 } from "../pi-ordinal-alignment";
-import { readPiSessionMessages } from "../read-session-pi";
+import {
+	convertEntriesToRawMessagePage,
+	isUnreachablePiOrdinalSlot,
+	readPiSessionMessages,
+} from "../read-session-pi";
+import { piRecoveryAttachments } from "./expand-attachments";
 
 const ParamsSchema = Type.Object(
 	{
@@ -144,6 +153,8 @@ export function createCtxExpandTool(
 					});
 
 			try {
+				const branch = ctx.sessionManager.getBranch();
+				const attachments = piRecoveryAttachments(branch);
 				const mode = resolveCtxExpandMode(params, "positive");
 				if (mode.kind === "error") {
 					return err(mode.message);
@@ -151,17 +162,28 @@ export function createCtxExpandTool(
 				// Tags resolve through message ids, not stored ordinals, so they
 				// expand whatever the alignment below says.
 				if (mode.kind === "tag") {
-					return ok(renderItemByTag(deps.db, sessionId, mode.tag, "text"));
+					return ok(
+						renderItemByTag(deps.db, sessionId, mode.tag, "text", attachments),
+					);
 				}
-				// Message and range ordinals are stored coordinates. When they cannot
-				// be placed on this branch, any branch message shown under them
-				// would be a different message, so expansion is refused.
+				// Stored ordinals must be aligned before reading branch messages, or
+				// the same number could show a different message. Archived text keeps
+				// its stored coordinates and can be recovered without branch alignment.
 				const alignment = resolvePiOrdinalAlignmentForContext(
 					deps.db,
 					sessionId,
 					ctx,
 				);
 				if (isPiOrdinalAlignmentUnanchored(alignment)) {
+					const archived = renderSearchArchive(
+						deps.db,
+						sessionId,
+						mode.kind === "message" ? mode.message : mode.start,
+						mode.kind === "message" ? mode.message : mode.end,
+						CTX_EXPAND_TOKEN_BUDGET,
+						true,
+					);
+					if (archived) return ok(archived);
 					return err(
 						"This session's history numbering can't be verified right now, so message ordinals can't be expanded. Tags (ctx_expand tag=N) still work.",
 					);
@@ -171,31 +193,72 @@ export function createCtxExpandTool(
 				const lostThrough = alignment.offset;
 				const firstAvailable = lostThrough + 1;
 				if (mode.kind === "message") {
+					const archived = renderSearchArchive(
+						deps.db,
+						sessionId,
+						mode.message,
+						mode.message,
+						CTX_EXPAND_TOKEN_BUDGET,
+					);
+					if (archived) return ok(archived);
 					if (mode.message <= lostThrough) {
 						return ok(
 							`No message at ordinal ${mode.message}: it is no longer in this session's history, which now starts at message ${firstAvailable}.`,
 						);
 					}
-					return ok(renderMessageByOrdinal(sessionId, mode.message));
+					return ok(
+						renderMessageByOrdinal(sessionId, mode.message, attachments),
+					);
 				}
 				const { end, verbose } = mode;
 				const requestedStart = mode.start;
 
-				// Clamp to the last compartment boundary (parity with OpenCode +
-				// ctx_search): messages after it are the live tail already visible
-				// to the agent, so re-expanding them wastes output tokens. -1 = no
-				// compartments yet → nothing compacted, so don't clamp.
+				// Keep the historical clamp for ranges starting in summarized history.
+				// With no summary, keep reading the requested range as before.
 				const lastCompartmentEnd = getLastCompartmentEndMessage(
 					deps.db,
 					sessionId,
 				);
-				if (lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd) {
-					return ok(
-						`Range ${requestedStart}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
-					);
-				}
+				const refusal = unresolvedLiveTailRefusal(
+					deps.db,
+					sessionId,
+					requestedStart,
+					end,
+					lastCompartmentEnd,
+				);
+				if (refusal) return ok(refusal);
+				const liveTailAfter =
+					lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd
+						? lastCompartmentEnd
+						: undefined;
 				const effectiveEnd =
-					lastCompartmentEnd >= 0 ? Math.min(end, lastCompartmentEnd) : end;
+					lastCompartmentEnd >= requestedStart
+						? Math.min(end, lastCompartmentEnd)
+						: end;
+				const archived = renderSearchArchive(
+					deps.db,
+					sessionId,
+					requestedStart,
+					effectiveEnd,
+					CTX_EXPAND_TOKEN_BUDGET,
+					false,
+					liveTailAfter === undefined
+						? undefined
+						: () =>
+								new Map(
+									convertEntriesToRawMessagePage(
+										branch,
+										requestedStart - 1,
+										effectiveEnd - requestedStart + 1,
+										effectiveEnd,
+										alignment.offset,
+									)
+										.filter((row) => !isUnreachablePiOrdinalSlot(row))
+										.map(({ id, ordinal }) => [id, ordinal]),
+								),
+					liveTailAfter,
+				);
+				if (archived) return ok(archived);
 				if (effectiveEnd <= lostThrough) {
 					return ok(
 						`No messages found in range ${requestedStart}-${effectiveEnd}: those messages are no longer in this session's history, which now starts at message ${firstAvailable}.`,
@@ -215,6 +278,7 @@ export function createCtxExpandTool(
 						effectiveEnd,
 						CTX_EXPAND_TOKEN_BUDGET,
 						deps.expandTools,
+						attachments,
 					);
 					if (!v.text) {
 						return ok(

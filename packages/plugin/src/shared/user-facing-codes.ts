@@ -14,11 +14,22 @@ export const USER_FACING_FAILURES = {
             "History compression is paused because this session's saved summaries no longer line up with its messages.",
         action: "Run /ctx-recomp to rebuild them.",
     },
+    fork_history_gap: {
+        code: "MC-H09",
+        sentence: "This fork's saved history has a gap.",
+        action: "Run /ctx-recomp to rebuild its history.",
+    },
     history_boundary_unresolved: {
         code: "MC-H04",
         sentence:
-            "This request was not sent: the message that marks where this session's history summary ends is missing from the OpenCode store, and without it the request is larger than the model's context window.",
-        action: "Run /ctx-recomp to rebuild the history summary.",
+            "This request was not sent: it is larger than the model's context window, and Magic Context could not cut the already-summarized history out of it.",
+        action: "Run /ctx-flush to compress the history now, then send your message again.",
+    },
+    history_boundary_recovering: {
+        code: "MC-H08",
+        sentence:
+            "This request was not sent: it is larger than the model's context window, and Magic Context could not cut the already-summarized history out of it.",
+        action: "Send your message again: Magic Context will first summarize more of the history and drop old tool output to make it fit.",
     },
     history_over_window_unmanaged: {
         code: "MC-H06",
@@ -288,10 +299,13 @@ export type UserFacingTextStyle = "markdown" | "plain";
 export function renderUserFacingFailure(
     key: UserFacingFailureKey,
     style: UserFacingTextStyle = "markdown",
+    overrides?: { sentence?: string; action?: string },
 ): string {
     const failure = USER_FACING_FAILURES[key];
-    const action = style === "plain" ? failure.action.replaceAll("`", "") : failure.action;
-    return `${failure.sentence} ${action} (${failure.code})`;
+    const sentence = overrides?.sentence ?? failure.sentence;
+    const action = overrides?.action ?? failure.action;
+    const styledAction = style === "plain" ? action.replaceAll("`", "") : action;
+    return `${sentence}${styledAction ? ` ${styledAction}` : ""} (${failure.code})`;
 }
 
 export function userFacingFailureCode(key: UserFacingFailureKey): string {

@@ -2,25 +2,30 @@
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
+    chmodSync,
     existsSync,
     mkdirSync,
     readdirSync,
     readFileSync,
+    realpathSync,
     rmSync,
     statSync,
+    symlinkSync,
     utimesSync,
     writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import * as logger from "../../shared/logger";
 import {
     __resetRpcIdentityTestHooks,
     __setRpcIdentityTestHooks,
     type AsyncProcessInspection,
     inspectWindowsProcessesSync,
 } from "../../shared/rpc-utils";
-import { Database } from "../../shared/sqlite";
+import { Database, hasSqliteTurnDeadlineRouting } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
     __resetStoragePrivatePermissionEnforcementForTests,
@@ -232,6 +237,211 @@ describe("upstream migration version lane", () => {
 });
 
 describe("explicit shared storage resolution", () => {
+    for (const asynchronous of [false, true]) {
+        it.skipIf(process.platform === "win32")(
+            `opens a store whose storage folder is a symbolic link on the first ${asynchronous ? "async" : "sync"} open`,
+            async () => {
+                // A linked storage folder can put the store on another disk.
+                const open = asynchronous ? openDatabaseAsync : openDatabase;
+                const root = makeTempDir("storage-db-linked-root-");
+                const target = join(root, "target");
+                const alias = join(root, "alias");
+                mkdirSync(target, { mode: 0o700 });
+                symlinkSync(target, alias);
+                const db = await open(join(alias, "context.db"));
+                try {
+                    expect(db).not.toBeNull();
+                    expect(readdirSync(target)).toContain("context.db");
+                } finally {
+                    await closeDatabase();
+                }
+            },
+        );
+
+        for (const [kind, code] of [
+            ["dangling", "ENOENT"],
+            ["file", "EEXIST"],
+            ["loop", "ELOOP"],
+        ]) {
+            it.skipIf(process.platform === "win32")(
+                `keeps the ${asynchronous ? "async" : "sync"} open error for a ${kind} root link and logs one permission failure`,
+                async () => {
+                    const open = asynchronous ? openDatabaseAsync : openDatabase;
+                    const root = realpathSync(makeTempDir("storage-db-bad-root-link-"));
+                    const alias = join(root, "alias");
+                    const target = kind === "loop" ? alias : join(root, "target");
+                    if (kind === "file") writeFileSync(target, "not a directory");
+                    symlinkSync(target, alias);
+                    const log = spyOn(logger, "log");
+                    try {
+                        await expect(
+                            Promise.resolve().then(() => open(join(alias, "context.db"))),
+                        ).rejects.toThrow(
+                            "storage unavailable: EEXIST: file already exists, mkdir",
+                        );
+                        const permissionLines = log.mock.calls
+                            .map(([line]) => line)
+                            .filter((line) => line.includes("storage permission tightening"));
+                        expect(permissionLines).toHaveLength(1);
+                        expect(permissionLines[0]).toContain("failures=1");
+                        expect(permissionLines[0]).toContain(alias);
+                        expect(permissionLines[0]).toContain(
+                            kind === "file" ? "not a directory" : code,
+                        );
+                    } finally {
+                        log.mockRestore();
+                    }
+                },
+            );
+        }
+
+        it.skipIf(process.platform === "win32")(
+            `does not log a linked-root permission failure when the ${asynchronous ? "async" : "sync"} open has enforcement off`,
+            async () => {
+                const open = asynchronous ? openDatabaseAsync : openDatabase;
+                const root = realpathSync(makeTempDir("storage-db-broken-link-off-"));
+                const alias = join(root, "alias");
+                symlinkSync(join(root, "missing"), alias);
+                setStoragePrivatePermissionEnforcement(false);
+                const log = spyOn(logger, "log");
+                try {
+                    await expect(
+                        Promise.resolve().then(() => open(join(alias, "context.db"))),
+                    ).rejects.toThrow("storage unavailable: EEXIST: file already exists, mkdir");
+                    expect(log.mock.calls.map(([line]) => line).join("\n")).not.toContain(
+                        "storage permission tightening",
+                    );
+                } finally {
+                    log.mockRestore();
+                }
+            },
+        );
+
+        it(`selects native turn routing before the first ${asynchronous ? "async" : "sync"} open`, async () => {
+            const open = asynchronous ? openDatabaseAsync : openDatabase;
+            const dbPath = join(makeTempDir("storage-db-turn-routing-"), "context.db");
+            const db = await open({ dbPath, nativeTurnDeadlines: true });
+            expect(db).not.toBeNull();
+            expect(hasSqliteTurnDeadlineRouting(db!)).toBe(true);
+            expect(await open({ dbPath })).toBe(db);
+            await closeDatabase();
+
+            const ordinaryPath = join(makeTempDir("storage-db-ordinary-routing-"), "context.db");
+            const ordinary = await open({ dbPath: ordinaryPath });
+            expect(ordinary).not.toBeNull();
+            expect(hasSqliteTurnDeadlineRouting(ordinary!)).toBe(false);
+            expect(await open({ dbPath: ordinaryPath, nativeTurnDeadlines: true })).toBeNull();
+            await closeDatabase();
+        });
+    }
+
+    it.skipIf(process.platform === "win32")(
+        "logs the root link and its target once per open",
+        () => {
+            const root = realpathSync(makeTempDir("storage-db-linked-root-log-"));
+            const target = join(root, "target");
+            const alias = join(root, "alias");
+            mkdirSync(target);
+            symlinkSync(target, alias);
+            const log = spyOn(logger, "log");
+            try {
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                const linkLines = log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("resolved storage root link"));
+                expect(linkLines).toHaveLength(1);
+                expect(linkLines[0]).toContain(`${alias} -> ${target}`);
+            } finally {
+                log.mockRestore();
+            }
+        },
+    );
+
+    it.skipIf(process.platform === "win32")(
+        "tightens an empty linked target and checks it again after creating the store",
+        () => {
+            const root = realpathSync(makeTempDir("storage-db-empty-linked-"));
+            const target = join(root, "target");
+            const alias = join(root, "alias");
+            const database = join(target, "context.db");
+            mkdirSync(target);
+            chmodSync(target, 0o755);
+            symlinkSync(target, alias);
+            const realReaddir = fs.readdirSync;
+            const observations = new Set<boolean>();
+            const readdir = spyOn(fs, "readdirSync").mockImplementation((...args) => {
+                if (args[0] === target) observations.add(existsSync(database));
+                return realReaddir(...args);
+            });
+            try {
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+            } finally {
+                readdir.mockRestore();
+            }
+            expect(observations).toEqual(new Set([false, true]));
+            expect(statSync(target).mode & 0o777).toBe(0o700);
+            expect(statSync(database).mode & 0o777).toBe(0o600);
+            expect(existsSync(join(target, ".storage-permissions-v1"))).toBe(true);
+        },
+    );
+
+    it.skipIf(process.platform === "win32")(
+        "leaves a linked folder with foreign entries alone even after the store is created",
+        async () => {
+            const root = realpathSync(makeTempDir("storage-db-mixed-linked-"));
+            const target = join(root, "target");
+            const alias = join(root, "alias");
+            const database = join(target, "context.db");
+            const marker = join(target, ".storage-permissions-v1");
+            const foreign = join(target, "my-unrelated-executable.sh");
+            const cache = join(target, "models");
+            mkdirSync(target);
+            chmodSync(target, 0o755);
+            writeFileSync(foreign, "keep");
+            chmodSync(foreign, 0o755);
+            symlinkSync(target, alias);
+            const log = spyOn(logger, "log");
+            try {
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                await closeDatabase();
+                expect(statSync(target).mode & 0o777).toBe(0o755);
+                expect(existsSync(marker)).toBe(false);
+
+                mkdirSync(cache);
+                chmodSync(cache, 0o755);
+                chmodSync(database, 0o644);
+                const modeSnapshot = () =>
+                    [target, database, cache, foreign].map((file) => statSync(file).mode & 0o777);
+                const looseModes = [0o755, 0o644, 0o755, 0o755];
+                expect(modeSnapshot()).toEqual(looseModes);
+                for (let start = 0; start < 3; start++) {
+                    expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                    expect(modeSnapshot()).toEqual(looseModes);
+                    expect(existsSync(marker)).toBe(false);
+                    await closeDatabase();
+                }
+
+                const skipLines = log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("was not made private"));
+                expect(skipLines).toHaveLength(4);
+                for (const line of skipLines) {
+                    expect(line).toContain("1 entry");
+                    expect(line).toContain("a folder of its own");
+                    expect(line).not.toContain("my-unrelated-executable.sh");
+                }
+                fs.unlinkSync(foreign);
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                expect(
+                    [target, database, cache].map((file) => statSync(file).mode & 0o777),
+                ).toEqual([0o700, 0o600, 0o700]);
+                expect(existsSync(marker)).toBe(true);
+            } finally {
+                log.mockRestore();
+            }
+        },
+    );
+
     it("keeps path resolution and database opening in the per-test XDG fixture", () => {
         process.env.MAGIC_CONTEXT_TEST_DATA_DIR = makeTempDir("storage-db-test-guard-");
         const perTestDataHome = makeTempDir("storage-db-preload-xdg-");
@@ -264,25 +474,44 @@ describe("explicit shared storage resolution", () => {
     });
 
     it("bounds the first schema read behind another connection's exclusive lock", async () => {
+        const { observeSqliteBusy } = await import("../../shared/sqlite-busy-test-support");
+        const { startGatedSqliteLocker } = await import(
+            "../../shared/sqlite-write-locker-test-support"
+        );
         const dir = makeTempDir("storage-db-exclusive-lock-");
         const dbPath = join(dir, "context.db");
         expect(openDatabase(dbPath)).not.toBeNull();
-        closeDatabase();
+        await closeDatabase();
 
-        const holder = new Database(dbPath);
-        holder.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
-        const startedAt = performance.now();
+        const setup = new Database(dbPath);
+        setup.exec("PRAGMA journal_mode=DELETE");
+        const version = getPersistedSchemaVersion(setup);
+        closeQuietly(setup);
+        const locker = await startGatedSqliteLocker(dbPath, "exclusive");
+        const probe = observeSqliteBusy(
+            (sql, method, connection) =>
+                connection.filename === dbPath &&
+                method === "prepare" &&
+                sql ===
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        );
         try {
-            // A genuinely held exclusive lock prevents the schema read. Bound
-            // the fail-closed rejection, not a successful read through a lost lock.
             await expect(openDatabaseAsync({ dbPath, busyTimeoutMs: 35 })).rejects.toThrow(
                 "storage unavailable: database is locked",
             );
-            const elapsedMs = performance.now() - startedAt;
-            expect(elapsedMs).toBeLessThan(1_000);
+            expect(probe.timeouts).toEqual([35]);
+            expect(probe.errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
+            locker.release();
+            expect(await locker.exited).toBe(0);
+
+            const opened = await openDatabaseAsync({ dbPath, busyTimeoutMs: 35 });
+            expect(opened).not.toBeNull();
+            expect(getPersistedSchemaVersion(opened!)).toBe(version);
         } finally {
-            holder.exec("ROLLBACK");
-            closeQuietly(holder);
+            locker.release();
+            await locker.exited;
+            await closeDatabase();
+            probe.restore();
         }
     });
 
@@ -327,18 +556,56 @@ describe("explicit shared storage resolution", () => {
 
         expect(db).not.toBeNull();
         expect(openDatabase({ busyTimeoutMs: 0 })).toBe(db);
-        expect(processListProbeCalls).toHaveLength(3);
-        expect(processListProbeCalls[0]).toBe("ps -axo pid=,command=");
-        expect(processListProbeCalls.slice(1)).toHaveLength(2);
-        expect(
-            processListProbeCalls.slice(1).every((call) => /^ps -o ppid= -p \d+$/.test(call)),
-        ).toBe(true);
+        // A fresh store has nothing for the migration guard to protect, so the
+        // first open reads no process list (the used-store case is below).
+        expect(processListProbeCalls).toEqual([]);
         const timeout = db!.prepare("PRAGMA busy_timeout").get() as { timeout: number };
         expect(timeout.timeout).toBe(0);
         const dbPath = join(override, "shared", "context.db");
         expect(existsSync(dbPath)).toBe(true);
         expect(statSync(join(override, "shared")).mode & 0o777).toBe(0o700);
         expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+        closeDatabase();
+    });
+
+    it("runs the machine-wide Pi process probe once when an absolute override holds a used store", () => {
+        if (process.platform === "win32") return;
+        const override = makeTempDir("storage-db-explicit-used-");
+        process.env.MAGIC_CONTEXT_TEST_DATA_DIR = "";
+        process.env.NODE_ENV = "development";
+        process.env.XDG_DATA_HOME = override;
+        process.env.MAGIC_CONTEXT_STORAGE_DIR = join(override, "shared");
+        // A store an older build has used: current schema with the newest
+        // upstream migration removed, so this open has one to apply.
+        openDatabase();
+        closeDatabase();
+        const used = new Database(join(override, "shared", "context.db"));
+        used.prepare("DELETE FROM schema_migrations WHERE version = ?").run(
+            LATEST_SUPPORTED_VERSION,
+        );
+        used.exec("DROP TABLE single_store_state");
+        closeQuietly(used);
+        __setRpcDiscoveryFsForTests({
+            readdirSync: (_path, options) => (options?.withFileTypes ? [] : []),
+        });
+        const processListProbeCalls: string[] = [];
+        __setRpcIdentityTestHooks({
+            processListExecFileSync: ((file: unknown, args?: readonly unknown[]) => {
+                processListProbeCalls.push([String(file), ...(args ?? []).map(String)].join(" "));
+                return "";
+            }) as typeof execFileSync,
+        });
+
+        const db = openDatabase({ busyTimeoutMs: 0 });
+
+        expect(db).not.toBeNull();
+        expect(openDatabase({ busyTimeoutMs: 0 })).toBe(db);
+        expect(processListProbeCalls).toHaveLength(3);
+        expect(processListProbeCalls[0]).toBe("ps -axo pid=,command=");
+        expect(processListProbeCalls.slice(1)).toHaveLength(2);
+        expect(
+            processListProbeCalls.slice(1).every((call) => /^ps -o ppid= -p \d+$/.test(call)),
+        ).toBe(true);
         closeDatabase();
     });
 });
@@ -388,7 +655,10 @@ describe("storage-db", () => {
             const callerUmask = process.umask();
             expect(existsSync(dbPath)).toBe(true);
             expect(statSync(dirname(dbPath)).mode & 0o777).toBe(0o777 & ~callerUmask);
-            expect(statSync(dbPath).mode & 0o777).toBe(0o666 & ~callerUmask);
+            // SQLite creates a database file with mode 0644, not 0666, and the
+            // umask then clears bits from that. The two only agree under umask
+            // 0022; a user with a private group (umask 0002) gets 0644 as well.
+            expect(statSync(dbPath).mode & 0o777).toBe(0o644 & ~callerUmask);
         });
 
         it("#when private permission enforcement is enabled #then storage and database are private", () => {
@@ -470,9 +740,8 @@ describe("storage-db", () => {
                 schemaTables,
             );
 
-            // The orphan sweep derives candidates from this harness-provenanced
-            // subset. Tables without harness remain cleanup-only because their
-            // rows cannot safely be attributed to OpenCode instead of Pi.
+            // Harness-scoped deletion must filter every table with provenance;
+            // tables without a harness column hold session-wide state.
             const harnessScopedSchemaTables = schemaTables.filter((table) => {
                 const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
                     name: string;
@@ -751,6 +1020,15 @@ describe("storage-db", () => {
             const dbPath = join(isolatedRoot, "profile", "context.db");
             const portDir = join(dirname(dbPath), "rpc", "test-project");
             mkdirSync(portDir, { recursive: true });
+            // A store an older build has used: it holds a ledger with a row. Only a
+            // store that holds no tables, read under its write lock, opens without
+            // the guard (storage-db-new-store-guard.test.ts).
+            const used = new Database(dbPath);
+            used.exec(`
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                INSERT INTO schema_migrations(version) VALUES (${LATEST_SUPPORTED_VERSION - 1});
+            `);
+            closeQuietly(used);
             writeFileSync(
                 join(portDir, `port-${process.pid}.json`),
                 JSON.stringify({ port: 43123, pid: process.pid, started_at: 1_200_000 }),
@@ -759,11 +1037,11 @@ describe("storage-db", () => {
 
             expect(openDatabase(dbPath)).toBeNull();
             expect(getMigrationOnOpenRefusal()).toMatchObject({
-                persistedVersion: 0,
+                persistedVersion: LATEST_SUPPORTED_VERSION - 1,
                 supportedVersion: LATEST_SUPPORTED_VERSION,
                 serverPids: [process.pid],
             });
-            expect(readPersistedVersion(dbPath)).toBe(0);
+            expect(readPersistedVersion(dbPath)).toBe(LATEST_SUPPORTED_VERSION - 1);
         });
 
         it("#when a Windows omp.exe command line has no Pi arc #then allows a pending migration", () => {

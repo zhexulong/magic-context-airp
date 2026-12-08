@@ -12,7 +12,12 @@
  * structures; async work lives in the command layer.
  */
 
-export type HarnessKind = "opencode" | "pi" | "omp";
+export const HARNESS_NAMES = { opencode: "OpenCode", pi: "Pi", omp: "Oh My Pi" } as const;
+export type HarnessKind = keyof typeof HARNESS_NAMES;
+
+export function isHarnessKind(value: string): value is HarnessKind {
+    return Object.hasOwn(HARNESS_NAMES, value);
+}
 
 export interface HarnessConfigPaths {
     /** Primary config dir (e.g. `~/.config/opencode`, `~/.pi/agent`). */
@@ -38,9 +43,8 @@ export interface PluginEntryResult {
     configPath: string;
 }
 
-export interface PluginCacheInfo {
-    /** Cache directory for the plugin (or null if harness has no plugin cache). */
-    path: string | null;
+/** A cache path and its configured base, or no cache for this harness. */
+export type PluginCacheInfo = ({ path: string; cacheRoot: string } | { path: null }) & {
     /** Whether the cache currently has anything in it. */
     exists: boolean;
     /** Approximate cache size in bytes (0 when missing). */
@@ -52,7 +56,7 @@ export interface PluginCacheInfo {
      * while the host is running). Without it, `doctor --clear` deletes `path`.
      */
     clear?: () => PluginCacheClearResult;
-}
+};
 
 export type PluginCacheClearResult = { cleared: true } | { cleared: false; reason: string };
 

@@ -8,6 +8,10 @@ import {
 } from "@magic-context/core/features/magic-context/compartment-storage";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import {
+	matchesHistorianInputWindow,
+	retainHistorianInputWindow,
+} from "@magic-context/core/hooks/magic-context/historian-publication-input";
+import {
 	readSessionChunk,
 	withRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -22,7 +26,10 @@ import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
-import { findFirstKeptEntryId } from "./pi-historian-runner";
+import {
+	createPiHistorianPublicationInput,
+	findFirstKeptEntryId,
+} from "./pi-historian-runner";
 import {
 	clearPiOrdinalAlignmentSession,
 	isPiOrdinalAlignmentUnanchored,
@@ -113,12 +120,12 @@ function reachableEntries(): Entry[] {
 	return entries;
 }
 
-function seed(db: Database, sessionId: string): void {
+function seed(db: Database, sessionId: string, offset = LOST): void {
 	appendCompartments(db, sessionId, [
 		{
 			sequence: 0,
 			startMessage: 1,
-			endMessage: LOST + 9,
+			endMessage: offset + 9,
 			startMessageId: "old-1",
 			endMessageId: "b9",
 			title: "Older work",
@@ -127,8 +134,8 @@ function seed(db: Database, sessionId: string): void {
 		},
 		{
 			sequence: 1,
-			startMessage: LOST + 10,
-			endMessage: END,
+			startMessage: offset + 10,
+			endMessage: offset + 18,
 			startMessageId: "b10",
 			endMessageId: "anchor-call",
 			title: "Latest work",
@@ -182,11 +189,12 @@ async function withFixture(
 		sessionId: string,
 		entries: Entry[],
 	) => void | Promise<void>,
+	offset = LOST,
 ) {
 	const db = createTestDb();
 	const sessionId = `ordinal-review-${crypto.randomUUID()}`;
 	try {
-		seed(db, sessionId);
+		seed(db, sessionId, offset);
 		await run(db, sessionId, reachableEntries());
 	} finally {
 		clearContextHandlerSession(sessionId);
@@ -194,6 +202,145 @@ async function withFixture(
 		closeQuietly(db);
 	}
 }
+
+it.each([
+	"Pi",
+	"Oh My Pi",
+])("%s publication replays the captured ordinals and rendered digests on 2000 unchanged branches", (harness) => {
+	const db = createTestDb();
+	const shifted = `publication-shifted-${harness}`;
+	const aligned = `publication-aligned-${harness}`;
+	let state = harness === "Pi" ? 0x544e : 0x5d1f;
+	const next = () => {
+		state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+		return state >>> 8;
+	};
+	try {
+		appendCompartments(db, shifted, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 21,
+				startMessageId: "unreachable",
+				endMessageId: "anchor",
+				title: "Prior coverage",
+				content: "The prefix is no longer reachable.",
+			},
+		]);
+		for (let sample = 0; sample < 2_000; sample++) {
+			const offset = sample % 2 === 0 ? 20 : 0;
+			const sessionId = offset ? shifted : aligned;
+			const entries: Entry[] = [];
+			const add = (id: string, message: unknown) =>
+				entries.push({
+					type: "message",
+					id,
+					parentId: entries.at(-1)?.id ?? null,
+					timestamp: new Date(START_TIME + entries.length).toISOString(),
+					message,
+				});
+			add("anchor", userMessage(`Request ${next()}`, START_TIME));
+			const turns = 1 + (next() % 9);
+			for (let turn = 0; turn < turns; turn++) {
+				const callId = `call-${turn}`;
+				const toolName = next() % 2 ? "read" : "bash";
+				add(
+					`invoke-${turn}`,
+					assistantToolCall(
+						callId,
+						toolName,
+						{ path: `${next()}` },
+						START_TIME,
+					),
+				);
+				if (next() % 4 !== 0 || turn === turns - 1) {
+					add(`result-${turn}`, {
+						...toolResultMessage(callId, `Result ${next()}`, START_TIME),
+						toolName,
+					});
+				}
+				if (turn < turns - 1 || sample % 3 === 0) {
+					add(
+						`answer-${turn}`,
+						next() % 2
+							? userMessage(`Prompt ${next()}`, START_TIME)
+							: assistantMessage(`Answer ${next()}`, START_TIME),
+					);
+				}
+			}
+			const frozenOffset = resolvePiOrdinalAlignment(
+				db,
+				sessionId,
+				entries,
+			).offset;
+			const frozen = provider(entries, frozenOffset);
+			const start = offset + 2;
+			const end = frozen.getMessageCount();
+			const expandTools =
+				sample % 3 ? { read: `preview: \${output}` } : undefined;
+			const captured = withRawMessageProvider(sessionId, frozen, () =>
+				readSessionChunk(sessionId, 20_000, start, end + 1, {
+					expandTools,
+					captureInputDigests: "rendered",
+				}),
+			);
+			const live = createPiHistorianPublicationInput(
+				db,
+				sessionId,
+				structuredClone(entries),
+			);
+			const window = retainHistorianInputWindow(
+				captured,
+				[{ startMessage: start, endMessage: end }],
+				expandTools,
+			);
+			if (
+				frozenOffset !== offset ||
+				!live ||
+				!matchesHistorianInputWindow(live, window)
+			) {
+				throw new Error(
+					`Publication did not match captured inputs at generated branch ${sample}`,
+				);
+			}
+			expect(
+				live(start - 1, end).map(({ id, ordinal }) => [id, ordinal]),
+			).toEqual(
+				frozen
+					.readMessagePage(start - 2, end - start + 2, end)
+					.map(({ id, ordinal }) => [id, ordinal]),
+			);
+		}
+	} finally {
+		clearPiOrdinalAlignmentSession(shifted);
+		clearPiOrdinalAlignmentSession(aligned);
+		closeQuietly(db);
+	}
+});
+
+it("publication derives the ordinal offset again after the stored anchors move", async () => {
+	await withFixture((db, sessionId, entries) => {
+		const capturedOffset = resolvePiOrdinalAlignment(
+			db,
+			sessionId,
+			entries,
+		).offset;
+		expect(capturedOffset).toBe(LOST);
+		const before = createPiHistorianPublicationInput(db, sessionId, entries);
+		expect(before?.(END, END).at(0)?.id).toBe("anchor-call");
+		db.prepare(
+			"UPDATE compartments SET start_message = start_message + 4, end_message = end_message + 4 WHERE session_id = ?",
+		).run(sessionId);
+		const live = createPiHistorianPublicationInput(
+			db,
+			sessionId,
+			structuredClone(entries),
+		);
+		expect(
+			live?.(END + 4, END + 4).map(({ id, ordinal }) => [id, ordinal]),
+		).toEqual([["anchor-call", END + 4]]);
+	});
+});
 
 describe("Pi ordinal offset independent review", () => {
 	it("unreachable verbose range: reports unavailable instead of invented system messages", async () => {
@@ -278,8 +425,9 @@ describe("Pi ordinal offset independent review", () => {
 
 	it("marker cuts use stored ordinals at the anchor, first entry, and newest entry", async () => {
 		await withFixture((db, sessionId, entries) => {
-			// The combined results after the anchor have no single JSONL entry ID.
-			// Pi must wait rather than use that synthetic ID as its first kept entry.
+			// By stored ordinal alone, the combined results after the anchor have no
+			// single JSONL entry ID to keep (the fallback for a boundary the branch
+			// does not hold). The drain below places the marker by the history cut.
 			expect(findFirstKeptEntryId(entries, END, LOST)).toBeNull();
 			expect(findFirstKeptEntryId(entries, LOST, LOST)).toBe("b1");
 			expect(findFirstKeptEntryId(entries, LOST + 1, LOST)).toBe("b2");
@@ -302,10 +450,16 @@ describe("Pi ordinal offset independent review", () => {
 				summary: "covered",
 				publishedAt: 1,
 			};
+			// The summary ends on the call message inside the turn prompted by b16;
+			// its two results follow, and the reply "answer" continues that turn.
+			// The request's history cut drops the call and its results and keeps
+			// the turn's prompt b16, so the marker keeps b16 too: it hides nothing
+			// the request keeps, and no longer has to be retired for want of a
+			// real entry after the combined results.
 			expect(applyDeferredPiCompactionMarker(deps, sessionId, pending)).toEqual(
-				{ kind: "waiting-for-entry" },
+				{ kind: "applied", firstKeptEntryId: "b16", compactionId: "marker" },
 			);
-			expect(appended).toEqual([]);
+			expect(appended).toEqual(["b16"]);
 			appendCompartments(db, sessionId, [
 				{
 					sequence: 2,
@@ -325,7 +479,7 @@ describe("Pi ordinal offset independent review", () => {
 					ordinal: END + 2,
 				}),
 			).toMatchObject({ kind: "applied", firstKeptEntryId: "b21" });
-			expect(appended).toEqual(["b21"]);
+			expect(appended).toEqual(["b16", "b21"]);
 		});
 	});
 
@@ -425,9 +579,12 @@ describe("Pi ordinal offset independent review", () => {
 	});
 });
 
-// Create the complete historical prefix so the test can later remove its last
-// parent entry: the older rows remain in the file but become unreachable from b1.
-function persistedFixture(sessionId: string): {
+// Keep the missing parent in the middle of the file without making each open
+// parse tens of thousands of unrelated historical entries.
+function persistedFixture(
+	sessionId: string,
+	offset: number,
+): {
 	path: string;
 	complete: Entry[];
 } {
@@ -436,16 +593,19 @@ function persistedFixture(sessionId: string): {
 	const dir = temp.dir;
 	const path = join(dir, "session.jsonl");
 	const prefix = Array.from(
-		{ length: LOST },
+		{ length: offset },
 		(_, index): Entry => ({
 			type: "message",
-			id: index === LOST - 1 ? "missing-parent" : `old-${index + 1}`,
+			id: index === offset - 1 ? "missing-parent" : `old-${index + 1}`,
 			parentId: index ? `old-${index}` : null,
-			timestamp: new Date(START_TIME - (LOST - index) * 1000).toISOString(),
+			timestamp: new Date(START_TIME - (offset - index) * 1000).toISOString(),
 			message:
 				index % 2
-					? assistantMessage("old history", START_TIME - (LOST - index) * 1000)
-					: userMessage("old history", START_TIME - (LOST - index) * 1000),
+					? assistantMessage(
+							"old history",
+							START_TIME - (offset - index) * 1000,
+						)
+					: userMessage("old history", START_TIME - (offset - index) * 1000),
 		}),
 	);
 	const complete = [...prefix, ...reachableEntries()];
@@ -476,8 +636,10 @@ function writeSession(
 
 describe("Pi ordinal offset persisted recovery", () => {
 	it("a missing mid-file parent recovers automatically, grows, and leaves the defer head unchanged", async () => {
+		const offset = reachableEntries().length;
+		const recoveredStart = offset + 19;
 		await withFixture(async (db, sessionId) => {
-			const { path, complete } = persistedFixture(sessionId);
+			const { path, complete } = persistedFixture(sessionId, offset);
 			let manager = SessionManager.open(path);
 			const fake = createFakePi();
 			const chunks: Array<{ start: number; text: string }> = [];
@@ -564,7 +726,7 @@ describe("Pi ordinal offset persisted recovery", () => {
 			});
 			expect(
 				resolvePiOrdinalAlignment(db, sessionId, manager.getBranch()).offset,
-			).toBe(LOST);
+			).toBe(offset);
 			const broken = await pass(10_000);
 			expect(JSON.stringify(broken.messages.slice(0, 2))).toBe(head);
 			manager.appendMessage(
@@ -572,18 +734,18 @@ describe("Pi ordinal offset persisted recovery", () => {
 			);
 			expect(
 				resolvePiOrdinalAlignment(db, sessionId, manager.getBranch()).offset,
-			).toBe(LOST);
+			).toBe(offset);
 			const grown = await pass(10_000);
 			expect(JSON.stringify(grown.messages.slice(0, 2))).toBe(head);
 			const trigger = await pass(85_000);
 			expect(JSON.stringify(trigger.messages.slice(0, 2))).toBe(head);
 			await awaitInFlightHistorians();
 			expect(runner.run).toHaveBeenCalledTimes(1);
-			expect(chunks[0]?.start).toBe(65_939);
-			expect(chunks[0]?.text).toContain("65939");
+			expect(chunks[0]?.start).toBe(recoveredStart);
+			expect(chunks[0]?.text).toContain(String(recoveredStart));
 			expect(chunks[0]?.text).toContain("answer after both results");
 			expect(getCompartments(db, sessionId)[2]).toMatchObject({
-				startMessage: 65_939,
+				startMessage: recoveredStart,
 				startMessageId: "synth-user-result-a",
 			});
 			const deferAfterPublish = await pass(10_000);
@@ -595,6 +757,6 @@ describe("Pi ordinal offset persisted recovery", () => {
 			expect(
 				resolvePiOrdinalAlignment(db, sessionId, manager.getBranch()),
 			).toEqual({ kind: "aligned", offset: 0 });
-		});
+		}, offset);
 	}, 60_000);
 });

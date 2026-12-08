@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-// REVIEW FINDINGS (slice A re-review, docs/reports/slice-a-review-r2.md).
+// Frozen recovery admission regressions: known-over replay must refuse, not send raw.
 //
 // Second adversarial review of the frozen last-known-good (LKG) replay changes in
 // Rust mode, after their first review's fixes. Tests whose name starts with
@@ -726,5 +726,8 @@ describe("frozen native transport", () => {
         expect(full.bytes).toBeGreaterThan(8_000_000);
         expect(delta.bytes).toBeLessThan(full.bytes / 8);
         expect(delta.deltas).toBe(99);
-    });
+        // Two hundred transform passes, half of them sending the whole
+        // request (about 9 MB in all), take 20 to 40 seconds on a loaded CI
+        // runner. The limit only catches a hang, so it is sized to the work.
+    }, 120_000);
 });

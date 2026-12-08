@@ -20,13 +20,22 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { observeHostExit } from "../host-exit";
 import { pinMockAgents } from "../mock-routing";
 import type { MockProvider, MockResponse } from "../mock-provider/server";
-import { waitForReady } from "../opencode-runner/spawn";
+import { configureOfflineOpenCode1Boot, startupDiagnostics, waitForReady } from "../opencode-runner/spawn";
 import { prepareContextDatabase } from "../prepare-context-db";
+import { withOpenCode1PromptDiagnostics } from "./opencode1-prompt-diagnostics";
 import { isolateStoreDirectories } from "./store-directories";
 import { assertWriteFenceUnchanged, snapshotWriteFence } from "./write-fence";
 import {
@@ -35,6 +44,8 @@ import {
 	type OpenCode2Isolation,
 	PLUGIN,
 	ROOT_KEYS,
+	inventoryProcessGroup,
+	ProcessGroupGone,
 } from "./spawn";
 
 /** The 1.x host needs a separate config home because the host generations use different config shapes. */
@@ -114,7 +125,7 @@ export function conversionFixture(label: string): ConversionFixture {
  * and every conversion assertion below would pass for the wrong reason, so the
  * version is checked rather than assumed.
  */
-export function resolveOpenCode1CLI(): string {
+function resolveOpenCode1CLI(env: NodeJS.ProcessEnv, cwd: string): { cli: string; version: string } {
 	const override = process.env.MC_E2E_OPENCODE1_CLI;
 	const path = override ? resolve(override) : (Bun.which("opencode") ?? "");
 	if (!path || !existsSync(path)) {
@@ -122,14 +133,14 @@ export function resolveOpenCode1CLI(): string {
 			"No OpenCode 1.x binary found: set MC_E2E_OPENCODE1_CLI or put `opencode` on PATH",
 		);
 	}
-	const probe = spawnSync(path, ["--version"], { encoding: "utf8" });
+	const probe = spawnSync(path, ["--version"], { encoding: "utf8", env, cwd });
 	const version = (probe.stdout ?? "").trim().split("\n").pop()?.trim() ?? "";
 	if (!/^1\.\d+\./.test(version)) {
 		throw new Error(
 			`Expected an OpenCode 1.x binary at ${path}, got version ${JSON.stringify(version)}`,
 		);
 	}
-	return path;
+	return { cli: path, version };
 }
 
 /** Every strict ancestor directory of `path`, from its parent up to the filesystem root. */
@@ -157,21 +168,11 @@ export function inspectOpenCode1Files(
 	fixture: ConversionFixture,
 	cliPath: string,
 ): string[] {
-	const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8" });
-	if (ps.status !== 0) throw new Error("Cannot inspect v1 process group");
-	const pids = ps.stdout
-		.trim()
-		.split("\n")
-		.map((line) => line.trim().split(/\s+/))
-		.filter(([, group]) => Number(group) === pid)
-		.map(([id]) => id);
-	if (!pids.length) throw new Error("v1 process group disappeared before fd inspection");
-	const result = spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8" });
-	if (result.status !== 0) throw new Error(`Cannot inspect v1 open files: ${result.stderr}`);
+	const inventory = inventoryProcessGroup(pid, "v1");
 	const paths: string[] = [];
 	const writable: string[] = [];
 	let fd = "";
-	for (const line of result.stdout.split("\n")) {
+	for (const line of inventory.split("\n")) {
 		if (line.startsWith("f")) fd = line.slice(1);
 		if (!line.startsWith("n")) continue;
 		const path = line.slice(1);
@@ -187,7 +188,7 @@ export function inspectOpenCode1Files(
 	);
 	const expected = statSync(fixture.openCodeDbPath);
 	let inode: number | undefined;
-	const opened = result.stdout.split("\n").some((line) => {
+	const opened = inventory.split("\n").some((line) => {
 		if (line.startsWith("i")) inode = Number(line.slice(1));
 		return line === `n${fixture.openCodeDbPath}` && inode === expected.ino;
 	});
@@ -216,11 +217,14 @@ export interface SpawnedOpenCode1 {
 	fixture: ConversionFixture;
 	stdout: () => string;
 	stderr: () => string;
+	fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+	withPromptDiagnostics: <T>(prompt: () => Promise<T>) => Promise<T>;
 	/** Stop the host and leave the mock provider running for the next generation. */
 	stop: () => Promise<void>;
 }
 
 const liveGroups = new Set<number>();
+
 function killGroup(pid: number): void {
 	try {
 		process.kill(-pid, "SIGKILL");
@@ -252,8 +256,9 @@ export async function spawnOpencode1(
 	options: SpawnOpenCode1Options,
 ): Promise<SpawnedOpenCode1> {
 	const { fixture, mockBaseURL } = options;
-	const cli = resolveOpenCode1CLI();
 	const configHome = fixture.env.OPENCODE1_CONFIG_HOME!;
+	const logLabel = options.logLabel ?? "v1";
+	const pluginLogPath = fixture.logPath(logLabel);
 	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
 		HOME: fixture.env.HOME,
@@ -270,11 +275,13 @@ export async function spawnOpencode1(
 		OPENCODE_DISABLE_PROJECT_CONFIG: "true",
 		OPENCODE_DISABLE_AUTOUPDATE: "true",
 		MAGIC_CONTEXT_STORAGE_DIR: fixture.storageDir,
-		MAGIC_CONTEXT_LOG_PATH: fixture.logPath(options.logLabel ?? "v1"),
+		MAGIC_CONTEXT_LOG_PATH: pluginLogPath,
+		MAGIC_CONTEXT_LOG_SYNC: "1",
 		ANTHROPIC_API_KEY: "mock-key-not-real",
 	};
 	// Same environment guard the v2 runner applies, against the same root.
 	assertIsolation(fixture.root, env);
+	const { cli, version } = resolveOpenCode1CLI(configureOfflineOpenCode1Boot(env), fixture.cwd);
 	const references = isolateStoreDirectories(fixture.root, fixture.openCodeDbPath, fixture.contextDbPath);
 	fixture.referencedDirectories = [...new Set([...(fixture.referencedDirectories ?? []), ...references])];
 
@@ -346,18 +353,19 @@ export async function spawnOpencode1(
 	const child: ChildProcess = spawn(
 		cli,
 		["serve", "--port", "0", "--hostname", "127.0.0.1"],
-		{ cwd: fixture.cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] },
+		{ cwd: fixture.cwd, env: configureOfflineOpenCode1Boot(env), detached: true, stdio: ["ignore", "pipe", "pipe"] },
 	);
 	if (child.pid) liveGroups.add(child.pid);
+	const exit = observeHostExit(child, "OpenCode 1", version);
 	let stdout = "";
-	let stderr = "";
+	let spawnError: Error | undefined;
+	child.once("error", (error) => {
+		spawnError = error;
+	});
 	child.stdout?.on("data", (chunk: Buffer) => {
 		stdout += chunk.toString();
 	});
-	child.stderr?.on("data", (chunk: Buffer) => {
-		stderr += chunk.toString();
-	});
-	const exited = new Promise<void>((done) => child.once("close", () => done()));
+	const host = { child, stdout: () => stdout, stderr: exit.stderr, failure: exit.failure };
 	const stop = async () => {
 		let safetyError: unknown;
 		try {
@@ -367,11 +375,20 @@ export async function spawnOpencode1(
 		} catch (error) {
 			safetyError = error;
 		}
-		if (child.pid) killGroup(child.pid);
-		await exited;
+		const groupGone = safetyError instanceof ProcessGroupGone;
+		const failure = groupGone ? await exit.confirmExit(safetyError) : undefined;
+		if (child.pid && child.exitCode === null && child.signalCode === null) {
+			exit.beginTeardown();
+			exit.markSignalled();
+			if (groupGone) child.kill("SIGKILL");
+			else killGroup(child.pid);
+		}
+		await exit.closed;
 		if (child.pid) liveGroups.delete(child.pid);
 		assertWriteFenceUnchanged(fence);
-		if (safetyError) throw safetyError;
+		if (failure) {
+			if (!exit.inTestAttempt) throw failure;
+		} else if (safetyError) throw safetyError;
 	};
 
 	try {
@@ -383,17 +400,20 @@ export async function spawnOpencode1(
 				port = Number(match[1]);
 				break;
 			}
-			if (child.exitCode !== null || child.signalCode !== null) {
-				throw new Error(`v1 exited before reporting its port\n${stdout}\n${stderr}`);
+			if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+				const error = new Error(`v1 exited before reporting its port\n${await startupDiagnostics(host)}`);
+				throw (await exit.failure(error)) ?? error;
 			}
 			await Bun.sleep(25);
 		}
-		if (port === 0) throw new Error(`v1 did not report a port\n${stdout}\n${stderr}`);
+		if (port === 0) throw new Error(`v1 did not report a port\n${await startupDiagnostics(host)}`);
 		const url = `http://127.0.0.1:${port}`;
 		await waitForReady(url, fixture.cwd, 120_000, {
 			expectedMagicContextState: "enabled",
+			pluginLogPath,
 			mockProviderID: SHARED_MOCK_PROVIDER_ID,
 			mockModelID: SHARED_MOCK_MODEL_ID,
+			host,
 		});
 		if (child.pid) inspectOpenCode1Files(child.pid, fixture, cli);
 		return {
@@ -402,12 +422,20 @@ export async function spawnOpencode1(
 			env,
 			fixture,
 			stdout: () => stdout,
-			stderr: () => stderr,
+			stderr: exit.stderr,
+			fetch: exit.fetch,
+			withPromptDiagnostics: (prompt) =>
+				withOpenCode1PromptDiagnostics(prompt, {
+					child, url, label: logLabel, stdout: () => stdout, stderr: exit.stderr,
+					hostLogDirectory: join(fixture.env.XDG_DATA_HOME!, "opencode", "log"),
+					pluginLogPath,
+				}, options.mock),
 			stop,
 		};
 	} catch (error) {
+		const failure = error instanceof ProcessGroupGone ? await exit.confirmExit(error) : undefined;
 		await stop().catch(() => undefined);
-		throw error;
+		throw failure ?? error;
 	}
 }
 

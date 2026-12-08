@@ -1,10 +1,10 @@
 import { promptAsyncAndWaitForIdle } from "../../shared/prompt-async-transport";
-import { drainNotifications } from "../../shared/rpc-notifications";
+import { drainNotifications, registerNotificationSink } from "../../shared/rpc-notifications";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
@@ -13,8 +13,12 @@ import {
     __resetMessageIndexAsyncForTests,
     isSessionReconciled,
 } from "../../features/magic-context/message-index-async";
-import { createScheduler } from "../../features/magic-context/scheduler";
+import { computeHardCacheExpired, createScheduler } from "../../features/magic-context/scheduler";
 import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
+import {
+    seedRetainedSession,
+    snapshotSessionRows,
+} from "../../features/magic-context/session-retention.fixture";
 import {
     applyStrippedPlaceholderDelta,
     closeDatabase,
@@ -55,11 +59,16 @@ import type { ContextUsage } from "../../features/magic-context/types";
 import { getWindowReportsPath } from "../../features/magic-context/window-report-ledger";
 import { createEventHandler as createPluginEventHandler } from "../../plugin/event";
 import {
+    forgetUnpublishedAutoSearchNoHint,
+    getUnpublishedAutoSearchNoHint,
+    rememberUnpublishedAutoSearchNoHint,
+} from "../../shared/auto-search-lifecycle";
+import {
     clearModelsDevCache,
     refreshModelLimitsFromApi,
     resetAuthRewarmLatchForTest,
 } from "../../shared/models-dev-cache";
-import { clearWindowOverlayCacheForTest, setWindowOverlayPath } from "../../shared/window-geometry";
+import { clearWindowGeometryLogForTest } from "../../shared/window-geometry";
 import { describeContextLimitChange } from "./context-limit-resolution";
 import { createEventHandler } from "./event-handler";
 import { resolveContextLimit as resolveLimitForTest } from "./event-resolvers";
@@ -85,8 +94,7 @@ afterEach(() => {
     transformDecisionLogTest.reset();
     closeDatabase();
     clearModelsDevCache();
-    setWindowOverlayPath(undefined);
-    clearWindowOverlayCacheForTest();
+    clearWindowGeometryLogForTest();
     if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = originalXdgDataHome;
 
@@ -251,8 +259,8 @@ describe("provider-measured proven floor", () => {
     });
 });
 
-// Captured 400 body for Claude Fable 5.1 and Claude Opus 5.5 (identical on both),
-// from docs/reports/anthropic-thinking-binding.md section 2.
+// The provider's binding-error body identifies lowered wire-array positions,
+// not host message ids, so recovery cannot infer a single offending host row.
 const LIVE_BINDING_400_BODY = {
     type: "error",
     error: {
@@ -268,6 +276,12 @@ describe("createEventHandler", () => {
         ["google-vertex-anthropic", "claude-sonnet-5-5@20260930"],
         ["amazon-bedrock", "anthropic.claude-opus-5-5-v1:0"],
         ["vertex-eu-anthropic", "claude-fable-5-1"],
+        // Fable 5.2 and Mythos 5.1/5.2 return the same binding 400 as Fable 5.1.
+        ["anthropic", "claude-fable-5-2"],
+        ["amazon-bedrock", "us.anthropic.claude-fable-5-2-v1:0"],
+        ["openrouter", "anthropic/claude-fable-5.2"],
+        ["anthropic", "claude-mythos-5-1"],
+        ["google-vertex-anthropic", "claude-mythos-5-2@20261109"],
     ]) {
         it(`arms binding recovery via ${providerID}/${modelID}`, async () => {
             useTempDataHome("context-event-cloud-binding-");
@@ -827,34 +841,8 @@ describe("createEventHandler", () => {
         );
     });
 
-    it("treats provider usage above an overlay-backed window as real pressure on every reading", async () => {
+    it("counts provider usage beyond a catalog window as pressure on every reading", async () => {
         useTempDataHome("context-event-above-window-usage-");
-        const overlayPath = join(makeTempDir("context-event-overlay-"), "window-overlay.json");
-        writeFileSync(
-            overlayPath,
-            JSON.stringify({
-                schema: "fusiform-window-overlay/v1",
-                generated_at: "2026-09-11T00:00:00Z",
-                minted_provider_ids: [],
-                cells: [
-                    {
-                        provider_id: "test-provider",
-                        model_id: "test-model",
-                        facts: {
-                            "window.enforced": {
-                                value: { kind: "stated", value: 272_000 },
-                                grade: "measured",
-                                units: "provider",
-                                boundary: "Observed",
-                                source_ref: "session regression fixture",
-                                observed_at: "2026-09-11T00:00:00Z",
-                            },
-                        },
-                    },
-                ],
-            }),
-        );
-        setWindowOverlayPath(overlayPath);
         await refreshModelLimitsFromApi({
             config: {
                 providers: async () => ({
@@ -864,7 +852,7 @@ describe("createEventHandler", () => {
                                 id: "test-provider",
                                 models: {
                                     "test-model": {
-                                        limit: { context: 272_000, output: 128_000 },
+                                        limit: { context: 272_000, output: 32_000 },
                                     },
                                 },
                             },
@@ -897,31 +885,26 @@ describe("createEventHandler", () => {
         recordDetectedContextLimit(deps.db, "ses-impossible-usage", 200_000);
         await reading(291_680, 8_320);
 
-        // The provider accepted a 300K prompt on a model configured at 272K.
-        // It is the real prompt size, measured against the configured usable
-        // limit, so pressure is past the emergency line.
+        // Catalog metadata can be disproved by an accepted request. This 300K
+        // request raises the usable input limit to 300K while its usage is still
+        // counted as pressure, not discarded as impossible.
         let meta = getOrCreateSessionMeta(deps.db, "ses-impossible-usage");
         expect(meta.lastInputTokens).toBe(300_000);
-        expect(meta.lastUsageContextLimit).toBe(240_000);
-        expect(meta.lastContextPercentage).toBeCloseTo((300_000 / 240_000) * 100, 5);
+        expect(meta.lastUsageContextLimit).toBe(300_000);
+        expect(meta.lastContextPercentage).toBe(100);
         expect(contextUsageMap.get("ses-impossible-usage")?.usage.inputTokens).toBe(300_000);
         // The limit learned from an earlier overflow error is disproved by the
         // accepted request and cleared.
         expect(getOverflowState(deps.db, "ses-impossible-usage").detectedContextLimit).toBe(0);
-        // The configured window stays the user's limit: the reading is pressure,
-        // not a proven capacity that would widen the window. (Recording the
-        // learned limit above reset the proven floor to 0.)
-        expect(meta.observedSafeInputTokens).toBe(0);
+        expect(meta.observedSafeInputTokens).toBe(300_000);
 
-        // Staying above the configured window keeps counting on every reading.
+        // After the accepted 300K input raises the usable limit, accepted 310K
+        // input is also counted as pressure.
         await reading(310_000, 0);
         meta = getOrCreateSessionMeta(deps.db, "ses-impossible-usage");
         expect(meta.lastInputTokens).toBe(310_000);
-        expect(meta.lastContextPercentage).toBeCloseTo((310_000 / 240_000) * 100, 5);
-        expect(contextUsageMap.get("ses-impossible-usage")?.usage.percentage).toBeCloseTo(
-            (310_000 / 240_000) * 100,
-            5,
-        );
+        expect(meta.lastContextPercentage).toBe(100);
+        expect(contextUsageMap.get("ses-impossible-usage")?.usage.percentage).toBe(100);
     });
 
     it("clears a stale unkeyed detected limit on the first successful event after restart", async () => {
@@ -1284,27 +1267,24 @@ describe("createEventHandler", () => {
             },
         ])
             await emit(info);
-        const scheduler = createScheduler({ executeThresholdPercentage: 90 });
-        const usage = { inputTokens: 1_000, percentage: 1 };
+        // The idle clock decides whether the provider cache counts as expired.
+        const expired = (at: number) => {
+            const meta = getOrCreateSessionMeta(deps.db, sessionID);
+            return computeHardCacheExpired(meta.cacheTtl, meta.lastResponseTime, at);
+        };
         expect(getOrCreateSessionMeta(deps.db, sessionID).lastResponseTime).toBe(previous);
-        expect(
-            scheduler.shouldExecute(getOrCreateSessionMeta(deps.db, sessionID), usage, now),
-        ).toBe("execute");
+        expect(expired(now)).toBe(true);
         await emit({ id: "msg_05", finish: "stop", time: { completed: now } });
         expect(getOrCreateSessionMeta(deps.db, sessionID).lastResponseTime).toBe(now);
         expect(getOrCreateSessionMeta(deps.db, sessionID).lastInputTokens).toBe(1_000);
-        expect(
-            scheduler.shouldExecute(getOrCreateSessionMeta(deps.db, sessionID), usage, now + 1_000),
-        ).toBe("defer");
+        expect(expired(now + 1_000)).toBe(false);
         await emit({
             id: "msg_06",
             finish: "stop",
             time: { completed: now + 2_000 },
             tokens: { input: 0 },
         });
-        expect(
-            scheduler.shouldExecute(getOrCreateSessionMeta(deps.db, sessionID), usage, now + 3_000),
-        ).toBe("defer");
+        expect(expired(now + 3_000)).toBe(false);
         await emit({
             id: "msg_01",
             modelID: "usage-bearing",
@@ -1487,6 +1467,25 @@ describe("createEventHandler", () => {
         expect(getTagsBySession(openDatabase(), "ses-clean")).toHaveLength(0);
         expect(getMaxCompressionDepth(openDatabase(), "ses-clean")).toBe(0);
         expect(getOrCreateSessionMeta(openDatabase(), "ses-clean").isSubagent).toBe(false);
+    });
+
+    it("session.deleted still removes summaries, raw history and every seeded session row", async () => {
+        useTempDataHome("context-event-explicit-delete-");
+        const deps = createDeps(new Map());
+        const sessionId = "ses-explicit-delete";
+        seedRetainedSession(deps.db, sessionId, Date.now() - 25 * 60 * 60 * 1000);
+        const before = snapshotSessionRows(deps.db, sessionId);
+        expect(before.compartments).toHaveLength(40);
+        expect(before.source_contents).toHaveLength(1);
+        expect(before.message_history_fts).toHaveLength(1);
+
+        await createEventHandler(deps)({
+            event: { type: "session.deleted", properties: { info: { id: sessionId } } },
+        });
+
+        for (const [table, rows] of Object.entries(snapshotSessionRows(deps.db, sessionId))) {
+            expect(rows, `${table} retained deleted session data`).toEqual([]);
+        }
     });
 
     it("retries a failed deleted-session cleanup from its durable marker", async () => {
@@ -1892,6 +1891,8 @@ describe("createEventHandler", () => {
         useTempDataHome("context-event-message-removed-note-");
         const deps = createDeps(new Map());
         const handler = createEventHandler(deps);
+        rememberUnpublishedAutoSearchNoHint("ses-note", "msg-note", "error");
+        rememberUnpublishedAutoSearchNoHint("ses-note", "msg-other", "error");
 
         appendNoteNudgeAnchor(deps.db, "ses-note", "msg-note", "Remember this");
         appendNoteNudgeAnchor(deps.db, "ses-note", "msg-other", "Keep this");
@@ -1916,6 +1917,9 @@ describe("createEventHandler", () => {
         expect(getNoteNudgeAnchors(openDatabase(), "ses-note")).toEqual([
             { messageId: "msg-other", text: "Keep this" },
         ]);
+        expect(getUnpublishedAutoSearchNoHint("ses-note", "msg-note")).toBeUndefined();
+        expect(getUnpublishedAutoSearchNoHint("ses-note", "msg-other")).toBe("error");
+        forgetUnpublishedAutoSearchNoHint("ses-note", "msg-other");
         expect(getAutoSearchHintDecisions(openDatabase(), "ses-note")).toEqual([
             { messageId: "msg-other", decision: "no-hint", reason: "empty" },
         ]);
@@ -1996,6 +2000,77 @@ describe("createEventHandler — compaction-off overflow gating (issue #266 S3)"
     const OVERFLOW_ERROR =
         "This model's maximum context length is 120000 tokens. Please reduce the length of the messages.";
 
+    it.each([
+        ["small", { context: 200_000, output: 32_000 }, 0],
+        ["large", { context: 1_000_000, output: 32_000 }, 350_000],
+        ["declared input", { context: 400_000, input: 272_000, output: 32_000 }, 0],
+    ])("only learns a smaller cold cap from either OpenCode 1 event: %s", async (_name, limit, stored) => {
+        useTempDataHome("cold-cap-event-");
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: "gw",
+                                models: { current: { limit } },
+                            },
+                        ],
+                    },
+                }),
+            },
+        } as Parameters<typeof refreshModelLimitsFromApi>[0]);
+        const deps = createDeps(new Map());
+        const error = {
+            name: "ContextOverflowError",
+            data: {
+                message:
+                    "At about 356,000 tokens, this request is too large to start a new session (limit 350,000).",
+            },
+        };
+        const handler = createEventHandler({
+            ...deps,
+            getLiveModel: (id) =>
+                id === "ses-error" ? { providerID: "gw", modelID: "current" } : undefined,
+        });
+        try {
+            await handler({
+                event: { type: "session.error", properties: { sessionID: "ses-error", error } },
+            });
+            await handler({
+                event: { type: "session.error", properties: { sessionID: "unrouted", error } },
+            });
+            expect(getOverflowState(deps.db, "unrouted")).toMatchObject({
+                needsEmergencyRecovery: true,
+                detectedContextLimit: 0,
+            });
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "msg-error",
+                            sessionID: "ses-message",
+                            role: "assistant",
+                            providerID: "gw",
+                            modelID: "current",
+                            error,
+                        },
+                    },
+                },
+            });
+            for (const id of ["ses-error", "ses-message"]) {
+                expect(getOverflowState(deps.db, id)).toMatchObject({
+                    needsEmergencyRecovery: true,
+                    detectedContextLimit: stored,
+                    detectedContextLimitProvenance: stored ? "prompt_only" : "unknown",
+                });
+            }
+        } finally {
+            clearModelsDevCache();
+        }
+    });
+
     function readOverflowState(sessionId: string): {
         needsEmergencyRecovery: number;
         detectedContextLimit: number;
@@ -2028,6 +2103,143 @@ describe("createEventHandler — compaction-off overflow gating (issue #266 S3)"
         const state = readOverflowState("ses-on");
         expect(state.needsEmergencyRecovery).toBe(1);
         expect(state.detectedContextLimit).toBe(120000);
+    });
+
+    it.each([
+        "message.updated",
+        "session.error",
+    ])("shows a resend hint from %s when that is the only rejection event", async (eventType) => {
+        useTempDataHome("context-event-overflow-single-carrier-");
+        const handler = createEventHandler(createDeps(new Map()));
+        const sessionID = `ses-notice-only-${eventType}`;
+        const toasts: unknown[] = [];
+        const detach = registerNotificationSink({
+            sessionId: sessionID,
+            protocol: 2,
+            send: (notice) => toasts.push(notice.payload.message),
+        });
+        const assistant = (error?: string) =>
+            handler({
+                event: {
+                    type: "message.updated",
+                    properties: { info: { id: "msg-001", role: "assistant", sessionID, error } },
+                },
+            });
+        try {
+            if (eventType === "message.updated") await assistant(OVERFLOW_ERROR);
+            else {
+                await assistant();
+                await handler({
+                    event: {
+                        type: "session.error",
+                        properties: { sessionID, error: OVERFLOW_ERROR },
+                    },
+                });
+            }
+            expect(toasts).toEqual([
+                "The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+            ]);
+        } finally {
+            detach();
+        }
+    });
+
+    it("skips the resend hint when a registered internal child has no parent metadata yet", async () => {
+        useTempDataHome("context-event-overflow-hidden-carrier-");
+        const sessionID = "ses-notice-hidden-no-meta";
+        const deps = createDeps(new Map());
+        const handler = createEventHandler({
+            ...deps,
+            internalChildSessions: new Set([sessionID]),
+        });
+        const send = mock(() => {});
+        const detach = registerNotificationSink({ sessionId: sessionID, protocol: 2, send });
+        try {
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "msg-001",
+                            role: "assistant",
+                            sessionID,
+                            error: OVERFLOW_ERROR,
+                        },
+                    },
+                },
+            });
+            expect(getOrCreateSessionMeta(deps.db, sessionID).isSubagent).toBe(false);
+            expect(send).not.toHaveBeenCalled();
+        } finally {
+            detach();
+        }
+    });
+
+    it("shows a live resend hint once per provider rejection, to its primary terminal only", async () => {
+        useTempDataHome("context-event-overflow-hint-");
+        const handler = createEventHandler({
+            ...createDeps(new Map()),
+            internalChildSessions: new Set(),
+        });
+        const hint =
+            "The provider rejected this request as too large. Send your message again; Magic Context makes room first.";
+        const primary = "ses-overflow-notice-primary";
+        const child = "ses-overflow-notice-child";
+        const hidden = "ses-overflow-notice-hidden";
+        const live: unknown[] = [];
+        const other: unknown[] = [];
+        const detach = [primary, child, hidden].map((sessionId) =>
+            registerNotificationSink({
+                sessionId,
+                protocol: 2,
+                send: (notice) =>
+                    (sessionId === primary ? live : other).push(notice.payload.message),
+            }),
+        );
+        const message = (sessionID: string, id: string, error?: unknown) =>
+            handler({
+                event: {
+                    type: "message.updated",
+                    properties: { info: { role: "assistant", sessionID, id, error } },
+                },
+            });
+        const sessionError = (sessionID: string, error: unknown) =>
+            handler({
+                event: { type: "session.error", properties: { sessionID, error } },
+            });
+        const create = (id: string, title: string) =>
+            handler({
+                event: {
+                    type: "session.created",
+                    properties: { info: { id, parentID: primary, title } },
+                },
+            });
+        try {
+            await message(primary, "msg-001");
+            await sessionError(primary, OVERFLOW_ERROR);
+            await message(primary, "msg-001", OVERFLOW_ERROR);
+            expect(live).toEqual([hint]);
+
+            await message(primary, "msg-002", OVERFLOW_ERROR);
+            await sessionError(primary, OVERFLOW_ERROR);
+            expect(live).toEqual([hint, hint]);
+
+            await message(primary, "msg-003", { statusCode: 429, message: OVERFLOW_ERROR });
+            await message(primary, "msg-004", { statusCode: 503, message: "Service unavailable" });
+            await create(child, "Task child");
+            await create(hidden, "magic-context-historian");
+            await message(child, "msg-005", OVERFLOW_ERROR);
+            await message(hidden, "msg-006", OVERFLOW_ERROR);
+            expect(live).toEqual([hint, hint]);
+            expect(other).toEqual([]);
+            expect(
+                drainNotifications(0, primary, { sessionOnly: true }).some(
+                    ({ payload }) => payload.message === hint,
+                ),
+            ).toBe(false);
+        } finally {
+            for (const unregister of detach) unregister();
+        }
     });
 
     it("uses model identity carried by session.error instead of a prior session model", async () => {

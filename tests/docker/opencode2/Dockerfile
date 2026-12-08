@@ -1,8 +1,10 @@
-# Magic Context — pinned OpenCode 2.0.22 end-to-end image.
+# Magic Context — exact OpenCode 2.0.22 and 2.1.0 end-to-end image lanes.
 #
 # Local/CI command (the wrapper builds the exact plugin artifact first):
 #   tests/docker/opencode2/run.sh
 FROM debian:bookworm-slim
+ARG OPENCODE2_VERSION=2.0.22
+ENV OPENCODE2_VERSION=${OPENCODE2_VERSION}
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
@@ -16,15 +18,26 @@ RUN apt-get update && apt-get install -y \
     util-linux \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://bun.sh/install | bash
+# The installer downloads a release asset from GitHub, which now and then
+# answers 5xx for a minute. Try again a few times before failing the build.
+# A failed download of the installer itself leaves the pipe's exit status at
+# zero, so success also needs the binary to be there.
+RUN for attempt in 1 2 3 4 5; do \
+        if curl -fsSL https://bun.sh/install | bash && [ -x "$HOME/.bun/bin/bun" ]; then break; fi; \
+        if [ "$attempt" = 5 ]; then echo "bun install failed 5 times" >&2; exit 1; fi; \
+        sleep $((attempt * 20)); \
+    done
 ENV PATH="/root/.bun/bin:/test/host/node_modules/.bin:$PATH"
 
 # The wrapper and native Linux binary are both explicit exact pins. Installing
 # @opencode/client only equips the lane driver; product code never imports it.
-RUN mkdir -p /test/host && npm install --prefix /test/host --no-audit --no-fund \
-    @opencode/cli@2.0.22 \
-    @opencode/cli-linux-x64@2.0.22 \
-    @opencode/client@2.0.22
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN mkdir -p /test/host && npm-install-retry "OpenCode ${OPENCODE2_VERSION} host" /test/host/node_modules \
+    sh -c 'test -f /test/host/node_modules/@opencode/client/package.json && exec opencode2 --version' -- \
+    --prefix /test/host --no-audit --no-fund \
+    @opencode/cli@${OPENCODE2_VERSION} \
+    @opencode/cli-linux-x64@${OPENCODE2_VERSION} \
+    @opencode/client@${OPENCODE2_VERSION}
 
 # Reconstruct the files npm publishes. The Docker build consumes the locally
 # built dist plus the raw TUI sources rather than the registry release.
@@ -43,7 +56,9 @@ COPY packages/plugin/src/features/magic-context/dreamer/task-registry.ts /test/m
 RUN cd /test/mc-package \
     && npm pack --ignore-scripts --silent > /test/plugin-tarball-name \
     && mkdir -p /test/mc-install \
-    && npm install --prefix /test/mc-install --no-audit --no-fund \
+    && npm-install-retry "OpenCode 2 plugin tarball" /test/mc-install/node_modules \
+        test -f /test/mc-install/node_modules/@cortexkit/opencode-magic-context/dist/v2/server.js -- \
+        --prefix /test/mc-install --no-audit --no-fund \
         "/test/mc-package/$(cat /test/plugin-tarball-name)"
 
 COPY packages/e2e-tests/src/opencode2-runner/plugin-activation.ts /test/plugin-activation.ts

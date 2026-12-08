@@ -31,7 +31,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && rm -rf /var/lib/apt/lists/*
 
 # Bun (for `bunx --bun` plugin invocations matching real-user paths).
-RUN curl -fsSL https://bun.sh/install | bash
+# The installer downloads a release asset from GitHub, which now and then
+# answers 5xx for a minute. Try again a few times before failing the build.
+# A failed download of the installer itself leaves the pipe's exit status at
+# zero, so success also needs the binary to be there.
+RUN for attempt in 1 2 3 4 5; do \
+        if curl -fsSL https://bun.sh/install | bash && [ -x "$HOME/.bun/bin/bun" ]; then break; fi; \
+        if [ "$attempt" = 5 ]; then echo "bun install failed 5 times" >&2; exit 1; fi; \
+        sleep $((attempt * 20)); \
+    done
 ENV PATH="/root/.bun/bin:$PATH"
 
 # OpenCode standalone install (matches the official curl|bash path).
@@ -43,9 +51,11 @@ ENV PATH="/root/.opencode/bin:$PATH"
 # package and it works well for deterministic multi-turn tests.
 # Install into /test so aimock-server.cjs (also in /test) can require()
 # it directly without NODE_PATH gymnastics.
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
 RUN mkdir -p /test && cd /test && \
     npm init -y > /dev/null && \
-    npm install --silent --no-audit --no-fund @copilotkit/aimock
+    npm-install-retry "aimock" /test/node_modules test -f node_modules/@copilotkit/aimock/package.json -- \
+        --no-audit --no-fund @copilotkit/aimock
 
 # Test project — needs to be a git repo so Magic Context's project
 # identity resolution (git root commit hash) works the same way it
@@ -78,15 +88,16 @@ COPY packages/cli/package.json /test/mc-cli/package.json
 RUN apt-get update && apt-get install -y python3 build-essential \
     && rm -rf /var/lib/apt/lists/*
 RUN cd /test/mc-cli && \
-    npm install --omit=dev --no-audit --no-fund --workspaces=false \
-        --no-package-lock --legacy-peer-deps 2>&1 | tail -5
+    npm-install-retry "Magic Context CLI runtime dependencies" /test/mc-cli/node_modules \
+        node dist/index.js --version -- --omit=dev --no-audit --no-fund --workspaces=false \
+        --no-package-lock --legacy-peer-deps
 # Symlink `magic-context` onto PATH so `magic-context doctor --harness
 # opencode` resolves the way it does after a global install.
 RUN chmod +x /test/mc-cli/dist/index.js && \
     ln -s /test/mc-cli/dist/index.js /usr/local/bin/magic-context
 
 # Test scripts and aimock fixtures.
-COPY tests/docker/test-opencode-e2e.sh /test/test-opencode-e2e.sh
+COPY tests/docker/test-opencode-e2e.sh tests/docker/opencode1-offline.sh /test/
 COPY tests/docker/fixtures/aimock-opencode.cjs /test/aimock-server.cjs
 RUN chmod +x /test/test-opencode-e2e.sh
 

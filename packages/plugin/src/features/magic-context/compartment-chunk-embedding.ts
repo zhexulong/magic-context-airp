@@ -7,6 +7,7 @@ import {
 import { getHarness } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
+import { isKnownAutocommit } from "../../shared/sqlite-helpers";
 import { isSynapseEmbeddingTruncated } from "./memory/embedding-synapse";
 import { messageFtsOrdinalRangeIsMapped } from "./message-fts-rowid-map";
 import { recursiveCharacterSplit } from "./recursive-text-splitter";
@@ -36,6 +37,9 @@ interface ExistingChunkHashRow {
 }
 
 interface SearchChunkRow {
+    rowId: number;
+    startTime: number | null;
+    endTime: number | null;
     compartmentId: number;
     sessionId: string;
     title: string;
@@ -52,7 +56,49 @@ interface SearchChunkRow {
 
 interface SearchPoolProbeRow {
     rowCount: number;
-    maxRowId: number | null;
+    maxRowId: number;
+    rowIdSum: number;
+    metadata: Map<number, SearchScopeMetadataRow>;
+    ids: readonly number[];
+}
+
+interface SearchScopeMetadataRow {
+    readonly [column: string]: number | string | null;
+    readonly rowId: number;
+}
+
+const SEARCH_SCOPE_METADATA_FIELDS = [
+    "rowId",
+    "compartmentId",
+    "sessionId",
+    "projectPath",
+    "harness",
+    "windowIndex",
+    "windowStart",
+    "windowEnd",
+    "chunkHash",
+    "modelId",
+    "dims",
+    "createdAt",
+    "vectorBytes",
+    "compartmentSessionId",
+    "title",
+    "compartmentStart",
+    "compartmentEnd",
+    "startTime",
+    "endTime",
+] as const;
+
+/**
+ * Count, highest id and id sum of every chunk row of one session, across all
+ * projects and models. `idx_cce_session` covers it, so reading it never visits
+ * the table rows that hold the vectors. Inserts and deletes change it; an
+ * in-place metadata edit (a window renumber, a title change) does not.
+ */
+interface SessionChunkSignature {
+    rowCount: number;
+    maxRowId: number;
+    rowIdSum: number;
 }
 
 interface DecodedSearchPoolEntry {
@@ -60,7 +106,16 @@ interface DecodedSearchPoolEntry {
     key: string;
     rowCount: number;
     maxRowId: number;
+    rowIdSum: number;
+    metadata: Map<number, SearchScopeMetadataRow>;
+    ids: readonly number[];
     rows: StoredCompartmentChunkEmbedding[];
+    /** Decoded row per row id; null for a row the search read excludes. */
+    decodedById: Map<number, StoredCompartmentChunkEmbedding | null>;
+    /** The session signature read before the probe that built this entry. */
+    sessionSignature: SessionChunkSignature;
+    /** When a probe last compared every row's metadata (performance.now()). */
+    fullProbeAt: number;
     byteSize: number;
 }
 
@@ -123,16 +178,27 @@ export const MESSAGE_FTS_CHUNK_LOAD_SQL = `SELECT map.message_ordinal AS message
  ORDER BY map.message_ordinal ASC`;
 
 const loadFtsRowsStatements = new WeakMap<Database, PreparedStatement>();
-const searchPoolCompartmentStatements = new WeakMap<Database, PreparedStatement>();
+const searchPoolDates = new WeakMap<
+    StoredCompartmentChunkEmbedding,
+    {
+        startTime: number | null;
+        endTime: number | null;
+    }
+>();
 const existingHashStatements = new WeakMap<Database, PreparedStatement>();
 const existingHashByProjectStatements = new WeakMap<Database, PreparedStatement>();
 const deleteByCompartmentStatements = new WeakMap<Database, PreparedStatement>();
 const insertEmbeddingStatements = new WeakMap<Database, PreparedStatement>();
 const renumberEmbeddingWindowStatements = new WeakMap<Database, PreparedStatement>();
-const searchRowsStatements = new WeakMap<Database, PreparedStatement>();
-const searchRowsByModelStatements = new WeakMap<Database, PreparedStatement>();
-const datedSearchRowsByModelStatements = new WeakMap<Database, PreparedStatement>();
+const searchRowsByIdStatements = new WeakMap<Database, PreparedStatement>();
 const searchPoolProbeStatements = new WeakMap<Database, PreparedStatement>();
+const sessionSignatureStatements = new WeakMap<Database, PreparedStatement>();
+const sessionPrefixStatements = new WeakMap<Database, PreparedStatement>();
+const revisionStatements = new WeakMap<
+    Database,
+    { version: PreparedStatement; changes: PreparedStatement }
+>();
+const pendingSearchPools = new WeakMap<Database, Map<string, Promise<void>>>();
 const backfillCandidateStatements = new WeakMap<Database, PreparedStatement>();
 const shadowBackfillCandidateStatements = new WeakMap<Database, PreparedStatement>();
 
@@ -140,6 +206,23 @@ const DECODED_SEARCH_POOL_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 const decodedSearchPools = new WeakMap<Database, Map<string, DecodedSearchPoolEntry>>();
 const decodedSearchPoolLru = new Map<DecodedSearchPoolEntry, true>();
 let decodedSearchPoolBytes = 0;
+const searchPoolStats = {
+    fullRebuilds: 0,
+    appends: 0,
+    partialRefreshes: 0,
+    rowsDecoded: 0,
+    probes: 0,
+    tailProbes: 0,
+    endProbes: 0,
+    probeMs: 0,
+    probePages: 0,
+};
+
+export function _getCompartmentChunkSearchCacheStatsForTests(): typeof searchPoolStats & {
+    bytes: number;
+} {
+    return { ...searchPoolStats, bytes: decodedSearchPoolBytes };
+}
 
 function getLoadFtsRowsStatement(db: Database): PreparedStatement {
     let stmt = loadFtsRowsStatements.get(db);
@@ -181,6 +264,9 @@ function getDeleteByCompartmentStatement(db: Database): PreparedStatement {
 function getInsertEmbeddingStatement(db: Database): PreparedStatement {
     let stmt = insertEmbeddingStatements.get(db);
     if (!stmt) {
+        // Vectors/dims are immutable at a rowid: refresh by deleting and inserting
+        // new rows. In-place window_index/project_path/harness repairs are
+        // observed by the search scope probe. The writer guard enforces this rule.
         stmt = db.prepare(
             `INSERT INTO compartment_chunk_embeddings (
                 compartment_id, session_id, project_path, harness, window_index,
@@ -211,78 +297,235 @@ function getRenumberEmbeddingWindowStatement(db: Database): PreparedStatement {
 function getSearchPoolProbeStatement(db: Database): PreparedStatement {
     let stmt = searchPoolProbeStatements.get(db);
     if (!stmt) {
-        // idx_cce_project_model bounds this to one project/model pool, with the
-        // session predicate applied before aggregation. Excluding vector keeps
-        // steady-state searches from reading or decoding blobs.
+        // Existing session and project/model indexes bound the scan; neither
+        // covers all scope fields and metadata. length(BLOB) skips overflow payload.
         stmt = db.prepare(
-            `SELECT COUNT(*) AS rowCount, MAX(id) AS maxRowId
-             FROM compartment_chunk_embeddings
-             WHERE session_id = ? AND project_path = ? AND model_id = ?`,
+            `SELECT e.id AS rowId, e.compartment_id AS compartmentId,
+                    e.session_id AS sessionId, e.project_path AS projectPath, e.harness AS harness,
+                    e.window_index AS windowIndex, e.start_ordinal AS windowStart,
+                    e.end_ordinal AS windowEnd, e.chunk_hash AS chunkHash,
+                    e.model_id AS modelId, e.dims AS dims, e.created_at AS createdAt,
+                    length(e.vector) AS vectorBytes,
+                    c.session_id AS compartmentSessionId, c.title AS title,
+                    c.start_message AS compartmentStart, c.end_message AS compartmentEnd,
+                    start_map.message_time_ms AS startTime, end_map.message_time_ms AS endTime
+             FROM compartment_chunk_embeddings e
+             LEFT JOIN compartments c ON c.id = e.compartment_id
+             LEFT JOIN message_fts_rowid_map start_map
+               ON start_map.session_id = c.session_id AND start_map.message_ordinal = c.start_message
+             LEFT JOIN message_fts_rowid_map end_map
+               ON end_map.session_id = c.session_id AND end_map.message_ordinal = c.end_message
+             WHERE e.session_id = ? AND e.project_path = ? AND e.model_id = ? AND e.id > ?
+             ORDER BY e.id ASC LIMIT 512`,
         );
         searchPoolProbeStatements.set(db, stmt);
     }
     return stmt;
 }
 
-/** Current title and range of every compartment in one decoded search pool. */
-function getSearchPoolCompartmentStatement(db: Database): PreparedStatement {
-    let stmt = searchPoolCompartmentStatements.get(db);
-    if (!stmt) {
-        stmt = db.prepare(
-            `SELECT id, title, start_message AS startOrdinal, end_message AS endOrdinal
-             FROM compartments
-             WHERE id IN (
-                 SELECT compartment_id FROM compartment_chunk_embeddings
-                 WHERE session_id = ? AND project_path = ? AND model_id = ?
-             )`,
-        );
-        searchPoolCompartmentStatements.set(db, stmt);
+function sameScopeMetadata(left: SearchScopeMetadataRow, right: SearchScopeMetadataRow): boolean {
+    for (let index = 0; index < SEARCH_SCOPE_METADATA_FIELDS.length; index++) {
+        const key = SEARCH_SCOPE_METADATA_FIELDS[index];
+        if (left[key] !== right[key]) return false;
     }
-    return stmt;
+    return true;
 }
 
 /**
- * The decoded pool is validated against the embedding rows only, but each row
- * also carries its compartment's title and range, which a coordinate rebase
- * rewrites in place without touching embeddings. Re-read those few columns on
- * every cache hit so expansion pointers and the ordinal cutoff use the stored
- * ranges, and drop rows whose compartment no longer exists.
+ * Read the metadata of the scope's rows and reuse every unchanged record from
+ * `previous`. With `tailOnly`, the caller has already established that no row
+ * at or below `previous.maxRowId` was inserted or deleted, so only rows above
+ * it are read; in-place edits of the older rows are then not seen until the
+ * next full probe.
  */
-function refreshPoolCompartmentFields(
+async function probeSearchScope(
     db: Database,
     sessionId: string,
     projectPath: string,
     modelId: string,
-    rows: StoredCompartmentChunkEmbedding[],
-): StoredCompartmentChunkEmbedding[] {
-    const current = new Map<number, { title: string; startOrdinal: number; endOrdinal: number }>();
-    for (const row of getSearchPoolCompartmentStatement(db).all(
-        sessionId,
-        projectPath,
-        modelId,
-    ) as { id: number; title: string; startOrdinal: number; endOrdinal: number }[]) {
-        current.set(row.id, row);
-    }
-    let missing = false;
-    for (const row of rows) {
-        const compartment = current.get(row.compartmentId);
-        if (!compartment) {
-            missing = true;
-            continue;
+    previous?: SearchPoolProbeRow,
+    options: { tailOnly?: boolean; signal?: AbortSignal } = {},
+): Promise<SearchPoolProbeRow> {
+    const started = performance.now();
+    const tailOnly = options.tailOnly === true && previous !== undefined;
+    if (tailOnly) searchPoolStats.tailProbes++;
+    else searchPoolStats.probes++;
+    const probe: SearchPoolProbeRow = {
+        rowCount: tailOnly ? previous.rowCount : 0,
+        maxRowId: tailOnly ? previous.maxRowId : 0,
+        rowIdSum: tailOnly ? previous.rowIdSum : 0,
+        metadata: previous?.metadata ?? new Map(),
+        ids: previous?.ids ?? [],
+    };
+    let copied = previous === undefined;
+    let oldIndex = tailOnly ? previous.ids.length : 0;
+    // Reuse unchanged records and the map itself. A warm probe must not allocate
+    // another full metadata pool and force a large main-thread garbage collection.
+    const writable = () => {
+        if (!copied) {
+            probe.metadata = new Map(probe.metadata);
+            copied = true;
         }
-        row.title = compartment.title;
-        row.startOrdinal = compartment.startOrdinal;
-        row.endOrdinal = compartment.endOrdinal;
+        return probe.metadata;
+    };
+    await yieldSearchPool();
+    for (;;) {
+        options.signal?.throwIfAborted();
+        const rows = getSearchPoolProbeStatement(db).all(
+            sessionId,
+            projectPath,
+            modelId,
+            probe.maxRowId,
+        ) as SearchScopeMetadataRow[];
+        searchPoolStats.probePages++;
+        if (rows.length === 0) {
+            if (previous) {
+                while (oldIndex < previous.ids.length) writable().delete(previous.ids[oldIndex++]);
+            }
+            if (copied) probe.ids = [...probe.metadata.keys()].sort((a, b) => a - b);
+            searchPoolStats.probeMs += performance.now() - started;
+            return probe;
+        }
+        for (const row of rows) {
+            probe.rowCount++;
+            probe.maxRowId = row.rowId;
+            probe.rowIdSum += row.rowId;
+            if (previous) {
+                while (oldIndex < previous.ids.length && previous.ids[oldIndex] < row.rowId) {
+                    writable().delete(previous.ids[oldIndex++]);
+                }
+            }
+            if (previous && previous.ids[oldIndex] === row.rowId) {
+                const old = previous.metadata.get(row.rowId);
+                if (!old || !sameScopeMetadata(old, row)) {
+                    writable().set(row.rowId, row);
+                }
+                oldIndex++;
+            } else writable().set(row.rowId, row);
+        }
+        await yieldSearchPool();
     }
-    return missing ? rows.filter((row) => current.has(row.compartmentId)) : rows;
 }
 
-function getSearchRowsStatement(db: Database, withModel: boolean): PreparedStatement {
-    const map = withModel ? searchRowsByModelStatements : searchRowsStatements;
-    let stmt = map.get(db);
+function getSessionSignatureStatement(db: Database): PreparedStatement {
+    let stmt = sessionSignatureStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            `SELECT e.compartment_id AS compartmentId,
+            `SELECT COUNT(*) AS rowCount, COALESCE(MAX(id), 0) AS maxRowId,
+                    COALESCE(SUM(id), 0) AS rowIdSum
+             FROM compartment_chunk_embeddings WHERE session_id = ?`,
+        );
+        sessionSignatureStatements.set(db, stmt);
+    }
+    return stmt;
+}
+
+function readSessionChunkSignature(db: Database, sessionId: string): SessionChunkSignature {
+    const row = getSessionSignatureStatement(db).get(sessionId) as SessionChunkSignature | null;
+    return {
+        rowCount: Number(row?.rowCount ?? 0),
+        maxRowId: Number(row?.maxRowId ?? 0),
+        rowIdSum: Number(row?.rowIdSum ?? 0),
+    };
+}
+
+function sameSessionSignature(left: SessionChunkSignature, right: SessionChunkSignature): boolean {
+    return (
+        left.rowCount === right.rowCount &&
+        left.maxRowId === right.maxRowId &&
+        left.rowIdSum === right.rowIdSum
+    );
+}
+
+/** True when the session's rows up to the signature's highest id are still exactly those rows. */
+function sessionPrefixUnchanged(
+    db: Database,
+    sessionId: string,
+    signature: SessionChunkSignature,
+): boolean {
+    let stmt = sessionPrefixStatements.get(db);
+    if (!stmt) {
+        stmt = db.prepare(
+            `SELECT COUNT(*) AS rowCount, COALESCE(SUM(id), 0) AS rowIdSum
+             FROM compartment_chunk_embeddings WHERE session_id = ? AND id <= ?`,
+        );
+        sessionPrefixStatements.set(db, stmt);
+    }
+    const row = stmt.get(sessionId, signature.maxRowId) as {
+        rowCount: number;
+        rowIdSum: number;
+    } | null;
+    return (
+        Number(row?.rowCount ?? 0) === signature.rowCount &&
+        Number(row?.rowIdSum ?? 0) === signature.rowIdSum
+    );
+}
+
+/**
+ * Every write to the database since the last call is visible as a change of
+ * one of these: `data_version` changes when another connection commits, and
+ * `total_changes()` counts this connection's own row changes.
+ */
+function readDatabaseRevision(db: Database): string | null {
+    let statements = revisionStatements.get(db);
+    if (!statements) {
+        statements = {
+            version: db.prepare("PRAGMA data_version"),
+            changes: db.prepare(
+                "SELECT total_changes() AS changes, (SELECT schema_version FROM pragma_schema_version) AS schemaVersion",
+            ),
+        };
+        revisionStatements.set(db, statements);
+    }
+    const version = statements.version.get() as { data_version?: number } | null;
+    const changes = statements.changes.get() as { changes?: number; schemaVersion?: number } | null;
+    // Without both counters nothing proves the absence of writes.
+    if (
+        typeof version?.data_version !== "number" ||
+        typeof changes?.changes !== "number" ||
+        typeof changes.schemaVersion !== "number"
+    )
+        return null;
+    return `${version.data_version}:${changes.changes}:${changes.schemaVersion}`;
+}
+
+function sameSearchScope(left: SearchPoolProbeRow, right: SearchPoolProbeRow): boolean {
+    return (
+        left.rowCount === right.rowCount &&
+        left.maxRowId === right.maxRowId &&
+        left.rowIdSum === right.rowIdSum &&
+        (left.metadata === right.metadata ||
+            [...left.metadata].every(([id, value]) => right.metadata.get(id) === value))
+    );
+}
+
+/** Missing endpoint mappings and SQL NULL times cannot satisfy an inclusive overlap. */
+function filterSearchPoolDates(
+    rows: StoredCompartmentChunkEmbedding[],
+    dateRange: { from: number; to: number } | null,
+): StoredCompartmentChunkEmbedding[] {
+    if (dateRange === null) return rows;
+    return rows.filter((row) => {
+        const compartment = searchPoolDates.get(row);
+        return (
+            compartment !== undefined &&
+            compartment.startTime !== null &&
+            compartment.endTime !== null &&
+            compartment.startTime <= dateRange.to &&
+            compartment.endTime >= dateRange.from
+        );
+    });
+}
+
+/** Rows the search read decodes per statement; the loader yields between batches. */
+const SEARCH_READ_BATCH = 16;
+
+function getSearchRowsByIdStatement(db: Database): PreparedStatement {
+    let stmt = searchRowsByIdStatements.get(db);
+    if (!stmt) {
+        stmt = db.prepare(
+            `SELECT e.id AS rowId, e.compartment_id AS compartmentId,
+                    start_map.message_time_ms AS startTime, end_map.message_time_ms AS endTime,
                     e.session_id AS sessionId,
                     c.title AS title,
                     c.start_message AS compartmentStart,
@@ -295,51 +538,20 @@ function getSearchRowsStatement(db: Database, withModel: boolean): PreparedState
                     e.dims AS dims,
                     e.vector AS vector
              FROM compartment_chunk_embeddings e
-             JOIN compartments c ON c.id = e.compartment_id
+              JOIN compartments c ON c.id = e.compartment_id
+              LEFT JOIN message_fts_rowid_map start_map
+                ON start_map.session_id = c.session_id AND start_map.message_ordinal = c.start_message
+              LEFT JOIN message_fts_rowid_map end_map
+                ON end_map.session_id = c.session_id AND end_map.message_ordinal = c.end_message
              WHERE e.session_id = ?
                AND e.project_path = ?
-               ${withModel ? "AND e.model_id = ?" : ""}
-             ORDER BY e.compartment_id ASC, e.window_index ASC`,
+               AND e.model_id = ?
+               AND e.id IN (${Array.from({ length: SEARCH_READ_BATCH }, () => "?").join(", ")})
+             ORDER BY e.id ASC`,
         );
-        map.set(db, stmt);
+        searchRowsByIdStatements.set(db, stmt);
     }
     return stmt;
-}
-
-function getDatedSearchRowsByModelStatement(db: Database): PreparedStatement {
-    let statement = datedSearchRowsByModelStatements.get(db);
-    if (!statement) {
-        statement = db.prepare(
-            `SELECT e.compartment_id AS compartmentId,
-                    e.session_id AS sessionId,
-                    c.title AS title,
-                    c.start_message AS compartmentStart,
-                    c.end_message AS compartmentEnd,
-                    e.window_index AS windowIndex,
-                    e.start_ordinal AS windowStart,
-                    e.end_ordinal AS windowEnd,
-                    e.chunk_hash AS chunkHash,
-                    e.model_id AS modelId,
-                    e.dims AS dims,
-                    e.vector AS vector
-               FROM compartment_chunk_embeddings e
-               JOIN compartments c ON c.id = e.compartment_id
-               JOIN message_fts_rowid_map AS start_map
-                 ON start_map.session_id = c.session_id
-                AND start_map.message_ordinal = c.start_message
-               JOIN message_fts_rowid_map AS end_map
-                 ON end_map.session_id = c.session_id
-                AND end_map.message_ordinal = c.end_message
-              WHERE e.session_id = ?
-                AND e.project_path = ?
-                AND e.model_id = ?
-                AND start_map.message_time_ms <= ?
-                AND end_map.message_time_ms >= ?
-              ORDER BY e.compartment_id ASC, e.window_index ASC`,
-        );
-        datedSearchRowsByModelStatements.set(db, statement);
-    }
-    return statement;
 }
 
 function getBackfillCandidateStatement(db: Database): PreparedStatement {
@@ -425,11 +637,11 @@ function touchDecodedSearchPoolEntry(entry: DecodedSearchPoolEntry): void {
 function estimateDecodedSearchPoolBytes(rows: readonly StoredCompartmentChunkEmbedding[]): number {
     let bytes = 0;
     for (const row of rows) {
-        // Vectors dominate, but include a conservative allowance for the row
-        // object and UTF-16 metadata so the process-wide budget remains real.
+        // Include row/vector wrappers, endpoint timestamp metadata and UTF-16
+        // strings as well as payload bytes in the process-wide memory budget.
         bytes +=
             row.vector.byteLength +
-            256 +
+            384 +
             2 *
                 (row.sessionId.length +
                     row.title.length +
@@ -442,9 +654,11 @@ function estimateDecodedSearchPoolBytes(rows: readonly StoredCompartmentChunkEmb
 function cacheDecodedSearchPool(
     pool: Map<string, DecodedSearchPoolEntry>,
     key: string,
-    rowCount: number,
-    maxRowId: number,
+    probe: SearchPoolProbeRow,
     rows: StoredCompartmentChunkEmbedding[],
+    decodedById: Map<number, StoredCompartmentChunkEmbedding | null>,
+    sessionSignature: SessionChunkSignature,
+    fullProbeAt: number,
 ): void {
     const existing = pool.get(key);
     if (existing) removeDecodedSearchPoolEntry(existing);
@@ -452,11 +666,22 @@ function cacheDecodedSearchPool(
     const entry: DecodedSearchPoolEntry = {
         pool,
         key,
-        rowCount,
-        maxRowId,
+        ...probe,
         rows,
+        decodedById,
+        sessionSignature,
+        fullProbeAt,
         byteSize: estimateDecodedSearchPoolBytes(rows),
     };
+    // Sorted id list plus one decoded-row map entry per id.
+    entry.byteSize += probe.ids.length * 24;
+    for (const metadata of probe.metadata.values()) {
+        entry.byteSize += 320;
+        for (const key of SEARCH_SCOPE_METADATA_FIELDS) {
+            const value = metadata[key];
+            if (typeof value === "string") entry.byteSize += 2 * value.length;
+        }
+    }
     pool.set(key, entry);
     decodedSearchPoolLru.set(entry, true);
     decodedSearchPoolBytes += entry.byteSize;
@@ -470,18 +695,6 @@ function cacheDecodedSearchPool(
     }
 }
 
-function invalidateDecodedSearchPools(
-    db: Database,
-    predicate: (keyParts: readonly [string, string, string]) => boolean,
-): void {
-    const pool = decodedSearchPools.get(db);
-    if (!pool) return;
-    for (const [key, entry] of [...pool.entries()]) {
-        const parsed = JSON.parse(key) as [string, string, string];
-        if (predicate(parsed)) removeDecodedSearchPoolEntry(entry);
-    }
-}
-
 /** Clear process-level decoded vectors between isolated test cases. */
 export function _resetCompartmentChunkSearchCacheForTests(): void {
     for (const entry of [...decodedSearchPoolLru.keys()]) {
@@ -489,6 +702,9 @@ export function _resetCompartmentChunkSearchCacheForTests(): void {
     }
     decodedSearchPoolLru.clear();
     decodedSearchPoolBytes = 0;
+    lastChunkPoolWarm = null;
+    for (const key of Object.keys(searchPoolStats) as (keyof typeof searchPoolStats)[])
+        searchPoolStats[key] = 0;
 }
 
 function isFinitePositiveInteger(value: unknown): value is number {
@@ -976,115 +1192,423 @@ export function replaceCompartmentChunkEmbeddings(
             );
         }
     }).immediate();
-    invalidateDecodedSearchPools(
-        db,
-        ([sessionId, projectPath, cachedModelId]) =>
-            sessionId === rows[0].sessionId &&
-            projectPath === rows[0].projectPath &&
-            cachedModelId === modelId,
-    );
 }
 
-export function loadCompartmentChunkEmbeddingsForSearch(
+const yieldSearchPool = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function searchPoolInTransaction(db: Database): boolean {
+    const connection = db as unknown as { inTransaction?: boolean; isTransaction?: boolean };
+    return connection.inTransaction === true || connection.isTransaction === true;
+}
+
+/** Where one pool refresh spent its time. Holds counts and durations only. */
+export interface CompartmentChunkPoolRefreshTimings {
+    probeMs: number;
+    readMs: number;
+    decodeMs: number;
+    probedRows: number;
+    decodedRows: number;
+    attempts: number;
+}
+
+function emptyRefreshTimings(): CompartmentChunkPoolRefreshTimings {
+    return { probeMs: 0, readMs: 0, decodeMs: 0, probedRows: 0, decodedRows: 0, attempts: 0 };
+}
+
+interface RefreshOptions {
+    /**
+     * A refresh outside any search. It trusts the session's unchanged rows: when
+     * no row at or below the cached highest id was inserted or deleted it probes
+     * only newer rows, and it checks for writes that landed while it ran with
+     * the session signature alone. An in-place metadata edit is then picked up
+     * by the next full probe; {@link warmCompartmentChunkSearchPool} runs one at
+     * least every CHUNK_POOL_FULL_PROBE_INTERVAL_MS.
+     */
+    background?: boolean;
+    signal?: AbortSignal;
+    timings?: CompartmentChunkPoolRefreshTimings;
+}
+
+function decodeSearchRow(row: SearchChunkRow): StoredCompartmentChunkEmbedding | null {
+    if (
+        typeof row.compartmentId !== "number" ||
+        typeof row.sessionId !== "string" ||
+        typeof row.title !== "string" ||
+        typeof row.compartmentStart !== "number" ||
+        typeof row.compartmentEnd !== "number" ||
+        typeof row.windowIndex !== "number" ||
+        typeof row.windowStart !== "number" ||
+        typeof row.windowEnd !== "number" ||
+        typeof row.chunkHash !== "string" ||
+        typeof row.modelId !== "string" ||
+        typeof row.dims !== "number" ||
+        !(row.vector instanceof Uint8Array || row.vector instanceof ArrayBuffer)
+    )
+        return null;
+    const decoded: StoredCompartmentChunkEmbedding = {
+        compartmentId: row.compartmentId,
+        sessionId: row.sessionId,
+        title: row.title,
+        startOrdinal: row.compartmentStart,
+        endOrdinal: row.compartmentEnd,
+        windowIndex: row.windowIndex,
+        windowStartOrdinal: row.windowStart,
+        windowEndOrdinal: row.windowEnd,
+        chunkHash: row.chunkHash,
+        modelId: row.modelId,
+        dims: row.dims,
+        vector: toFloat32Array(row.vector),
+    };
+    searchPoolDates.set(decoded, { startTime: row.startTime, endTime: row.endTime });
+    return decoded;
+}
+
+/**
+ * Bring one scope's decoded pool up to date and return its rows.
+ *
+ * Vectors and dimensions are immutable at a rowid (refreshes delete and insert
+ * new rows; the writer guard test enforces it), and every other field a decoded
+ * row carries is part of the probed metadata. So a row whose metadata record is
+ * unchanged keeps its decoded vector, and only new or changed rows are read and
+ * decoded.
+ */
+async function refreshDecodedSearchPool(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+    options: RefreshOptions = {},
+): Promise<StoredCompartmentChunkEmbedding[]> {
+    const key = searchPoolKey(sessionId, projectPath, modelId);
+    const pool = getDecodedSearchPool(db);
+    const timings = options.timings ?? emptyRefreshTimings();
+    const { signal } = options;
+    for (;;) {
+        signal?.throwIfAborted();
+        timings.attempts++;
+        const inTransaction = searchPoolInTransaction(db);
+        // Both are read before the probe, so neither can describe a newer state
+        // than the rows read below.
+        const revision = readDatabaseRevision(db);
+        const sessionSignature = readSessionChunkSignature(db, sessionId);
+        const previous = pool.get(key);
+        const tailOnly =
+            options.background === true &&
+            !inTransaction &&
+            previous !== undefined &&
+            sessionPrefixUnchanged(db, sessionId, previous.sessionSignature);
+        const probeStarted = performance.now();
+        const probe = await probeSearchScope(db, sessionId, projectPath, modelId, previous, {
+            tailOnly,
+            signal,
+        });
+        timings.probeMs += performance.now() - probeStarted;
+        timings.probedRows = probe.rowCount;
+        const fullProbeAt = tailOnly && previous ? previous.fullProbeAt : probeStarted;
+        // Another scope may evict the snapshot while the probe yields. Re-read
+        // the retained entry before touching the LRU or reusing cached vectors.
+        const cached = pool.get(key);
+        if (!inTransaction && cached && sameSearchScope(cached, probe)) {
+            cached.sessionSignature = sessionSignature;
+            cached.fullProbeAt = Math.max(cached.fullProbeAt, fullProbeAt);
+            touchDecodedSearchPoolEntry(cached);
+            return cached.rows;
+        }
+
+        // A transaction-local view must not reuse or publish cached rows. An
+        // evicted `previous` still holds valid decoded rows for its records.
+        const reusable = inTransaction ? undefined : previous;
+        const decodedById = new Map<number, StoredCompartmentChunkEmbedding | null>();
+        const missing: number[] = [];
+        for (const id of probe.ids) {
+            const prior =
+                reusable !== undefined && reusable.metadata.get(id) === probe.metadata.get(id)
+                    ? reusable.decodedById.get(id)
+                    : undefined;
+            if (prior === undefined) missing.push(id);
+            else decodedById.set(id, prior);
+        }
+        if (!reusable || missing.length === probe.ids.length) searchPoolStats.fullRebuilds++;
+        else if (
+            probe.ids.length - missing.length === reusable.ids.length &&
+            missing.every((id) => id > reusable.maxRowId)
+        )
+            searchPoolStats.appends++;
+        else searchPoolStats.partialRefreshes++;
+
+        // Yield before the first read as well: callers must never pay a cold
+        // synchronous full-pool allocation before receiving their Promise.
+        await yieldSearchPool();
+        const read = getSearchRowsByIdStatement(db);
+        for (let start = 0; start < missing.length; start += SEARCH_READ_BATCH) {
+            signal?.throwIfAborted();
+            const batch = missing.slice(start, start + SEARCH_READ_BATCH);
+            // Pad the fixed-size id list with an id no row has.
+            const ids = batch.concat(Array(SEARCH_READ_BATCH - batch.length).fill(-1));
+            const readStarted = performance.now();
+            const rows = read.all(sessionId, projectPath, modelId, ...ids) as SearchChunkRow[];
+            const decodeStarted = performance.now();
+            timings.readMs += decodeStarted - readStarted;
+            // A probed row the read does not return (no compartment row, or
+            // deleted since the probe) is recorded as excluded.
+            for (const id of batch) decodedById.set(id, null);
+            for (const row of rows) decodedById.set(row.rowId, decodeSearchRow(row));
+            timings.decodeMs += performance.now() - decodeStarted;
+            timings.decodedRows += rows.length;
+            searchPoolStats.rowsDecoded += rows.length;
+            await yieldSearchPool();
+        }
+
+        // Discard a read that raced a write and retry, rather than publishing a
+        // mixed or partial pool. No transaction spans a yield on this connection.
+        let unchanged: boolean;
+        if (options.background) {
+            unchanged = sameSessionSignature(
+                readSessionChunkSignature(db, sessionId),
+                sessionSignature,
+            );
+        } else if (revision !== null && readDatabaseRevision(db) === revision) {
+            // Nothing at all was written while this refresh ran.
+            unchanged = true;
+        } else {
+            searchPoolStats.endProbes++;
+            unchanged = sameSearchScope(
+                probe,
+                await probeSearchScope(db, sessionId, projectPath, modelId, probe, { signal }),
+            );
+        }
+        if (!unchanged || searchPoolInTransaction(db) !== inTransaction) continue;
+
+        const decoded: StoredCompartmentChunkEmbedding[] = [];
+        for (const id of probe.ids) {
+            const row = decodedById.get(id);
+            if (row) decoded.push(row);
+        }
+        decoded.sort((a, b) => a.compartmentId - b.compartmentId || a.windowIndex - b.windowIndex);
+        // A transaction-local snapshot must not become a reusable cache entry
+        // after its transaction ends or rolls back.
+        if (!inTransaction)
+            cacheDecodedSearchPool(
+                pool,
+                key,
+                probe,
+                decoded,
+                decodedById,
+                sessionSignature,
+                fullProbeAt,
+            );
+        return decoded;
+    }
+}
+
+/** One refresh per scope at a time; later callers wait for it, then refresh themselves. */
+async function refreshSearchPoolOnce(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+    options: RefreshOptions,
+): Promise<StoredCompartmentChunkEmbedding[]> {
+    const key = searchPoolKey(sessionId, projectPath, modelId);
+    let pending = pendingSearchPools.get(db);
+    if (!pending) {
+        pending = new Map();
+        pendingSearchPools.set(db, pending);
+    }
+    while (pending.has(key)) await pending.get(key);
+    const operation = refreshDecodedSearchPool(db, sessionId, projectPath, modelId, options);
+    // Waiters only need to know the refresh ended. A failed or aborted refresh
+    // belongs to its own caller; each waiter then runs its own.
+    const completion = operation.then(
+        () => {},
+        () => {},
+    );
+    pending.set(key, completion);
+    try {
+        return await operation;
+    } finally {
+        if (pending.get(key) === completion) pending.delete(key);
+    }
+}
+
+export async function loadCompartmentChunkEmbeddingsForSearch(
     db: Database,
     sessionId: string,
     projectPath: string,
     modelId: string,
     dateRange: { from: number; to: number } | null = null,
-): StoredCompartmentChunkEmbedding[] {
+    signal?: AbortSignal,
+): Promise<StoredCompartmentChunkEmbedding[]> {
     if (!modelId) {
         throw new Error("loadCompartmentChunkEmbeddingsForSearch requires a current model id");
     }
-    if (dateRange !== null) {
-        const rows = getDatedSearchRowsByModelStatement(db).all(
-            sessionId,
-            projectPath,
-            modelId,
-            dateRange.to,
-            dateRange.from,
-        ) as SearchChunkRow[];
-        return rows
-            .filter(
-                (row) =>
-                    typeof row.compartmentId === "number" &&
-                    typeof row.sessionId === "string" &&
-                    typeof row.title === "string" &&
-                    typeof row.compartmentStart === "number" &&
-                    typeof row.compartmentEnd === "number" &&
-                    typeof row.windowIndex === "number" &&
-                    typeof row.windowStart === "number" &&
-                    typeof row.windowEnd === "number" &&
-                    typeof row.chunkHash === "string" &&
-                    typeof row.modelId === "string" &&
-                    typeof row.dims === "number" &&
-                    (row.vector instanceof Uint8Array || row.vector instanceof ArrayBuffer),
-            )
-            .map((row) => ({
-                compartmentId: row.compartmentId,
-                sessionId: row.sessionId,
-                title: row.title,
-                startOrdinal: row.compartmentStart,
-                endOrdinal: row.compartmentEnd,
-                windowIndex: row.windowIndex,
-                windowStartOrdinal: row.windowStart,
-                windowEndOrdinal: row.windowEnd,
-                chunkHash: row.chunkHash,
-                modelId: row.modelId,
-                dims: row.dims,
-                vector: toFloat32Array(row.vector),
-            }));
+    const rows = await refreshSearchPoolOnce(db, sessionId, projectPath, modelId, { signal });
+    return filterSearchPoolDates(rows, dateRange);
+}
+
+/** How long a background-warmed pool may go without a probe of every row's metadata. */
+const CHUNK_POOL_FULL_PROBE_INTERVAL_MS = 60_000;
+/** Scopes a background maintainer keeps warm, most recently used last. */
+const TRACKED_SEARCH_POOL_LIMIT = 8;
+const trackedSearchPools = new WeakMap<
+    Database,
+    Map<string, { sessionId: string; projectPath: string; modelId: string }>
+>();
+
+export function trackCompartmentChunkSearchPool(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+): void {
+    let tracked = trackedSearchPools.get(db);
+    if (!tracked) {
+        tracked = new Map();
+        trackedSearchPools.set(db, tracked);
     }
     const key = searchPoolKey(sessionId, projectPath, modelId);
-    const pool = getDecodedSearchPool(db);
-    const probe = getSearchPoolProbeStatement(db).get(sessionId, projectPath, modelId) as
-        | SearchPoolProbeRow
-        | undefined;
-    const rowCount = typeof probe?.rowCount === "number" ? probe.rowCount : 0;
-    const maxRowId = typeof probe?.maxRowId === "number" ? probe.maxRowId : 0;
-    const cached = pool.get(key);
-    if (cached && cached.rowCount === rowCount && cached.maxRowId === maxRowId) {
-        touchDecodedSearchPoolEntry(cached);
-        return refreshPoolCompartmentFields(db, sessionId, projectPath, modelId, cached.rows);
+    tracked.delete(key);
+    tracked.set(key, { sessionId, projectPath, modelId });
+    while (tracked.size > TRACKED_SEARCH_POOL_LIMIT) {
+        const oldest = tracked.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        tracked.delete(oldest);
     }
-    if (cached) removeDecodedSearchPoolEntry(cached);
+}
 
-    const rows = getSearchRowsStatement(db, true).all(
-        sessionId,
-        projectPath,
-        modelId,
-    ) as SearchChunkRow[];
-    const decodedRows = rows
-        .filter(
-            (row) =>
-                typeof row.compartmentId === "number" &&
-                typeof row.sessionId === "string" &&
-                typeof row.title === "string" &&
-                typeof row.compartmentStart === "number" &&
-                typeof row.compartmentEnd === "number" &&
-                typeof row.windowIndex === "number" &&
-                typeof row.windowStart === "number" &&
-                typeof row.windowEnd === "number" &&
-                typeof row.chunkHash === "string" &&
-                typeof row.modelId === "string" &&
-                typeof row.dims === "number" &&
-                (row.vector instanceof Uint8Array || row.vector instanceof ArrayBuffer),
+/** Outcome and timings of one background warm. Counts and durations only, no content. */
+export interface CompartmentChunkPoolWarmReport extends CompartmentChunkPoolRefreshTimings {
+    /** too-large: the decoded pool does not fit the decoded-pool memory budget. */
+    outcome: "current" | "in-progress" | "refreshed" | "too-large" | "failed";
+    totalMs: number;
+    finishedAtUnixMs: number;
+}
+
+let lastChunkPoolWarm: CompartmentChunkPoolWarmReport | null = null;
+/**
+ * Scopes whose decoded pool was not retained after a background warm (it is
+ * larger than DECODED_SEARCH_POOL_CACHE_MAX_BYTES), with the session signature
+ * at that time. Until the session's rows change, a warm of such a scope does
+ * nothing, so periodic maintenance never rebuilds a pool that cannot be kept.
+ */
+const unretainedSearchPools = new WeakMap<Database, Map<string, SessionChunkSignature>>();
+
+/** The last background warm that refreshed (or failed to refresh) a pool on this thread. */
+export function getLastCompartmentChunkPoolWarm(): CompartmentChunkPoolWarmReport | null {
+    return lastChunkPoolWarm;
+}
+
+/**
+ * The scope's decoded rows if its pool is warm, without waiting: the pool
+ * exists and the session's chunk rows were neither inserted nor deleted since
+ * it was built. Returns null otherwise; the caller then searches without these
+ * rows and starts {@link warmCompartmentChunkSearchPool}. Costs one index-only
+ * count of the session's rows.
+ */
+export function peekCompartmentChunkSearchPool(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+    dateRange: { from: number; to: number } | null = null,
+    diagnostic?: Pick<import("./auto-search-diagnostics").AutoSearchDiagnostics, "peek">,
+): StoredCompartmentChunkEmbedding[] | null {
+    if (!modelId) {
+        if (diagnostic) diagnostic.peek = "no-model";
+        return null;
+    }
+    trackCompartmentChunkSearchPool(db, sessionId, projectPath, modelId);
+    const entry = getDecodedSearchPool(db).get(searchPoolKey(sessionId, projectPath, modelId));
+    if (!entry || searchPoolInTransaction(db)) {
+        if (diagnostic) diagnostic.peek = entry ? "transaction" : "missing";
+        return null;
+    }
+    if (!sameSessionSignature(readSessionChunkSignature(db, sessionId), entry.sessionSignature)) {
+        if (diagnostic) diagnostic.peek = "signature-changed";
+        return null;
+    }
+    if (diagnostic) diagnostic.peek = "hit";
+    touchDecodedSearchPoolEntry(entry);
+    return filterSearchPoolDates(entry.rows, dateRange);
+}
+
+/**
+ * Bring a scope's pool up to date outside any search. Decodes only new or
+ * changed rows and, while the session's older rows are unchanged, probes only
+ * newer ones. Does nothing when the pool is current and had a full probe
+ * within CHUNK_POOL_FULL_PROBE_INTERVAL_MS, or when a refresh of the scope is
+ * already running. Never throws; a failure is reported in the result.
+ */
+export async function warmCompartmentChunkSearchPool(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+): Promise<CompartmentChunkPoolWarmReport> {
+    const started = performance.now();
+    const timings = emptyRefreshTimings();
+    const report = (outcome: CompartmentChunkPoolWarmReport["outcome"]) => ({
+        ...timings,
+        outcome,
+        totalMs: performance.now() - started,
+        finishedAtUnixMs: Date.now(),
+    });
+    if (!modelId) return report("current");
+    trackCompartmentChunkSearchPool(db, sessionId, projectPath, modelId);
+    const key = searchPoolKey(sessionId, projectPath, modelId);
+    try {
+        if (pendingSearchPools.get(db)?.has(key)) return report("in-progress");
+        const unretained = unretainedSearchPools.get(db)?.get(key);
+        if (
+            unretained &&
+            sameSessionSignature(readSessionChunkSignature(db, sessionId), unretained)
         )
-        .map((row) => ({
-            compartmentId: row.compartmentId,
-            sessionId: row.sessionId,
-            title: row.title,
-            startOrdinal: row.compartmentStart,
-            endOrdinal: row.compartmentEnd,
-            windowIndex: row.windowIndex,
-            windowStartOrdinal: row.windowStart,
-            windowEndOrdinal: row.windowEnd,
-            chunkHash: row.chunkHash,
-            modelId: row.modelId,
-            dims: row.dims,
-            vector: toFloat32Array(row.vector),
-        }));
-    cacheDecodedSearchPool(pool, key, rowCount, maxRowId, decodedRows);
-    return decodedRows;
+            return report("too-large");
+        const entry = getDecodedSearchPool(db).get(key);
+        const fullProbeDue =
+            entry !== undefined &&
+            performance.now() - entry.fullProbeAt >= CHUNK_POOL_FULL_PROBE_INTERVAL_MS;
+        if (
+            entry &&
+            !fullProbeDue &&
+            !searchPoolInTransaction(db) &&
+            sameSessionSignature(readSessionChunkSignature(db, sessionId), entry.sessionSignature)
+        )
+            return report("current");
+        const signature = readSessionChunkSignature(db, sessionId);
+        await refreshSearchPoolOnce(db, sessionId, projectPath, modelId, {
+            background: !fullProbeDue,
+            timings,
+        });
+        let unretainedPools = unretainedSearchPools.get(db);
+        if (!getDecodedSearchPool(db).has(key)) {
+            if (!unretainedPools) {
+                unretainedPools = new Map();
+                unretainedSearchPools.set(db, unretainedPools);
+            }
+            unretainedPools.set(key, signature);
+            const tooLarge = report("too-large");
+            lastChunkPoolWarm = tooLarge;
+            return tooLarge;
+        }
+        unretainedPools?.delete(key);
+        const refreshed = report("refreshed");
+        lastChunkPoolWarm = refreshed;
+        return refreshed;
+    } catch {
+        const failed = report("failed");
+        lastChunkPoolWarm = failed;
+        return failed;
+    }
+}
+
+/** Warm every recently searched scope on this connection, one after another. */
+export async function maintainCompartmentChunkSearchPools(db: Database): Promise<void> {
+    const tracked = trackedSearchPools.get(db);
+    if (!tracked) return;
+    for (const scope of [...tracked.values()]) {
+        await warmCompartmentChunkSearchPool(db, scope.sessionId, scope.projectPath, scope.modelId);
+    }
 }
 
 export function loadUnembeddedCompartmentChunkCandidates(
@@ -1146,6 +1670,7 @@ export async function loadUnembeddedCompartmentChunkCandidatesPolite(
     limit: number,
     maxInputTokens = DEFAULT_COMPARTMENT_CHUNK_MAX_INPUT_TOKENS,
     leaseHeldRenumber = false,
+    isEligible?: (candidate: CompartmentChunkBackfillCandidate) => boolean,
 ): Promise<CompartmentChunkBackfillCandidate[]> {
     const rows = getBackfillCandidateStatement(db).all(projectPath) as unknown[];
     const candidates = mapBackfillCandidateRows(rows);
@@ -1153,6 +1678,10 @@ export async function loadUnembeddedCompartmentChunkCandidatesPolite(
     const stale: CompartmentChunkBackfillCandidate[] = [];
     let sliceStarted = performance.now();
     for (const candidate of candidates) {
+        if (isEligible && !isEligible(candidate)) {
+            sliceStarted = await yieldCoverageSlice(sliceStarted);
+            continue;
+        }
         const classification = classifyChunkCoverageDefect(
             db,
             projectPath,
@@ -1216,12 +1745,26 @@ export function deleteChunkEmbedBackoffForCompartments(db: Database, ids: readon
 }
 
 /** Also removes the session's recorded window sources (see recordChunkWindowSource). */
-export function deleteChunkEmbedBackoffForSession(db: Database, sessionId: string): void {
-    db.prepare(`DELETE FROM schema_migrations_meta WHERE key IN (
+export function deleteChunkEmbedBackoffForSession(
+    db: Database,
+    sessionId: string,
+    limit?: number,
+): number {
+    if (limit !== undefined)
+        return db
+            .prepare(`DELETE FROM schema_migrations_meta WHERE key IN (
+        SELECT key FROM schema_migrations_meta JOIN compartments
+        ON key = ? || compartments.id OR key = ? || compartments.id
+        WHERE compartments.session_id = ? LIMIT ?
+    )`)
+            .run(BACKOFF_PREFIX, WINDOW_SOURCE_PREFIX, sessionId, limit).changes;
+    return db
+        .prepare(`DELETE FROM schema_migrations_meta WHERE key IN (
         SELECT ? || id FROM compartments WHERE session_id = ?
         UNION ALL
         SELECT ? || id FROM compartments WHERE session_id = ?
-    )`).run(BACKOFF_PREFIX, sessionId, WINDOW_SOURCE_PREFIX, sessionId);
+    )`)
+        .run(BACKOFF_PREFIX, sessionId, WINDOW_SOURCE_PREFIX, sessionId).changes;
 }
 
 export function recordChunkEmbedBackoff(
@@ -1434,10 +1977,73 @@ function storedWindowsMatchRecordedSource(
 
 const COVERAGE_MEMO_LIMIT = 2048;
 const cachedCoverageWindows = new Map<string, CompartmentChunkWindow[]>();
+let cachedCoverageSources = new WeakMap<
+    Database,
+    {
+        revision: string;
+        entries: Map<string, { canonicalText: string; sourceKey: string }>;
+    }
+>();
 
 /** Forget memoized coverage windows, as a process restart does. */
 export function _resetCompartmentChunkCoverageMemoForTests(): void {
     cachedCoverageWindows.clear();
+    cachedCoverageSources = new WeakMap();
+}
+
+function coverageSource(
+    db: Database,
+    candidate: CompartmentChunkBackfillCandidate,
+    modelId: string,
+    maxInputTokens: number,
+): { canonicalText: string; sourceKey: string } | null {
+    // Full-text search (FTS) progress timestamps do not prove that rows were not edited or
+    // renumbered. Until an exact FTS revision exists, any database write forces
+    // a rebuild. This also covers summary fallback edits and direct SQL writes.
+    const revision = isKnownAutocommit(db) ? readDatabaseRevision(db) : null;
+    if (revision === null) cachedCoverageSources.delete(db);
+    let cache = cachedCoverageSources.get(db);
+    if (revision !== null && cache?.revision !== revision) {
+        cache = { revision, entries: new Map() };
+        cachedCoverageSources.set(db, cache);
+    }
+    const key = JSON.stringify([
+        candidate.id,
+        candidate.sessionId,
+        candidate.startMessage,
+        candidate.endMessage,
+        modelId,
+        maxInputTokens,
+        CHUNKER_VERSION,
+        getTokenEstimatorFingerprint(),
+    ]);
+    const cached = cache?.entries.get(key);
+    if (cached) return cached;
+    const mappedText = buildCanonicalChunkTextFromFts(
+        db,
+        candidate.sessionId,
+        candidate.startMessage,
+        candidate.endMessage,
+    );
+    if (mappedText === null) return null;
+    const canonicalText = mappedText || buildCompartmentSummaryFallbackText(db, candidate.id);
+    const source = {
+        canonicalText,
+        sourceKey: chunkWindowSourceKey(
+            canonicalText,
+            candidate.startMessage,
+            candidate.endMessage,
+            maxInputTokens,
+        ),
+    };
+    if (cache && readDatabaseRevision(db) === revision) {
+        // Large sessions must fit without evicting their own first compartments
+        // on every sequential coverage count.
+        if (cache.entries.size >= 8192)
+            cache.entries.delete(cache.entries.keys().next().value as string);
+        cache.entries.set(key, source);
+    }
+    return source;
 }
 
 function memoizedCoverageWindows(
@@ -1471,7 +2077,7 @@ function memoizedCoverageWindows(
 
 // Do not let a long catch-up monopolize the host between HTTP requests.
 async function yieldCoverageSlice(started: number): Promise<number> {
-    if (performance.now() - started < 35) return started;
+    if (performance.now() - started < 8) return started;
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     return performance.now();
 }
@@ -1522,13 +2128,6 @@ function renumberOneBasedChunkWindows(
             );
         }
     }).immediate();
-    invalidateDecodedSearchPools(
-        db,
-        ([sessionId, cachedProjectPath, cachedModelId]) =>
-            sessionId === candidate.sessionId &&
-            cachedProjectPath === projectPath &&
-            cachedModelId === modelId,
-    );
 }
 
 /** Classify one compartment against the transcript bytes the current model would embed. */
@@ -1539,26 +2138,15 @@ function classifyChunkCoverageDefect(
     candidate: CompartmentChunkBackfillCandidate,
     maxInputTokens: number,
 ): ChunkCoverageClassification {
-    const mappedText = buildCanonicalChunkTextFromFts(
-        db,
-        candidate.sessionId,
-        candidate.startMessage,
-        candidate.endMessage,
-    );
-    if (mappedText === null) return { defect: "deferred", windows: [] };
-    const canonicalText = mappedText || buildCompartmentSummaryFallbackText(db, candidate.id);
+    const source = coverageSource(db, candidate, modelId, maxInputTokens);
+    if (source === null) return { defect: "deferred", windows: [] };
+    const { canonicalText, sourceKey } = source;
     if (
         !canonicalText ||
         chunkEmbedBackoffActive(db, candidate, projectPath, modelId, canonicalText)
     ) {
         return { defect: "deferred", windows: [] };
     }
-    const sourceKey = chunkWindowSourceKey(
-        canonicalText,
-        candidate.startMessage,
-        candidate.endMessage,
-        maxInputTokens,
-    );
     const existing = getExistingChunkHashes(db, candidate.id, modelId, projectPath);
     // Same verdict as re-chunking below, without tokenizing (see recordChunkWindowSource).
     if (storedWindowsMatchRecordedSource(db, candidate.id, sourceKey, existing)) {
@@ -1761,6 +2349,9 @@ export async function loadUnembeddedSessionChunkCandidatesPolite(
         else if (leaseHeldRenumber) {
             applyLeaseHeldCoverageRepair(db, candidate, projectPath, modelId, classification);
         }
+        // Missing windows outrank stale rows. Once the batch is full, scanning
+        // newer history cannot change the selection and only delays host work.
+        if (missing.length >= Math.max(1, limit)) return missing;
         started = await yieldCoverageSlice(started);
     }
     return [...missing, ...stale].slice(0, Math.max(1, limit));

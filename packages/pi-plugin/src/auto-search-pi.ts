@@ -19,9 +19,8 @@
  * ## Timeout
  *
  * The LLM-bound context path must not hang on embedding providers. We use
- * the same 3000ms cap as OpenCode (lines 40-47, 222-229, 239-246). On
- * timeout the `AbortController` is fired so `unifiedSearch()` can cancel
- * the underlying embedding fetch.
+ * a 1-second search deadline and wait at most 200ms for an embedding before
+ * using keyword results. Cancellation aborts the underlying embedding fetch.
  *
  * ## Mutation strategy
  *
@@ -47,6 +46,7 @@
  */
 
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
@@ -65,23 +65,32 @@ import {
 	getAutoSearchHintDecisions,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import {
-	AUTO_SEARCH_TIMEOUT_MS,
 	clearAutoSearchTimeoutForSession,
 	persistAutoSearchSkip,
 	wasAutoSearchSkipped,
 	withAutoSearchDeadline,
 } from "@magic-context/core/hooks/magic-context/auto-search-deadline";
-import { buildAutoSearchHint } from "@magic-context/core/hooks/magic-context/auto-search-hint";
 import {
+	buildAutoSearchHint,
+	selectAutoSearchResults,
+} from "@magic-context/core/hooks/magic-context/auto-search-hint";
+import {
+	logDisabledAutoSearch,
+	observeAutoSearch,
+} from "@magic-context/core/hooks/magic-context/auto-search-observation";
+import {
+	AutoSearchBusyError,
 	coalesceAutoSearchTurn,
 	persistAutoSearchDecision,
 	queueAutoSearchBackfill,
 	queueAutoSearchRegistration,
+	retryUnpublishedAutoSearchNoHint,
 	searchAutoHint,
 } from "@magic-context/core/hooks/magic-context/auto-search-worker-client";
 import type { CavemanWordRules } from "@magic-context/core/hooks/magic-context/caveman";
 import { hasMeaningfulUserText } from "@magic-context/core/hooks/magic-context/read-session-formatting";
-import { log, sessionLog } from "@magic-context/core/shared/logger";
+import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-search-lifecycle";
+import { sessionLog } from "@magic-context/core/shared/logger";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import { emitMemoryRecallObservation } from "./tavern-narrative-gate-marker";
 
@@ -895,7 +904,6 @@ export async function runAutoSearchHintForPi(args: {
 					return `test-entry-${index}:${typeof timestamp === "number" ? timestamp : "no-ts"}`;
 				})
 			: args.entryIds;
-	if (!options.enabled) return messages;
 	const strictResolutionFailed = entryIds === null;
 	const effectiveEntryIds = strictResolutionFailed
 		? messages.map((message) => {
@@ -912,6 +920,17 @@ export async function runAutoSearchHintForPi(args: {
 	if (found === null) return messages;
 
 	const { message: userMsg, messageId: userMsgId } = found;
+	if (!options.enabled) {
+		if (found.index === messages.length - 1)
+			logDisabledAutoSearch(
+				db,
+				sessionId,
+				userMsgId,
+				options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD,
+				startedAt,
+			);
+		return messages;
+	}
 	// THE SESSION'S FIRST TURN, as the context pass can see it: one user message and nothing after it.
 	// A greeting on a later turn belongs to an ongoing conversation, and a reunion is the meeting.
 	const hasPriorDecision = getAutoSearchHintDecisions(db, sessionId).length > 0;
@@ -923,6 +942,12 @@ export async function runAutoSearchHintForPi(args: {
 			async (lifecycleSignal): Promise<AgentMessage[]> => {
 				args.passGuard?.assert();
 				if (lifecycleSignal.aborted) return messages;
+				if (
+					retryUnpublishedAutoSearchNoHint(db, sessionId, userMsgId, startedAt)
+				) {
+					args.passGuard?.assert();
+					return messages;
+				}
 				if (wasAutoSearchSkipped(db, sessionId, userMsgId)) return messages;
 
 				const existing =
@@ -952,9 +977,8 @@ export async function runAutoSearchHintForPi(args: {
 					return messages;
 				}
 
-				// A retryable search may finish on a later tool continuation. Compute a new
-				// decision only while the target user is still the live array tail; otherwise
-				// appending the recovered hint would rewrite an already-served cache prefix.
+				// Compute a new decision only for the live user tail. A fresh hint on a
+				// previously answered user message would rewrite an already-served prefix.
 				// Persisted decisions were replayed above because replay is byte restoration,
 				// not a new mutation.
 				if (found.index !== messages.length - 1) return messages;
@@ -962,6 +986,11 @@ export async function runAutoSearchHintForPi(args: {
 				// commits or history embeddings under; never search the blank key.
 				if (!isUsableProjectIdentity(options.projectPath)) return messages;
 
+				const observation = observeAutoSearch(
+					sessionId,
+					options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD,
+					startedAt,
+				);
 				const snapshot = getProjectEmbeddingSnapshot(options.projectPath);
 				const ongoingVectorlessInline =
 					options.memoryDomain === "ongoing-interaction" &&
@@ -973,6 +1002,7 @@ export async function runAutoSearchHintForPi(args: {
 						args.ensureProjectRegistered,
 					);
 					void persistAutoSearchSkip(db, sessionId, userMsgId, "empty");
+					observation.finish("no-candidates", "unregistered");
 					return messages;
 				}
 
@@ -993,9 +1023,13 @@ export async function runAutoSearchHintForPi(args: {
 					args.passGuard?.assert();
 					if (outcome === null) {
 						void persistAutoSearchSkip(db, sessionId, userMsgId);
+						observation.finish("timeout");
 						return;
 					}
-					if (!outcome.ok) return;
+					if (!outcome.ok) {
+						observation.finish("error", outcome.kind);
+						return;
+					}
 					if (
 						outcome.kind === "already-present" &&
 						outcome.decision.decision === "hint"
@@ -1006,6 +1040,16 @@ export async function runAutoSearchHintForPi(args: {
 							appendHintToUserMessage(userMsg, outcome.decision.text);
 						}
 					}
+					observation.finish(
+						outcome.decision.decision === "hint"
+							? "attached"
+							: reason === "below-threshold"
+								? "below-threshold"
+								: reason === "error"
+									? "error"
+									: "no-candidates",
+						reason,
+					);
 				};
 
 				// Check raw text before stripping because stripping removes the
@@ -1224,7 +1268,13 @@ export async function runAutoSearchHintForPi(args: {
 								: true;
 							const gitCommitsEnabled = snapshot?.gitCommitEnabled ?? false;
 							const searchOptions: UnifiedSearchOptions = {
+								autoSearchDiagnostics: observation.diagnostics,
 								limit: 10,
+								maxMessageOrdinal: Math.max(
+									0,
+									getLastCompartmentEndMessage(db, sessionId),
+								),
+								excludeMessageId: userMsgId,
 								memoryEnabled,
 								embeddingEnabled,
 								gitCommitsEnabled,
@@ -1246,6 +1296,9 @@ export async function runAutoSearchHintForPi(args: {
 								// Leave primers out of automatic hints so primer updates cannot rewrite
 								// cached request prefixes. Explicit ctx_search and the dashboard expose them.
 								sources: ["memory", "message", "git_commit"],
+								// Never wait for the history-chunk pool to be built: a
+								// cold pool is warmed in the background for later turns.
+								chunkPoolWarmOnly: true,
 							};
 							return searchAutoHint(
 								db,
@@ -1262,11 +1315,17 @@ export async function runAutoSearchHintForPi(args: {
 					);
 				} catch (error) {
 					args.passGuard?.assert();
-					// Retryable failure — do not persist a permanent no-hint decision, or the
-					// same user message would be suppressed even though a later pass may succeed.
-					log(
-						`[auto-search] unified search failed for session ${sessionId} (will retry next pass): ${error instanceof Error ? error.message : String(error)}`,
-					);
+					if (lifecycleSignal.aborted) return messages;
+					if (error instanceof AutoSearchBusyError) {
+						// An earlier search of this session is still running. Serve this
+						// turn without a hint and freeze that decision, as a timeout does.
+						observation.finish("timeout", "worker-busy");
+						void persistAutoSearchSkip(db, sessionId, userMsgId);
+						return messages;
+					}
+					// This pass serves the user message without a hint. Freeze that decision
+					// before returning so a recovered search cannot rewrite cached bytes.
+					await writeNoHintAndReconcile("error");
 					return messages;
 				}
 
@@ -1276,10 +1335,7 @@ export async function runAutoSearchHintForPi(args: {
 					if (results === null) {
 						// The request was served without a hint; retries of this turn must
 						// keep those bytes rather than append a late search result.
-						sessionLog(
-							sessionId,
-							`auto-search: timed out after ${AUTO_SEARCH_TIMEOUT_MS}ms, skipping hint for this turn`,
-						);
+						observation.finish("timeout");
 						void persistAutoSearchSkip(db, sessionId, userMsgId);
 						return messages;
 					}
@@ -1291,17 +1347,15 @@ export async function runAutoSearchHintForPi(args: {
 
 					const scoreThreshold =
 						options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD;
-					if (results[0].score < scoreThreshold) {
-						sessionLog(
-							sessionId,
-							`auto-search: top score ${results[0].score.toFixed(3)} below threshold ${scoreThreshold}`,
-						);
+					results = selectAutoSearchResults(results, scoreThreshold);
+					if (results.length === 0) {
 						await writeNoHintAndReconcile("below-threshold");
 						return messages;
 					}
 
 					const hintText = buildAutoSearchHint(results, {
 						wordRules: options.wordRules,
+						query: rawPrompt,
 					});
 					if (!hintText) {
 						await writeNoHintAndReconcile("empty");
@@ -1324,9 +1378,13 @@ export async function runAutoSearchHintForPi(args: {
 					args.passGuard?.assert();
 					if (outcome === null) {
 						void persistAutoSearchSkip(db, sessionId, userMsgId);
+						observation.finish("timeout");
 						return messages;
 					}
-					if (!outcome.ok) return messages;
+					if (!outcome.ok) {
+						observation.finish("error", outcome.kind);
+						return messages;
+					}
 					if (outcome.decision.decision === "hint") {
 						if (appendHintToUserMessage(userMsg, outcome.decision.text)) {
 							emitMemoryRecallObservation(sessionId, {
@@ -1336,9 +1394,8 @@ export async function runAutoSearchHintForPi(args: {
 							});
 						}
 					}
-					sessionLog(
-						sessionId,
-						`auto-search: attached hint to ${userMsgId} (${results.length} fragments, top score ${results[0].score.toFixed(3)})`,
+					observation.finish(
+						outcome.decision.decision === "hint" ? "attached" : "no-candidates",
 					);
 
 					return messages;
@@ -1356,6 +1413,8 @@ export async function runAutoSearchHintForPi(args: {
 			},
 			() => {
 				args.passGuard?.assert();
+				if (getUnpublishedAutoSearchNoHint(sessionId, userMsgId) !== undefined)
+					return;
 				if (wasAutoSearchSkipped(db, sessionId, userMsgId)) return;
 				const decision = getAutoSearchHintDecisions(db, sessionId).find(
 					(entry) => entry.messageId === userMsgId,

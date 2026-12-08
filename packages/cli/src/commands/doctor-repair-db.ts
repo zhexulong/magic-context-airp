@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, renameSync, rmSync } from "node:fs";
+import { closeSync, existsSync, openSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ensureContextStoreUuid } from "@magic-context/core/features/magic-context/context-store-uuid";
@@ -21,6 +21,7 @@ import {
     openStorageFileSync,
 } from "@magic-context/core/shared/storage-permissions";
 
+import { hasHelpFlag, renderHelp } from "../lib/cli-help";
 import { CLI_SCHEMA_FLOOR_VERSION } from "../lib/database-access";
 import { type PromptIO, promptIO } from "../lib/prompts";
 import {
@@ -192,13 +193,26 @@ function copyBackupBundle(dbPath: string, stamp: string): BackupBundle {
     return { basePath, copiedPaths };
 }
 
-export function copyDatabaseBundle(sourceBase: string, destinationBase: string): string[] {
+export function databaseBundleSizeBytes(sourceBase: string): number {
+    let size = 0;
+    for (const suffix of DATABASE_SUFFIXES) {
+        const source = `${sourceBase}${suffix}`;
+        if (existsSync(source)) size += statSync(source).size;
+    }
+    return size;
+}
+
+export function copyDatabaseBundle(
+    sourceBase: string,
+    destinationBase: string,
+    forcePrivate = false,
+): string[] {
     const copiedPaths: string[] = [];
     for (const suffix of DATABASE_SUFFIXES) {
         const source = `${sourceBase}${suffix}`;
         if (!existsSync(source)) continue;
         const destination = `${destinationBase}${suffix}`;
-        copyStorageFileSync(source, destination);
+        copyStorageFileSync(source, destination, forcePrivate);
         copiedPaths.push(destination);
     }
     return copiedPaths;
@@ -326,11 +340,18 @@ function runRecoverShell(
         closeSync(recoveredSeedFd);
         const dumpReadFd = openSync(dumpPath, "r");
         try {
-            const replayed = spawnSync(sqliteExecutable, [recoveredPath], {
-                stdio: [dumpReadFd, "ignore", "pipe"],
-                encoding: "utf8",
-                windowsHide: true,
-            });
+            // .recover enables writable_schema to restore internal tables and virtual
+            // table definitions. Defensive mode makes that pragma a no-op in some
+            // shells, so disable it only on the fresh, isolated replay database.
+            const replayed = spawnSync(
+                sqliteExecutable,
+                [recoveredPath, "-cmd", ".dbconfig defensive off"],
+                {
+                    stdio: [dumpReadFd, "ignore", "pipe"],
+                    encoding: "utf8",
+                    windowsHide: true,
+                },
+            );
             if (replayed.error || replayed.status !== 0) {
                 return {
                     ok: false,
@@ -530,18 +551,6 @@ function reportSafetyRefusal(
     else prompts.log.info("Backup: not created (repair refused before database access)");
     prompts.outro("Database repair refused; the original database files were not modified");
     return REPAIR_DB_EXIT.refused;
-}
-
-function printHelp(): void {
-    console.log("Usage: magic-context doctor repair-db");
-    console.log("");
-    console.log("Back up and salvage the shared context.db using SQLite .recover.");
-    console.log(
-        "If salvage is impossible, an empty reset is offered with a separate confirmation.",
-    );
-    console.log(
-        "Salvage needs a sqlite3 shell built with SQLITE_ENABLE_DBPAGE_VTAB; without one, the command backs up and stops without modifying the database.",
-    );
 }
 
 export async function runRepairDb(options: RunRepairDbOptions = {}): Promise<RepairDbExitCode> {
@@ -762,8 +771,8 @@ export async function runRepairDbCli(
     args: string[],
     options: RunRepairDbOptions = {},
 ): Promise<RepairDbExitCode> {
-    if (args.includes("--help") || args.includes("-h")) {
-        printHelp();
+    if (hasHelpFlag(args)) {
+        console.log(renderHelp("doctor repair-db"));
         return REPAIR_DB_EXIT.salvaged;
     }
     return runRepairDb(options);

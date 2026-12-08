@@ -1,18 +1,9 @@
 #!/usr/bin/env bun
 
 import { filesForMode, validateModeManifest } from "./validate-mode-manifest";
+import { selectRustShard } from "./mode-selection";
 
-/** Stable manifest-order partition; every file belongs to exactly one shard. */
-export function selectRustShard(files: string[], spec: string): string[] {
-    const match = /^(\d+)\/(\d+)$/.exec(spec);
-    if (!match) throw new Error(`invalid MC_E2E_SHARD: ${spec} (expected i/n)`);
-    const index = Number(match[1]);
-    const count = Number(match[2]);
-    if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || count < 1 || count > files.length || index >= count) {
-        throw new Error(`invalid MC_E2E_SHARD: ${spec} (expected 0 <= i < n)`);
-    }
-    return files.filter((_, position) => position % count === index);
-}
+export { selectRustShard } from "./mode-selection";
 
 if (import.meta.main) {
     try {

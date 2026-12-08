@@ -16,12 +16,18 @@ import {
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
+import { HostExitedError, observeHostExit } from "../host-exit";
 import { pinMockAgents } from "../mock-routing";
+import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
+import { openTestDb } from "../test-db";
 import { pinnedOpenCode2Version, resolveOpenCode2CLI, sharedOpenCode2Root } from "./cli-resolution";
 import { isolateStoreDirectories } from "./store-directories";
 import { assertWriteFenceUnchanged, snapshotWriteFence } from "./write-fence";
 import { MockProvider, type MockResponse } from "../mock-provider/server";
+import { OpenCode } from "@opencode/client";
+import { setHarness } from "../../../plugin/src/shared/harness";
+import { prepareSchemaGuard, requireSchemaGuard } from "./schema-guard";
 import {
 	awaitPluginActivation,
 	type PluginActivationClient,
@@ -72,7 +78,6 @@ function resolveCLI(): string {
 }
 export const CLI = resolveCLI();
 export const PLUGIN = resolve(import.meta.dir, "../../../plugin");
-const SCHEMA_GUARD = resolve(import.meta.dir, "schema-guard");
 const groups = new Set<number>();
 function killGroup(pid: number): void {
 	try {
@@ -98,8 +103,11 @@ export interface OpenCode2Isolation {
 	referencedDirectories?: string[];
 }
 
-export function isolation(): OpenCode2Isolation {
-	const root = createE2ETempDir("mc-opencode2-");
+export function isolation(root = createE2ETempDir("mc-opencode2-")): OpenCode2Isolation {
+	// The retrospective gate counts only the selected host's root sessions.
+	// Match the OpenCode 2 host for in-process database probes, but do not select
+	// a host when importing utilities that OpenCode 1 tests also use.
+	setHarness("opencode2");
 	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
 		OPENCODE_DB: "opencode2.db",
@@ -143,6 +151,42 @@ export async function waitForPluginLog(
 		if (content.includes(text) || Date.now() >= deadline) return content;
 		await new Promise((resolveWait) => setTimeout(resolveWait, 100));
 	}
+}
+
+/** Use the deadline only when the expected host or store observation is missing. */
+export async function waitForOpenCode2Observation<T>(
+	host: Pick<Awaited<ReturnType<typeof spawnOpencode2>>, "stderr" | "pluginLog">,
+	label: string,
+	read: () => T | undefined | Promise<T | undefined>,
+	timeoutMs = 60_000,
+): Promise<T> {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		const result = await read();
+		if (result !== undefined) return result;
+		if (performance.now() >= deadline) {
+			throw new Error(`waiting for ${label}\n${host.stderr().slice(-8000)}\n${host.pluginLog().slice(-8000)}`);
+		}
+		await Bun.sleep(50);
+	}
+}
+
+/** Call after the serving turn or the requested wrapup's first publication. */
+export async function waitForOpenCode2HistorianIdle(
+	host: Awaited<ReturnType<typeof spawnOpencode2>>,
+	sessionID: string,
+): Promise<void> {
+	const path = join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");
+	await waitForOpenCode2Observation(host, `historian completion for ${sessionID}`, () => {
+		const db = openTestDb(path, { readonly: true });
+		try {
+			const row = db.query(`SELECT 1 FROM session_meta WHERE session_id = ? AND harness = 'opencode2'
+				AND COALESCE(compartment_in_progress, 0) = 0 AND wrapup_in_progress_state IS NULL`).get(sessionID);
+			return row ?? undefined;
+		} finally {
+			db.close(true);
+		}
+	});
 }
 export function assertIsolation(root: string, env: NodeJS.ProcessEnv): void {
 	if (!OPENCODE2_NO_BACKGROUND_SERVICE_FLAG.trim())
@@ -254,10 +298,26 @@ export async function waitForPluginActive(
 	timeoutMs = 60_000,
 ): Promise<void> {
 	await awaitPluginActivation(client, directory, pluginID, timeoutMs);
+    await requireSchemaGuard(client, directory);
 }
 
+export interface OpenCode2Handoff {
+    url: string;
+    password: string;
+    root: string;
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    pid?: number;
+    mock: MockProvider;
+    stderr(): string;
+    stop(): Promise<void>;
+}
 
 export interface OpenCode2SpawnOptions {
+    /** Observe transport startup while plugins are still loading. This is not
+     * fixture readiness: spawn still requires the schema guard before returning.
+     */
+    onHandoff?(host: OpenCode2Handoff): void;
     /** Explicit host binary for a same-store upgrade scenario. */
     cli?: string;
     /** Built plugin snapshot used before a same-store upgrade. */
@@ -268,16 +328,35 @@ export interface OpenCode2SpawnOptions {
 	 * ahead of it would. */
 	prePlugin?: string;
 	providerID?: string;
+	/** Custom provider catalog bound to this fixture's loopback mock. */
+	providerCatalog?: (baseURL: string) => Record<string, unknown>;
 	probeStandalone?: boolean;
 	defaultModelID?: string;
     visionModel?: boolean;
+	modelCapabilities?: Record<string, { input: string[]; output?: string[] }>;
 	additionalModelIDs?: string[];
+	/** The host's `variants` list for every configured model (`[{ id: "high" }]`), so a
+	 * session can switch its reasoning variant; OpenCode 2.3 renders that switch as a system
+	 * message whose only content is the new effort level. */
+	modelVariants?: Array<{ id: string; settings?: Record<string, unknown> }>;
+	/** The `compaction` setting of every configured model, for example
+	 * `{ mode: "provider" }` to have the host compact that model the provider's way. */
+	modelCompaction?: Record<string, unknown>;
 	mockResponse?: MockResponse;
 	extraConfig?: Record<string, unknown>;
 	magicContextConfig?: Record<string, unknown>;
 	includeMagicContext?: boolean;
 	modelContextLimit?: number;
 	modelOutputLimit?: number;
+	/** Live diagnostics may supply a provider instead of the default mock settings. */
+	providerSettings?: { baseURL: string; apiKey: string };
+	modelInputLimit?: number;
+	/** Use the supplied Magic Context config without the e2e mock defaults/pins. */
+	preserveMagicContextDefaults?: boolean;
+	/** A host can announce its address before its API answers; the first call
+	 * then gets a 503. Spawn retries that for up to 30 seconds before it checks
+	 * plugins. Pass false only to observe that startup window itself. */
+	waitForTransport?: boolean;
 	/**
 	 * Register a second mock model and pin the historian to it, so a scenario can
 	 * keep a small window on the session model while the historian gets a window
@@ -285,7 +364,20 @@ export interface OpenCode2SpawnOptions {
 	 * follows `modelOutputLimit`. Default: the historian uses the session model.
 	 */
 	historianModel?: { id: string; contextLimit: number };
+	/**
+	 * A second provider on the mock, pinned as the historian's model while the session
+	 * keeps `providerID`. `package` selects its wire format.
+	 */
+	historianProvider?: { providerID: string; modelID: string; package: string };
+	/** models.dev catalogue copied into the throwaway host cache before boot. */
+	modelsCatalog?: string;
 	compactionAuto?: boolean;
+	/**
+	 * The host's own compaction settings (`compaction` in opencode.json), in place of
+	 * the default `{ auto, background: false, buffer: 1024, keep: { tokens: 1024 } }`,
+	 * for a scenario that needs different compaction behavior or budgets.
+	 */
+	compactionConfig?: Record<string, unknown>;
 	existingIsolation?: OpenCode2Isolation;
 	existingMock?: { mock: MockProvider; baseURL: string };
 	/**
@@ -300,10 +392,58 @@ export interface OpenCode2SpawnOptions {
 	prepareContextDatabase?: boolean;
 }
 
-/** Event-driven, bounded startup; no readiness polling. CLI contract: AFT playbook:54-64. */
+export function openCode2ProviderSettings(options: OpenCode2SpawnOptions, baseURL: string) {
+	return options.providerSettings ?? { baseURL, apiKey: "mock-key" };
+}
+
+export function openCode2MagicContextConfig(options: OpenCode2SpawnOptions) {
+	if (options.preserveMagicContextDefaults) return options.magicContextConfig;
+	return {
+		auto_update: false,
+		execute_threshold_percentage: 40,
+		history_budget_percentage: 0.15,
+		embedding: { provider: "off" },
+		...pinMockAgents(
+			options.magicContextConfig,
+			`${options.providerID ?? "openai"}/${options.defaultModelID ?? "mock-model"}`,
+			"opencode",
+			options.historianProvider
+				? { historian: `${options.historianProvider.providerID}/${options.historianProvider.modelID}` }
+				: options.historianModel ? { historian: `${options.providerID ?? "openai"}/${options.historianModel.id}` } : {},
+		),
+	};
+}
+
+export async function awaitOpenCode2Transport(
+	enabled: boolean,
+	probe: (signal: AbortSignal) => Promise<unknown>,
+	options: { now?: () => number; pause?: (ms: number) => Promise<void>; log?: (line: string) => void } = {},
+): Promise<void> {
+	if (!enabled) return;
+	const now = options.now ?? Date.now;
+	const pause = options.pause ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+	const deadline = now() + 30_000;
+	const signal = AbortSignal.timeout(30_000);
+	for (;;) {
+		try {
+			await probe(signal);
+			return;
+		} catch (error) {
+			const failure = error as { reason?: string; cause?: { status?: number } };
+			if (failure.reason !== "UnexpectedStatus" || failure.cause?.status !== 503) throw error;
+			options.log?.("OpenCode 2 readiness probe returned 503; retrying before session creation");
+			if (now() >= deadline) throw new Error("OpenCode 2 transport readiness exceeded 30s", { cause: error });
+			await pause(Math.min(100, deadline - now()));
+		}
+	}
+}
+
+/** Bounded startup with event-driven activation and opt-in transport readiness. */
 export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
+	setHarness("opencode2");
 	const providerID = options.providerID ?? "openai";
 	const fixture = options.existingIsolation ?? isolation();
+	fixture.env.MAGIC_CONTEXT_LOG_SYNC = "1";
 	try {
 		assertIsolation(fixture.root, fixture.env);
 		const references = isolateStoreDirectories(fixture.root, join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!), join(fixture.env.MAGIC_CONTEXT_STORAGE_DIR ?? join(fixture.env.XDG_DATA_HOME!, "cortexkit", "magic-context"), "context.db"));
@@ -332,11 +472,17 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 	    }
 		const schemaTrace = join(fixture.root, "llm-schema-guard.jsonl");
 		fixture.env.MC_E2E_SCHEMA_TRACE_PATH = schemaTrace;
+        const cli = options.cli ?? CLI;
+        const schemaGuard = await prepareSchemaGuard(cli, fixture.root, fixture.env);
 		const defaultModelID = options.defaultModelID ?? "mock-model";
 		const modelIDs = new Set([
 			defaultModelID,
 			...(options.additionalModelIDs ?? []),
 			...(options.historianModel ? [options.historianModel.id] : []),
+			// A historian on the session's own provider is one more model on that provider.
+			...(options.historianProvider?.providerID === providerID
+				? [options.historianProvider.modelID]
+				: []),
 		]);
 		writeFileSync(
 			join(fixture.cwd, "opencode.json"),
@@ -346,19 +492,24 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 					...(options.prePlugin ? [options.prePlugin] : []),
 					...(options.includeMagicContext === false ? [] : [options.magicContextPlugin ?? PLUGIN]),
 					...(options.probePlugin ? [options.probePlugin] : []),
-					SCHEMA_GUARD,
+					schemaGuard.directory,
 				],
 				model: `${providerID}/${defaultModelID}`,
-				compaction: { auto: options.compactionAuto ?? true, buffer: 1024, keep: { tokens: 1024 } },
-				providers: {
+				compaction: options.compactionConfig ?? { auto: options.compactionAuto ?? true, background: false, buffer: 1024, keep: { tokens: 1024 } },
+				providers: options.providerCatalog?.(provider.baseURL) ?? {
 					[providerID]: {
-						settings: { baseURL: provider.baseURL, apiKey: "mock-key" },
+						settings: openCode2ProviderSettings(options, provider.baseURL),
 						models: Object.fromEntries(
 							[...modelIDs].map((id) => [
 								id,
 								{
 									name: id,
+									...(options.modelVariants ? { variants: options.modelVariants } : {}),
+									...(options.modelCompaction ? { compaction: options.modelCompaction } : {}),
 	                                ...(options.visionModel ? { modalities: { input: ["text", "image"], output: ["text"] } } : {}),
+									...(options.modelCapabilities?.[id]
+										? { capabilities: options.modelCapabilities[id] }
+										: {}),
 									limit: {
 										// 2.0.5 required() is unchanged, but 16k minus a 32k output
 										// makes the first-request ceiling negative. Ordinary turns
@@ -368,13 +519,32 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 												? options.historianModel.contextLimit
 												: (options.modelContextLimit ?? 200_000),
 										output: options.modelOutputLimit ?? 32768,
+										...(options.modelInputLimit === undefined ? {} : { input: options.modelInputLimit }),
 									},
 								},
 							]),
 						),
 					},
+					...(options.historianProvider && options.historianProvider.providerID !== providerID
+						? {
+								[options.historianProvider.providerID]: {
+									package: options.historianProvider.package,
+									settings: { baseURL: provider.baseURL, apiKey: "mock-key" },
+									models: {
+										[options.historianProvider.modelID]: {
+											name: options.historianProvider.modelID,
+											limit: {
+												context: options.modelContextLimit ?? 200_000,
+												output: options.modelOutputLimit ?? 32768,
+											},
+										},
+									},
+								},
+							}
+						: {}),
 				},
 			}),
+			{ mode: 0o600 },
 		);
 		if (options.magicContextConfig !== undefined) {
 			const configDir = join(fixture.env.XDG_CONFIG_HOME!, "cortexkit");
@@ -382,29 +552,19 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			writeFileSync(
 				join(configDir, "magic-context.jsonc"),
 				JSON.stringify(
-					{
-						auto_update: false,
-						execute_threshold_percentage: 40,
-						history_budget_percentage: 0.15,
-						embedding: { provider: "off" },
-						...pinMockAgents(
-							options.magicContextConfig,
-							`${providerID}/${defaultModelID}`,
-							// Both OpenCode host generations use the `agents.*.opencode` config block.
-							"opencode",
-							options.historianModel
-								? { historian: `${providerID}/${options.historianModel.id}` }
-								: {},
-						),
-					},
+					openCode2MagicContextConfig(options),
 					null,
 					2,
 				),
 			);
 		}
+		if (options.modelsCatalog) {
+			seedModelsCatalog(fixture.env.XDG_CACHE_HOME!, options.modelsCatalog);
+			fixture.env.OPENCODE_DISABLE_MODELS_FETCH = "1";
+		}
 		// serve owns its server directly; --standalone is a TUI/run flag, not a serve option.
 		const child = spawn(
-			options.cli ?? CLI,
+			cli,
 			[
 				"serve",
 				"--hostname",
@@ -426,11 +586,10 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			},
 		);
 		if (child.pid) groups.add(child.pid);
+		const exit = observeHostExit(child, "OpenCode 2", schemaGuard.version);
 		let stdout = "";
 		let stderr = "";
-		const exited = new Promise<void>((resolveExit) =>
-			child.once("close", () => resolveExit()),
-		);
+		child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
 		let hostStopped = false;
 		const stopHost = async () => {
 			if (hostStopped) return;
@@ -442,11 +601,20 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			} catch (error) {
 				safetyError = error;
 			}
-			if (child.pid) killGroup(child.pid);
-			await exited;
+			const groupGone = safetyError instanceof ProcessGroupGone;
+			const failure = groupGone ? await exit.confirmExit(safetyError) : undefined;
+			if (child.pid && child.exitCode === null && child.signalCode === null) {
+				exit.beginTeardown();
+				exit.markSignalled();
+				if (groupGone) child.kill("SIGKILL");
+				else killGroup(child.pid);
+			}
+			await exit.closed;
 			if (child.pid) groups.delete(child.pid);
 			assertWriteFenceUnchanged(fence);
-			if (safetyError) throw safetyError;
+			if (failure) {
+				if (!exit.inTestAttempt) throw failure;
+			} else if (safetyError) throw safetyError;
 			if (existsSync(schemaTrace)) {
 				const failures = readFileSync(schemaTrace, "utf8").split("\n").filter((line) => line.startsWith("FAIL "));
 				if (failures.length) throw new Error(`OC2 LLM schema guard rejected returned drafts:\n${failures.join("\n")}`);
@@ -491,19 +659,25 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 							resolveReady(value);
 						}
 					});
-					child.stderr.on("data", (chunk) => {
-						stderr += chunk.toString();
-					});
 					child.once("error", (error) => finish(error));
-					child.once("close", (code) =>
-						finish(new Error(`v2 exited ${code}\n${stdout}\n${stderr}`)),
-					);
+					void exit.closed.then((facts) => finish(new HostExitedError(facts)));
 				},
 			);
+            const readinessClient = OpenCode.make({
+                baseUrl: ready.url,
+                headers: { authorization: `Basic ${btoa(`opencode:${ready.password}`)}` },
+            });
+            await awaitOpenCode2Transport(options.waitForTransport ?? true,
+                (signal) => exit.transport(() => readinessClient.plugin.list({ location: { directory: fixture.cwd } }, { signal })), {
+                    log: (line) => { stderr += `${line}\n`; console.error(line); },
+                });
 			if (child.pid) inspectOpenFiles(child.pid, fixture.root, fixture.env);
+            options.onHandoff?.({ ...ready, ...fixture, pid: child.pid, mock, stderr: () => stderr, stop });
+            await requireSchemaGuard(readinessClient, fixture.cwd);
 			return {
 				...ready,
 				...fixture,
+				version: schemaGuard.version,
 				pid: child.pid,
 				mock,
 				mockBaseURL: provider.baseURL,
@@ -514,8 +688,9 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 				pluginLog: () => readPluginLog(fixture.env),
 			};
 		} catch (error) {
+			const failure = error instanceof ProcessGroupGone ? await exit.confirmExit(error) : undefined;
 			await stop();
-			throw error;
+			throw failure ?? error;
 		}
 	} catch (error) {
 		if (!options.existingIsolation) cleanupE2ETempDir(fixture.root);
@@ -568,14 +743,67 @@ export function assertOpenPaths(
 	}
 }
 
-/** Retry only lsof's transient partial-inventory status, without treating it as success. */
-export function resampleTransientInventory<T extends { status: number | null }>(sample: () => T): T {
-    let result = sample();
-    for (let retry = 0; result.status === 1 && retry < 2; retry++) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-        result = sample();
-    }
-    return result;
+/** What the group inventory asks the system; tests replace it. */
+export interface GroupInventorySource {
+	/** The id and `ps` state of every process whose group is `group`. */
+	members(group: number): [pid: string, state: string][];
+	lsof(pid: string): { status: number | null; stdout: string; stderr: string };
+	/** A process's `ps` state now, or undefined when it no longer exists. */
+	state(pid: string): string | undefined;
+}
+
+export class ProcessGroupGone extends Error {}
+
+const systemGroupInventory: GroupInventorySource = {
+	members(group) {
+		const ps = spawnSync("ps", ["-axo", "pid=,pgid=,stat="], { encoding: "utf8", windowsHide: true });
+		if (ps.status !== 0) throw new Error("Cannot list the process group");
+		return ps.stdout.trim().split("\n")
+			.map((line) => line.trim().split(/\s+/))
+			.filter(([, pgid]) => Number(pgid) === group)
+			.map(([id, , state]) => [id ?? "", state ?? ""]);
+	},
+	lsof: (pid) => spawnSync("lsof", ["-p", pid, "-Fin"], { encoding: "utf8", windowsHide: true }),
+	state(pid) {
+		const ps = spawnSync("ps", ["-o", "stat=", "-p", pid], { encoding: "utf8", windowsHide: true });
+		return ps.status === 0 ? ps.stdout.trim() : undefined;
+	},
+};
+
+/** A process that is gone, or exited and not yet collected by its parent (`Z`), holds no file. */
+const holdsNoFiles = (state: string | undefined) => !state || state.startsWith("Z");
+
+/**
+ * The open files of every process in a group, as lsof's field output.
+ *
+ * Each process is asked on its own. A host starts short-lived children, and
+ * one of them can exit between the process list and its lsof call, or sit
+ * exited and uncollected for as long as the host does not collect it. lsof
+ * then exits 1 with nothing to say, for the whole command if several ids were
+ * given. Asking again does not help while such a process stays listed, so a
+ * process that holds no file is left out, and a process that still runs and
+ * cannot be read is an error.
+ */
+export function inventoryProcessGroup(
+	group: number,
+	label: string,
+	source: GroupInventorySource = systemGroupInventory,
+): string {
+	const running = source.members(group).filter(([, state]) => !holdsNoFiles(state));
+	if (!running.length) throw new ProcessGroupGone(`${label} process group disappeared before fd inspection`);
+	let inventory = "";
+	let read = 0;
+	for (const [pid] of running) {
+		const result = source.lsof(pid);
+		if (result.status === 0) {
+			inventory += result.stdout.endsWith("\n") ? result.stdout : `${result.stdout}\n`;
+			read++;
+		} else if (!holdsNoFiles(source.state(pid))) {
+			throw new Error(`Cannot inspect ${label} open files of process ${pid}: ${result.stderr}`);
+		}
+	}
+	if (!read) throw new ProcessGroupGone(`${label} process group exited during fd inspection`);
+	return inventory;
 }
 
 /** Sample the whole child process group, not an unrelated operator process's writes. */
@@ -584,45 +812,40 @@ export function inspectOpenFiles(
 	root: string,
 	env: NodeJS.ProcessEnv,
 ): string[] {
-	const sample = () => {
-		const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8" });
-		if (ps.status !== 0) throw new Error("Cannot inspect v2 process group");
-		const pids = ps.stdout.trim().split("\n")
-			.map((line) => line.trim().split(/\s+/))
-			.filter(([, group]) => Number(group) === pid).map(([id]) => id);
-		if (!pids.length) throw new Error("v2 process group disappeared before fd inspection");
-		return spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8" });
-	};
-	// A short-lived group member can exit between ps and lsof. Resample the whole
-	// live group, but still require a successful inventory and the database inode.
-	const result = resampleTransientInventory(sample);
-	if (result.status !== 0)
-		throw new Error(`Cannot inspect v2 open files: ${result.stderr}`);
-	let fd = "";
-	const paths: string[] = [];
-	const writable: string[] = [];
-	for (const line of result.stdout.split("\n")) {
-		if (line.startsWith("f")) fd = line.slice(1);
-		if (!line.startsWith("n")) continue;
-		const path = line.slice(1);
-		paths.push(path);
-		// lsof's fd suffix is r, w or u (read/write). Program text, cwd,
-		// shared libraries and TUI source files are read-only inputs, not leaks.
-		if (/[0-9]+[wu]$/.test(fd)) writable.push(path);
-	}
-	// Mapped libraries and terminal-interface source files are read-only inputs.
-	// Check database/config paths even when their descriptors are read-only.
-	assertOpenPaths(paths, root, [], writable);
+	// A single sample can catch the child at a moment when it holds no open
+	// connection to its database (seen in CI shortly after startup), so the
+	// "database is open" check resamples for up to five seconds. Every sample is
+	// still checked for forbidden paths.
 	const db = join(env.XDG_DATA_HOME!, "opencode", env.OPENCODE_DB!);
-	const expected = statSync(db);
-	let inode: number | undefined;
-	const placements = result.stdout.split("\n").some((line) => {
-		if (line.startsWith("i")) inode = Number(line.slice(1));
-		return line === `n${db}` && inode === expected.ino;
-	});
-	if (!placements)
-		throw new Error(
-			"v2 child did not open its throwaway XDG_DATA_HOME database",
-		);
-	return paths;
+	const deadline = Date.now() + 5_000;
+	for (;;) {
+		const inventory = inventoryProcessGroup(pid, "v2");
+		let fd = "";
+		const paths: string[] = [];
+		const writable: string[] = [];
+		for (const line of inventory.split("\n")) {
+			if (line.startsWith("f")) fd = line.slice(1);
+			if (!line.startsWith("n")) continue;
+			const path = line.slice(1);
+			paths.push(path);
+			// lsof's fd suffix is r, w or u (read/write). Program text, cwd,
+			// shared libraries and TUI source files are read-only inputs, not leaks.
+			if (/[0-9]+[wu]$/.test(fd)) writable.push(path);
+		}
+		// Mapped libraries and terminal-interface source files are read-only inputs.
+		// Check database/config paths even when their descriptors are read-only.
+		assertOpenPaths(paths, root, [], writable);
+		const expected = statSync(db);
+		let inode: number | undefined;
+		const placements = inventory.split("\n").some((line) => {
+			if (line.startsWith("i")) inode = Number(line.slice(1));
+			return line === `n${db}` && inode === expected.ino;
+		});
+		if (placements) return paths;
+		if (Date.now() >= deadline)
+			throw new Error(
+				`v2 child did not open its throwaway XDG_DATA_HOME database: expected ${db}; open paths=${JSON.stringify(paths)}`,
+			);
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+	}
 }

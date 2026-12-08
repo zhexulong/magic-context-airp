@@ -101,11 +101,13 @@ fn main() {
             // Models
             commands::get_opencode_install_state,
             commands::get_model_catalogs,
+            commands::get_opencode_enrichment,
             commands::test_embedding_endpoint,
             // User Memories
             commands::get_user_memories,
             commands::get_user_memory_candidates,
             commands::dismiss_user_memory,
+            commands::restore_user_memory,
             commands::delete_user_memory,
             commands::update_user_memory_content,
             commands::delete_user_memory_candidate,

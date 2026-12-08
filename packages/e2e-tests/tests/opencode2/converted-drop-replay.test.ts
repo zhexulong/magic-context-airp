@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
@@ -18,6 +19,7 @@ const MODEL = { providerID: SHARED_MOCK_PROVIDER_ID, modelID: SHARED_MOCK_MODEL_
 function toolTags(path: string, sessionId: string): Array<{ tag_number: number; status: string }> {
     const db = new Database(path, { readonly: true, fileMustExist: true });
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         return db.prepare("SELECT tag_number, status FROM tags WHERE session_id = ? AND type = 'tool' ORDER BY tag_number")
             .all(sessionId) as Array<{ tag_number: number; status: string }>;
     } finally { db.close(); }
@@ -26,6 +28,7 @@ function toolTags(path: string, sessionId: string): Array<{ tag_number: number; 
 function seedRecentConvertedArcs(path: string, sessionId: string): void {
     const db = new Database(path);
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         const rows = db.prepare("SELECT id,type,data FROM session_message WHERE session_id = ? ORDER BY seq")
             .all(sessionId) as Array<{ id: string; type: string; data: string }>;
         const user = rows.find((row) => row.type === "user");
@@ -65,13 +68,25 @@ async function until(check: () => boolean, description: string): Promise<void> {
     throw new Error(`timed out waiting for ${description}`);
 }
 
-test("converted tool drop lands on ordinary pass and remains valid on replay", async () => {
+hostTest("converted tool drop lands on ordinary pass and remains valid on replay", async () => {
     const fixture = conversionFixture("converted-drop-replay-e2e");
     const mock = new MockProvider();
     const provider = await mock.start();
+    const registryRequests: string[] = [];
+    const unavailableRegistry = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+            registryRequests.push(new URL(request.url).pathname);
+            return new Response("registry unavailable", { status: 503 });
+        },
+    });
     let v1: Awaited<ReturnType<typeof spawnOpencode1>> | undefined;
     let v2: Awaited<ReturnType<typeof spawnOpencode2>> | undefined;
     try {
+        // The plugin bundle is local; starting OpenCode 1 must not consult the registry.
+        const npmrc = join(fixture.root, "HOME", ".npmrc");
+        writeFileSync(npmrc, `registry=${unavailableRegistry.url}\nfetch-retries=0\n`);
         mock.setDefault({ text: "ok", usage: { input_tokens: 1200, output_tokens: 20 } });
         const config = {
             execute_threshold_percentage: 40,
@@ -95,8 +110,9 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         });
         v1 = await spawnOpencode1({ fixture, mock, mockBaseURL: provider.baseURL,
             magicContextConfig: config, modelContextLimit: 750_000, modelOutputLimit: 1024, logLabel: "v1-drop" });
+        expect(registryRequests).toEqual([]);
         const sdk = await import("@opencode-ai/sdk");
-        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url });
+        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch });
         const sessionId = (await client1.session.create({ query: { directory: fixture.cwd } })).data!.id;
         const promptV1 = async (text: string) => {
             await client1.session.prompt({ path: { id: sessionId }, body: { model: MODEL, parts: [{ type: "text", text }] } });
@@ -106,6 +122,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         await promptV1("close first tool turn");
         await v1.stop();
         v1 = undefined;
+        rmSync(npmrc);
         fixture.env.MAGIC_CONTEXT_LOG_PATH = fixture.logPath("v2-bootstrap");
         v2 = await spawnOpencode2({ existingIsolation: fixture, existingMock: { mock, baseURL: provider.baseURL },
             magicContextConfig: config, modelContextLimit: 750_000, modelOutputLimit: 1024, compactionAuto: false });
@@ -138,6 +155,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         await client.session.prompt({ sessionID: sessionId, text: "reduce that converted tool result" });
         await client.session.wait({ sessionID: sessionId }, { signal: AbortSignal.timeout(60_000) });
         const pendingDb = new Database(fixture.contextDbPath, { readonly: true, fileMustExist: true });
+        pendingDb.exec("PRAGMA busy_timeout = 5000");
         const queued = pendingDb.prepare("SELECT COUNT(*) AS count FROM pending_ops WHERE session_id = ? AND tag_id = ?")
             .get(sessionId, tag.tag_number) as { count: number };
         pendingDb.close();
@@ -155,6 +173,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         await client.session.prompt({ sessionID: sessionId, text: "replay the dropped tool on the next request" });
         await until(() => toolTags(fixture.contextDbPath, sessionId).some((entry) => entry.tag_number === tag.tag_number && entry.status === "dropped"), "agent tool reduction");
         const verifyDb = new Database(fixture.contextDbPath, { readonly: true, fileMustExist: true });
+        verifyDb.exec("PRAGMA busy_timeout = 5000");
         const dropped = verifyDb.prepare("SELECT drop_mode AS mode FROM tags WHERE session_id = ? AND tag_number = ?").get(sessionId, tag.tag_number);
         verifyDb.close();
         expect(dropped).toEqual({ mode: "full" });
@@ -185,6 +204,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         console.log("CONVERTED_WIRE_COMPARISON", { requestTokens, finalWireTokens,
             proxyRatio: Number((finalWireTokens / requestTokens).toFixed(3)) });
     } finally {
+        unavailableRegistry.stop(true);
         if (v2) await v2.stopHost();
         if (v1) await v1.stop();
         await mock.stop();

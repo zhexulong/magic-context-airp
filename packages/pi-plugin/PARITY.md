@@ -16,7 +16,7 @@ runtimes differ. "Same effective behavior, different mechanism" is the rule.
 
 ---
 
-## 1. Pi has no native subagents → no reduced-mode (`fullFeatureMode`) gate
+## 1. Subagents on Pi and Oh My Pi
 
 **OpenCode:** users spawn native subagents (via `task()`), which share the
 plugin process and reach `experimental.chat.messages.transform`. OpenCode gates
@@ -33,18 +33,30 @@ process. The full extension uses Pi's public child-session lifecycle events plus
 process-shared `AsyncLocalStorage` to suppress only the child while allowing
 unrelated same-process sessions to initialize normally.
 
-**Consequence:** `is_subagent` is **never written `true`** for any Pi session
-that reaches the context-handler pipeline. Separate child processes load the lean
-entry, while in-process child initialization is suppressed before the normal
-context pipeline is registered.
-There is nothing to gate, so Pi does NOT need OpenCode's `fullFeatureMode`
-reduced-mode enforcement in `context-handler.ts`. The vestigial `!isSubagent`
-checks that exist in the Pi context handler are harmless (always take the
-non-subagent branch); they are not the enforcement OpenCode has and adding that
-gate would be dead code.
+**Oh My Pi:** its own spawned sessions (`task` children, eval agents, `/tan`
+clones) run in the parent's process with a new extension instance and reach the
+pipeline. Oh My Pi names them: `ctx.agent.kind` is `"sub"`. At a session's first
+event (`session_start`, or `before_agent_start` when the extension loaded later)
+the plugin records such a session as a subagent (`pi-agent-identity.ts`), and the
+context handler then gives it the subagent column of ARCHITECTURE.md's session
+modes: no history head (`m[0]`/`m[1]`, so no docs, profile or memories), no
+historian, no note nudges or search hints, and every execute pass is a rebuild
+permission. A Pi session is never recorded as a subagent.
 
-> Recurring false positive: blind councils pattern-match OpenCode's subagent
-> gate onto Pi and report "reduced mode not enforced." It does not apply.
+Forks are the exception to the rule that a session whose first event says
+`"sub"` is recorded as a subagent. A `/tan` clone also runs as `"sub"`, but clone
+inheritance at its `session_start` copies its source session's compartments
+into it. A spawned session that has compartments at that point continues its
+source session, so it stays primary and keeps its history head, as a fork does
+on OpenCode. Ordinary task children name their parent in their header too, but
+inherit no compartments, only the parent's session facts. Seance task children
+are forks as well, but Oh My Pi starts them with extension discovery off
+(`task/seance-policy.ts`), so Magic Context never runs in them.
+
+**Tags, guidance and reminders** follow neither flag: they exist while the
+session can call `ctx_reduce`, read from the request's tool list on every pass
+(`ctx-reduce-callable-pi.ts`). A plan-mode `task` child, which Oh My Pi starts
+without extension tools, gets none of them.
 
 ---
 
@@ -472,6 +484,8 @@ historian's `onPublished`. Eager signals / eager marker apply would force a
 materialization (or mutate `getBranch()`) on a cache-stable transform pass,
 causing an otherwise avoidable cache bust.
 
+Before a scheduled run, wrapup or rebuild publishes on Pi or OMP, it compares the rendered input for the summaries it will keep with the current history. An edit that changes that input defers publication and leaves the existing history, memories, drop queue and marker alone. The first two conflicts do not count as failures; after that they do. An edit after the check has read a message can still slip through. For rebuild chunks saved by another process, the existing checks still verify endpoint message IDs and range coverage, but not the text.
+
 ## 11. Work-metrics: Pi folds the in-memory wire array; OpenCode computes lazily in RPC
 
 The TUI/status "work metrics" (new-work / total-input tokens) are a display-only
@@ -874,6 +888,23 @@ perform a HARD cache bust, preventing a long-lived stale recovery prefix.
 
 ---
 
+## 27. Overflow-recovery count: Pi reads the hard limit; OpenCode reads the usable window
+
+A pass that the provider has not measured sizes itself from a local count of
+its request. OpenCode divides that count by the window a provider reading of
+the same request is a share of (the trusted context limit, less any output
+reserve), so an unmeasured count and a provider reading of the same token total
+read the same percentage; this holds for its overflow-recovery count too. Pi's
+overflow-recovery count (`pi-overflow-recovery.ts`, `windowTokens:
+args.usableHardLimit`) still divides by the usable hard limit, which is larger
+wherever the output reserve exceeds the requested output, so the same request
+reads a lower percentage there. The recovery count is only compared with 95%,
+which the overflow-recovery bump already guarantees on both harnesses, so no
+decision differs today. This is a known difference, not an intended one: align
+Pi when its unmeasured priced-pass sizing is next changed.
+
+---
+
 ## Maintenance
 
 Update this file whenever a deliberate Pi↔OpenCode divergence is introduced or
@@ -1146,6 +1177,6 @@ Pi storage-error fallback has no complete held system/tool observation at its ad
 
 Historian admission reads primary/fallback windows from the live Pi/OMP model registry first and uses the cached model metadata when unavailable. A missing window sends unguarded with a once-per-model warning rather than permanently refusing; measured over-limit assembled prompts still refuse before transport. The old 1.02× source-clamping fixture intentionally refuses the assembled calibrated prompt and leaves coverage unchanged; a raw source allowance did not include all instructions/system mass. `/ctx-recomp` forwards its configured historian model to shared admission rather than relying on an unobservable agent default. Pi's actual child tool schemas and later host framing remain outside the observed system/user prompt representation; no exact provider-token claim is made for those components.
 
-The full Pi suite initially reported 1,193 pass / 3 skip / 31 fail. The affected 344-test groups subsequently reported 340 pass / 4 fail, and the four remaining nested-historian cases passed after their mock window observations were supplied. The environment-only OMP/home and smart-note checks passed without product changes. Pi typecheck passed. No second full suite was run, as requested. Exact commands and counts are committed under `docs/reports/tokenizer-calibration-gates/`.
+The full Pi suite initially reported 1,193 pass / 3 skip / 31 fail. The affected 344-test groups subsequently reported 340 pass / 4 fail, and the four remaining nested-historian cases passed after their mock window observations were supplied. The environment-only OMP/home and smart-note checks passed without product changes. Pi typecheck passed. No second full suite was run, as requested.
 
 Tail-hygiene parity is active. Persisted `last_nudge_undropped` and `last_nudge_level.postReduceGraceBaselineU` convert once at the stamped bust; `growthThreshold` is derived from calibrated T. No SQL column, migration, sidecar or fence change was added.

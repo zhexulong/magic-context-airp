@@ -15,8 +15,8 @@ import { parse as parseJsonc } from "comment-json";
 import { log } from "../../shared/logger";
 import {
     NPM_FETCH_TIMEOUT,
-    NPM_REGISTRY_URL,
     PACKAGE_NAME,
+    resolveNpmRegistryUrl,
     USER_OPENCODE_CONFIG,
     USER_OPENCODE_CONFIG_JSONC,
 } from "./constants";
@@ -354,10 +354,12 @@ function runHostPluginInstall(
         const onAbort = () => finish(false);
         signal?.addEventListener("abort", onAbort, { once: true });
         try {
-            const proc = spawn("opencode", ["plugin", spec, "--global", "--force"], {
-                windowsHide: true,
-                stdio: "ignore",
-            });
+            const proc = inRootAsyncContext(() =>
+                spawn("opencode", ["plugin", spec, "--global", "--force"], {
+                    windowsHide: true,
+                    stdio: "ignore",
+                }),
+            );
             processStarted = true;
             proc.on("error", () => finish(false, false));
             proc.on("exit", (code) => finish(code === 0));
@@ -518,7 +520,10 @@ export async function getLatestVersion(
     try {
         if (options.signal?.aborted) return null;
         const response = await (options.fetch ?? fetch)(
-            buildRegistryUrl(options.registryUrl ?? NPM_REGISTRY_URL),
+            buildRegistryUrl(
+                options.registryUrl ??
+                    resolveNpmRegistryUrl(process.env, { packageName: PACKAGE_NAME }),
+            ),
             {
                 signal: controller.signal,
                 headers: { Accept: "application/json" },
@@ -536,3 +541,5 @@ export async function getLatestVersion(
         clearTimeout(timeoutId);
     }
 }
+
+import { inRootAsyncContext } from "../../shared/sqlite";

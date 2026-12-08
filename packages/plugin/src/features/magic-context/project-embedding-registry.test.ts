@@ -5,8 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { formatEmbedStatusText } from "../../hooks/magic-context/format-embed-status";
+import { getMagicContextStorageDir } from "../../shared/data-path";
 import { setEmbeddingSessionBusy } from "../../shared/embedding-activity";
+import * as logger from "../../shared/logger";
+import { Database } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { createCtxSearchTools } from "../../tools/ctx-search/tools";
+import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
 import {
     chunkCanonicalText,
     loadCompartmentChunkEmbeddingsForSearch,
@@ -20,13 +25,19 @@ import {
 } from "./git-commits/storage-git-commit-embeddings";
 import { upsertCommits } from "./git-commits/storage-git-commits";
 import { acquireGitSweepLease, releaseGitSweepLease } from "./git-commits/sweep-coordinator";
+import { getEmbeddingProviderIdentity } from "./memory/embedding-identity";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./memory/embedding-provider";
 import {
     getSynapseLaneIdentity,
     SynapseEmbeddingProvider,
     type SynapseLaneMetadata,
 } from "./memory/embedding-synapse";
-import { insertMemory } from "./memory/storage-memory";
+import {
+    __resetLocalEmbeddingPoolingForTests,
+    __setLocalEmbeddingPoolingForTests,
+    preflightLocalEmbeddingPooling,
+} from "./memory/local-embedding-pooling";
+import { insertMemory, updateMemoryStatus } from "./memory/storage-memory";
 import {
     getStoredModelId,
     loadAllEmbeddings,
@@ -35,15 +46,18 @@ import {
 import { backfillMessageFtsRowidMapBatch, recordMessageFtsRowid } from "./message-fts-rowid-map";
 import {
     _resetProjectEmbeddingRegistryForTests,
+    _setChunkScopeRepairNowForTests,
     _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
     drainCommitBacklogForProject,
     drainProjectEmbeddingIdentityMaintenance,
     drainStaleEmbeddingIdentitiesForProject,
     embedSessionCompartmentChunks,
+    embedShadowTextForProject,
     embedTextForProject,
     embedUnembeddedCompartmentChunksForProject,
     embedUnembeddedMemoriesForProject,
+    enqueueShadowEmbeddingItems,
     flushShadowEmbeddingBacklog,
     getEmbeddingCoverageStatus,
     getProjectEmbeddingSnapshot,
@@ -66,6 +80,7 @@ import {
     repairMisScopedCompartmentChunkEmbeddingsForProject,
 } from "./session-project-storage";
 import { closeDatabase, openDatabase } from "./storage";
+import { getDatabasePath } from "./storage-db";
 import { beginSynapseBatchLedger } from "./storage-embedding-measurements";
 
 class FakeEmbeddingProvider implements EmbeddingProvider {
@@ -110,6 +125,76 @@ function localConfig(model: string, maxInputTokens?: number): EmbeddingConfig {
         provider: "local",
         model,
         ...(maxInputTokens !== undefined ? { max_input_tokens: maxInputTokens } : {}),
+    };
+}
+
+function installSynapseEpochFixture() {
+    const model = "gte-modernbert-base-f16";
+    const fingerprint = "fp-epoch-change";
+    const requests: Array<{ method: string; requiredEpoch: number }> = [];
+    const providers: SynapseEmbeddingProvider[] = [];
+    let servedEpoch = 1;
+    _setTestProviderFactoryForProject((config) => {
+        const { synapse_table_epoch: tableEpoch } = config as { synapse_table_epoch: number };
+        const provider = new SynapseEmbeddingProvider({
+            connectionFile: "fixture",
+            projectRoot: "/repo",
+            session: "test:epoch-change",
+            model,
+            fingerprint,
+            tableEpoch,
+            descriptor: { lane: model, max_tokens: 512, max_tokens_source: "catalog", warm: true },
+            clientFactory: async () => ({
+                async call<Response>(_module: string, method: string, params?: unknown) {
+                    type Item = { id: string; text: string };
+                    const request = params as Item & { items: Item[]; required_epoch: number };
+                    if (method !== "embed.batch" && method !== "embed.query") {
+                        throw new Error(`unexpected method ${method}`);
+                    }
+                    requests.push({ method, requiredEpoch: request.required_epoch });
+                    const items = method === "embed.batch" ? request.items : [request];
+                    return {
+                        fingerprint,
+                        table_epoch: servedEpoch,
+                        dims: 2,
+                        payload: {
+                            vectors: items.map(({ id, text }) => {
+                                const digest = createHash("sha256").update(text).digest("hex");
+                                return {
+                                    id,
+                                    vector: [servedEpoch, 1],
+                                    submitted_sha256: digest,
+                                    content_sha256: digest,
+                                };
+                            }),
+                            truncation_disclosures: items.map(() => ({
+                                submitted_tokens: 2,
+                                effective_tokens: 2,
+                                truncated: false,
+                            })),
+                        },
+                    } as Response;
+                },
+                close() {},
+            }),
+        });
+        providers.push(provider);
+        return provider;
+    });
+    return {
+        config: (epoch: number) =>
+            ({
+                provider: "synapse",
+                model,
+                synapse_fingerprint: fingerprint,
+                synapse_table_epoch: epoch,
+                synapse_dims: 2,
+            }) as unknown as EmbeddingConfig,
+        requests,
+        providers,
+        advanceEpoch: () => {
+            servedEpoch = 2;
+        },
     };
 }
 
@@ -270,6 +355,7 @@ describe("project embedding registry", () => {
 
     afterEach(() => {
         _resetProjectEmbeddingRegistryForTests();
+        __resetLocalEmbeddingPoolingForTests();
         closeDatabase();
         if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = originalXdgDataHome;
@@ -385,7 +471,7 @@ describe("project embedding registry", () => {
         });
 
         expect(outcome).toMatchObject({ status: "stalled", embedded: 1, failed: 1 });
-        const rows = loadCompartmentChunkEmbeddingsForSearch(
+        const rows = await loadCompartmentChunkEmbeddingsForSearch(
             db,
             sessionId,
             projectIdentity,
@@ -486,6 +572,164 @@ describe("project embedding registry", () => {
             memory: defaultEndpoint.modelId,
             chunk: defaultEndpoint.chunkModelId,
         });
+    });
+
+    it("keeps the legacy local identity active when pooling metadata fetch fails", async () => {
+        const db = useTempDb();
+        const model = "fixture/offline-local-pooling";
+        const projectIdentity = "offline-local-pooling";
+        const modelCacheDir = join(getMagicContextStorageDir(), "models");
+        const config = localConfig(model);
+        const legacyIdentity = getEmbeddingProviderIdentity(config);
+        __setLocalEmbeddingPoolingForTests(model, null);
+
+        const metadata = await preflightLocalEmbeddingPooling(model, {
+            modelCacheDir,
+            fetcher: async () => {
+                throw new Error("network is unavailable");
+            },
+            logger: () => {},
+        });
+        expect(metadata).toMatchObject({
+            status: "unresolved",
+            pooling: "mean",
+            normalize: true,
+        });
+
+        const registered = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(registered.modelId).toBe(legacyIdentity);
+        expect(registered.chunkModelId).not.toBe("off");
+        expect(
+            countRows(
+                db,
+                "SELECT count(*) AS count FROM embedding_identity_active WHERE project_path = ?",
+                projectIdentity,
+            ),
+        ).toBeGreaterThan(0);
+        expect(
+            countRows(
+                db,
+                "SELECT count(*) AS count FROM embedding_registrations WHERE project_path = ?",
+                projectIdentity,
+            ),
+        ).toBeGreaterThan(0);
+    });
+
+    it("keeps a resolved unsupported local pooling declaration inactive", () => {
+        const db = useTempDb();
+        const model = "fixture/unsupported-local-pooling";
+        const projectIdentity = "unsupported-local-pooling";
+        __setLocalEmbeddingPoolingForTests(model, {
+            status: "unsupported",
+            normalize: false,
+            declared: true,
+            reason: "unsupported declared pooling mode pooling_mode_max_tokens",
+        });
+
+        const registered = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig(model),
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(registered.modelId).toBe("off");
+        expect(registered.chunkModelId).toBe("off");
+        expect(
+            countRows(
+                db,
+                "SELECT count(*) AS count FROM embedding_identity_active WHERE project_path = ?",
+                projectIdentity,
+            ),
+        ).toBe(0);
+    });
+
+    it("switches once from the legacy identity after a later CLS metadata fetch", async () => {
+        const db = useTempDb();
+        const model = "fixture/retry-local-pooling";
+        const projectIdentity = "retry-local-pooling";
+        const modelCacheDir = join(getMagicContextStorageDir(), "models");
+        const config = localConfig(model);
+        const legacyIdentity = getEmbeddingProviderIdentity(config);
+        __setLocalEmbeddingPoolingForTests(model, null);
+
+        expect(
+            await preflightLocalEmbeddingPooling(model, {
+                modelCacheDir,
+                fetcher: async () => {
+                    throw new Error("offline once");
+                },
+                logger: () => {},
+            }),
+        ).toMatchObject({ status: "unresolved", pooling: "mean", normalize: true });
+        const legacy = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(legacy.modelId).toBe(legacyIdentity);
+
+        const successfulFetch = async (url: string): Promise<Response> => {
+            if (url.endsWith("/modules.json")) {
+                return Response.json([
+                    {
+                        idx: 0,
+                        name: "pool",
+                        path: "1_Pooling",
+                        type: "sentence_transformers.models.Pooling",
+                    },
+                    {
+                        idx: 1,
+                        name: "normalize",
+                        path: "2_Normalize",
+                        type: "sentence_transformers.models.Normalize",
+                    },
+                ]);
+            }
+            if (url.endsWith("/1_Pooling/config.json")) {
+                return Response.json({
+                    pooling_mode_cls_token: true,
+                    pooling_mode_mean_tokens: false,
+                    pooling_mode_max_tokens: false,
+                    pooling_mode_lasttoken: false,
+                });
+            }
+            return new Response("not found", { status: 404 });
+        };
+        expect(
+            await preflightLocalEmbeddingPooling(model, {
+                modelCacheDir,
+                fetcher: successfulFetch,
+                logger: () => {},
+            }),
+        ).toMatchObject({ status: "ready", pooling: "cls", normalize: true });
+
+        const cls = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        const repeated = registerProjectEmbedding(
+            db,
+            projectIdentity,
+            config,
+            { memoryEnabled: true, gitCommitEnabled: true },
+            "/repo",
+        );
+        expect(cls.modelId).not.toBe(legacy.modelId);
+        expect(cls.chunkModelId).not.toBe(legacy.chunkModelId);
+        expect(repeated.modelId).toBe(cls.modelId);
+        expect(repeated.generation).toBe(cls.generation);
     });
 
     it("pins provider and runtime identity goldens", () => {
@@ -933,6 +1177,40 @@ describe("project embedding registry", () => {
         ).toBe(true);
     });
 
+    it("reports the same active and permanent memories that the embedder selects", async () => {
+        _setTestProviderFactoryForProject(() => new FakeEmbeddingProvider("model-a"));
+        const db = useTempDb();
+        const projectIdentity = "git:memory-coverage";
+        const [active, permanent, archived] = (["active", "permanent", "archived"] as const).map(
+            (status) =>
+                insertMemory(db, {
+                    projectPath: projectIdentity,
+                    category: "CONSTRAINTS",
+                    content: `A distinct ${status} memory.`,
+                }),
+        );
+        updateMemoryStatus(db, permanent.id, "permanent");
+        updateMemoryStatus(db, archived.id, "archived");
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-a"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/memory-coverage",
+        );
+        const coverage = () =>
+            getEmbeddingCoverageStatus(db, projectIdentity, "ses-coverage").memories;
+        const before = coverage();
+        const embedded = await embedUnembeddedMemoriesForProject(db, projectIdentity);
+
+        expect(embedded).toBe(2);
+        expect([
+            ...loadAllEmbeddings(db, projectIdentity, currentModelId(projectIdentity)).keys(),
+        ]).toEqual([active.id, permanent.id]);
+        expect(before).toEqual({ embedded: 0, total: embedded });
+        expect(coverage()).toEqual({ embedded, total: embedded });
+    });
+
     it("skips stale sweep results when a memory changes before the batch save", async () => {
         let release: (() => void) | undefined;
         let batchStarted: (() => void) | undefined;
@@ -1034,7 +1312,7 @@ describe("project embedding registry", () => {
         ).toBe(2);
     });
 
-    it("keeps memory, commit, and chunk embeddings coexisting per model", () => {
+    it("keeps memory, commit, and chunk embeddings coexisting per model", async () => {
         const db = useTempDb();
         const projectIdentity = "git:coexist";
         const memory = insertMemory(db, {
@@ -1110,7 +1388,7 @@ describe("project embedding registry", () => {
             ),
         ).toBe(2);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-coexist",
                 projectIdentity,
@@ -1118,7 +1396,7 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-coexist",
                 projectIdentity,
@@ -1137,7 +1415,7 @@ describe("project embedding registry", () => {
         expect(loadAllEmbeddings(db, projectIdentity, restored.modelId).has(memory.id)).toBe(true);
     });
 
-    it("garbage-collects only stale inactive embedding identities after the grace window", () => {
+    it("garbage-collects only stale inactive embedding identities after the grace window", async () => {
         const db = useTempDb();
         const projectIdentity = "git:gc";
         const memory = insertMemory(db, {
@@ -1209,7 +1487,7 @@ describe("project embedding registry", () => {
         expect(loadAllEmbeddings(db, projectIdentity, second.modelId).size).toBe(1);
         expect(countEmbeddedCommits(db, projectIdentity, second.modelId)).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-gc",
                 projectIdentity,
@@ -1529,7 +1807,7 @@ describe("project embedding registry", () => {
         );
 
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-wipe",
                 "git:wipe",
@@ -1537,7 +1815,12 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-wipe", "git:wipe", "stale:model"),
+            await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-wipe",
+                "git:wipe",
+                "stale:model",
+            ),
         ).toHaveLength(1);
     });
 
@@ -1566,7 +1849,7 @@ describe("project embedding registry", () => {
         const first = await sweepAllRegisteredProjects(db, 5);
         expect(first.chunksEmbedded).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-backfill",
                 "git:backfill",
@@ -1580,14 +1863,13 @@ describe("project embedding registry", () => {
     });
 
     it("caps each automatic chunk-drain tick and yields before provider work", async () => {
-        let timerRan = false;
-        let providerCalls = 0;
+        let candidateYields = 0;
+        const providerAfterYields: number[] = [];
         _setTestProviderFactoryForProject(
             (config) =>
                 new (class extends FakeEmbeddingProvider {
                     override async embedBatch(texts: string[]): Promise<Float32Array[]> {
-                        providerCalls += 1;
-                        expect(timerRan).toBe(true);
+                        providerAfterYields.push(candidateYields);
                         return super.embedBatch(texts);
                     }
                 })(config.provider === "local" ? config.model : "off"),
@@ -1602,13 +1884,28 @@ describe("project embedding registry", () => {
             { memoryEnabled: true, gitCommitEnabled: false },
             "/tmp/tick-cap",
         );
-        setTimeout(() => {
-            timerRan = true;
-        }, 0);
-
-        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(8);
-        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(1);
-        expect(providerCalls).toBeGreaterThan(1);
+        const date = spyOn(Date, "now").mockReturnValue(Date.now());
+        const monotonic = spyOn(performance, "now").mockReturnValue(0);
+        const schedule = setTimeout;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn, delay, ...args) =>
+            delay === 0
+                ? schedule(() => {
+                      candidateYields++;
+                      fn(...args);
+                  }, delay)
+                : schedule(fn, delay, ...args)) as typeof setTimeout);
+        try {
+            expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(8);
+            expect(providerAfterYields.length).toBeGreaterThan(1);
+            expect(new Set(providerAfterYields)).toEqual(new Set([8]));
+            providerAfterYields.length = 0;
+            expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(1);
+            expect(new Set(providerAfterYields)).toEqual(new Set([9]));
+        } finally {
+            timer.mockRestore();
+            monotonic.mockRestore();
+            date.mockRestore();
+        }
     });
 
     it("bounds provider call size even when one compartment has many windows (#207)", async () => {
@@ -1646,7 +1943,7 @@ describe("project embedding registry", () => {
         }
 
         // And the compartment is fully embedded (one row per window, all persisted).
-        const rows = loadCompartmentChunkEmbeddingsForSearch(
+        const rows = await loadCompartmentChunkEmbeddingsForSearch(
             db,
             "ses-huge",
             "git:huge",
@@ -1678,7 +1975,7 @@ describe("project embedding registry", () => {
 
         expect(embedded).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-project-a",
                 "git:project-a",
@@ -1686,7 +1983,7 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-project-b",
                 "git:project-a",
@@ -1694,13 +1991,469 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-project-b",
                 "git:project-b",
                 currentChunkModelId("git:project-a"),
             ),
         ).toHaveLength(0);
+    });
+
+    function countRepairScans(db: Database, canReadRevision?: () => boolean) {
+        const prepare = db.prepare.bind(db);
+        const scans: unknown[] = [];
+        const spy = spyOn(db, "prepare").mockImplementation((sql: string) => {
+            const statement = prepare(sql);
+            if (canReadRevision && sql.includes("FROM pragma_data_version")) {
+                const get = statement.get.bind(statement);
+                Object.defineProperty(statement, "get", {
+                    configurable: true,
+                    value: (...args: unknown[]) => (canReadRevision() ? get(...args) : undefined),
+                });
+            }
+            if (
+                sql.startsWith("SELECT id FROM (") &&
+                sql.includes(MIS_SCOPED_PROJECT_CHUNK_IDS_SQL)
+            ) {
+                const all = statement.all.bind(statement);
+                Object.defineProperty(statement, "all", {
+                    configurable: true,
+                    value: (...args: unknown[]) => {
+                        scans.push(args[0]);
+                        return all(...args);
+                    },
+                });
+            }
+            return statement;
+        });
+        return { scans, restore: () => spy.mockRestore() };
+    }
+
+    const REPAIR_PROJECT = "git:repair-memo";
+    const REPAIR_SESSION = "ses-repair-memo";
+    const REPAIR_INTERVAL_MS = 15 * 60 * 1000;
+
+    function registerForRepair(db: Database, project = REPAIR_PROJECT) {
+        return registerProjectEmbedding(
+            db,
+            project,
+            localConfig("test-model"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/fixture/repair-memo",
+        );
+    }
+
+    function repairClock() {
+        let now = 0;
+        _setChunkScopeRepairNowForTests(() => now);
+        return (ms: number) => {
+            now += ms;
+        };
+    }
+
+    function seedRepairChunk(db: Database, compartmentId: number, project: string) {
+        replaceCompartmentChunkEmbeddings(db, [
+            {
+                compartmentId,
+                sessionId: REPAIR_SESSION,
+                projectPath: project,
+                modelId: currentChunkModelId(REPAIR_PROJECT),
+                vector: new Float32Array([1, 0]),
+                window: chunkCanonicalText("m[1] U: original", 1, 1, 512)[0],
+            },
+        ]);
+    }
+
+    it("defers chunk insert invalidation until 15 minutes after the last completed scan", () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            for (let i = 0; i < 1_000; i++) {
+                seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+                registerForRepair(db);
+            }
+            expect(scans).toHaveLength(1);
+            advance(REPAIR_INTERVAL_MS - 1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            advance(1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            advance(REPAIR_INTERVAL_MS);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans immediately on session rebinding but not on unrelated local writes", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            for (let poll = 0; poll < 5; poll++) {
+                db.prepare(
+                    "INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('unrelated', ?)",
+                ).run(String(poll));
+                recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+                registerForRepair(db);
+            }
+            expect(scans).toHaveLength(1);
+            db.prepare(
+                "UPDATE session_projects SET project_path = 'git:rebound' WHERE session_id = ?",
+            ).run(REPAIR_SESSION);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+        }
+    });
+
+    it("repairs a late chunk insert stamped with the old project without waiting for the deadline", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        const newProject = "git:rebound";
+        recordSessionProjectIdentity(db, REPAIR_SESSION, newProject);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db, newProject);
+            expect(scans).toHaveLength(1);
+            seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, newProject)).toBe(true);
+            registerForRepair(db, newProject);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, newProject)).toBe(false);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans immediately after the chunk writer rebinds a session on its own connection", async () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+            INSERT INTO compartment_chunk_embeddings (
+                compartment_id, session_id, project_path, harness, window_index, start_ordinal,
+                end_ordinal, chunk_hash, model_id, dims, vector, created_at
+            ) SELECT compartment_id, session_id, project_path, harness, seq.n, start_ordinal,
+                end_ordinal, chunk_hash, model_id, dims, vector, created_at
+            FROM compartment_chunk_embeddings CROSS JOIN seq WHERE compartment_id = ?`).run(
+            compartmentId,
+        );
+        const { scans, restore } = countRepairScans(db);
+        const writer = createChunkEmbeddingWriter(db)!;
+        try {
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            await writer.project("git:rebound", REPAIR_SESSION);
+            // The writer's per-session repair moves only the first hundred chunks.
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(true);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+            await writer.close();
+        }
+    });
+
+    for (const registers of [false, true]) {
+        it(`rechecks a second connection's rebind ${registers ? "immediately once it has registered" : "at the deadline without triggers"}`, () => {
+            const db = useTempDb()!;
+            const advance = repairClock();
+            const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+            recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+            seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+            const other = new Database(getDatabasePath(db)!);
+            const { scans, restore } = countRepairScans(db);
+            const isMisScoped = () =>
+                hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT);
+            try {
+                registerForRepair(db);
+                expect(scans).toHaveLength(1);
+                if (registers) registerForRepair(other, "git:other-process-project");
+                other
+                    .prepare(
+                        "UPDATE session_projects SET project_path = 'git:rebound' WHERE session_id = ?",
+                    )
+                    .run(REPAIR_SESSION);
+                expect(isMisScoped()).toBe(true);
+                registerForRepair(db);
+                if (!registers) {
+                    expect(scans).toHaveLength(1);
+                    expect(isMisScoped()).toBe(true);
+                    advance(REPAIR_INTERVAL_MS - 1);
+                    registerForRepair(db);
+                    expect(scans).toHaveLength(1);
+                    expect(isMisScoped()).toBe(true);
+                    advance(1);
+                    registerForRepair(db);
+                }
+                expect(scans).toHaveLength(2);
+                expect(isMisScoped()).toBe(false);
+            } finally {
+                restore();
+                other.close();
+            }
+        });
+    }
+
+    it("repairs an immediately mis-scoped chunk update and scans again after a nonempty result", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            db.prepare("UPDATE compartment_chunk_embeddings SET project_path = ?").run("git:wrong");
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+            registerForRepair(db);
+            expect(scans).toHaveLength(3);
+            registerForRepair(db);
+            expect(scans).toHaveLength(3);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans immediately when an existing chunk's session first gets a binding", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        seedRepairChunk(db, compartmentId, "git:wrong");
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            db.prepare(`INSERT INTO session_projects(session_id, harness, project_path, updated_at)
+                        SELECT session_id, harness, ?, 0 FROM compartment_chunk_embeddings
+                        WHERE compartment_id = ?`).run(REPAIR_PROJECT, compartmentId);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+        }
+    });
+
+    it("scans once across 1000 ctx_search calls interleaved with commits from another process", async () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const tool = createCtxSearchTools({
+            db,
+            resolveProjectPath: () => REPAIR_PROJECT,
+            async ensureProjectRegistered(_directory, connection) {
+                registerForRepair(connection);
+            },
+            readMessages: () => [],
+        }).ctx_search;
+        const outside = Bun.spawn(
+            [
+                process.execPath,
+                "-e",
+                `
+            import { Database } from "bun:sqlite";
+            const db = new Database(process.argv[1]);
+            db.exec("PRAGMA busy_timeout=5000");
+            const commit = db.prepare("INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('other-writer', ?)");
+            let count = 0;
+            for await (const bytes of Bun.stdin.stream()) {
+                for (const _ of bytes) {
+                    commit.run(String(++count));
+                    process.stdout.write(".");
+                }
+            }
+            db.close();
+        `,
+                getDatabasePath(db)!,
+            ],
+            { stdin: "pipe", stdout: "pipe", stderr: "inherit", windowsHide: true },
+        );
+        const ack = outside.stdout.getReader();
+        const writer = new Database(getDatabasePath(db)!);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            for (let i = 0; i < 1_000; i++) {
+                outside.stdin.write(".");
+                await outside.stdin.flush();
+                const commit = await ack.read();
+                if (commit.done || commit.value.length !== 1)
+                    throw new Error("Missing external commit");
+                const result = await tool.execute(
+                    { query: "external-writer fixture", sources: ["note"] },
+                    { sessionID: REPAIR_SESSION, directory: "/fixture/repair-memo" } as never,
+                );
+                expect(result).toContain("No results found");
+            }
+            expect(scans.length).toBe(1);
+            writer
+                .prepare("UPDATE compartment_chunk_embeddings SET project_path = ?")
+                .run("git:wrong");
+            advance(REPAIR_INTERVAL_MS - 1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(true);
+            advance(1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+            writer.close();
+            outside.stdin.end();
+            expect(await outside.exited).toBe(0);
+        }
+    });
+
+    it("scans once when the same store is reopened", () => {
+        const db = useTempDb()!;
+        repairClock();
+        registerForRepair(db);
+        closeDatabase();
+        const reopened = openDatabase()!;
+        expect(reopened).not.toBe(db);
+        const { scans, restore } = countRepairScans(reopened);
+        try {
+            registerForRepair(reopened);
+            registerForRepair(reopened);
+            expect(scans).toEqual([REPAIR_PROJECT]);
+        } finally {
+            restore();
+        }
+    });
+
+    it("keeps independent repair deadlines for two projects on one handle", () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        const other = "git:other-repair-project";
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            advance(1_000);
+            registerForRepair(db, other);
+            seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+            advance(REPAIR_INTERVAL_MS - 1_000);
+            registerForRepair(db, other);
+            registerForRepair(db);
+            expect(scans).toEqual([REPAIR_PROJECT, other, REPAIR_PROJECT]);
+            advance(1_000);
+            registerForRepair(db, other);
+            expect(scans).toEqual([REPAIR_PROJECT, other, REPAIR_PROJECT, other]);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans on schema changes without waiting for the repair deadline", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            db.exec("CREATE TABLE fixture_schema_change (id INTEGER PRIMARY KEY)");
+            registerForRepair(db);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans without a readable revision and does not memoize that scan", () => {
+        const db = useTempDb()!;
+        repairClock();
+        let readable = true;
+        const { scans, restore } = countRepairScans(db, () => readable);
+        try {
+            registerForRepair(db);
+            readable = false;
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            readable = true;
+            registerForRepair(db);
+            registerForRepair(db);
+            expect(scans).toHaveLength(3);
+        } finally {
+            restore();
+        }
+    });
+
+    it("opens the store and repairs misfiled chunks when temp trigger creation fails", () => {
+        const error = new Error("cannot create temp triggers during store open");
+        const originalExec = Database.prototype.exec;
+        const exec = spyOn(Database.prototype, "exec").mockImplementation(function (
+            this: Database,
+            sql: string,
+        ) {
+            if (sql.includes("CREATE TEMP TRIGGER IF NOT EXISTS mc_chunk_scope_binding_bi")) {
+                throw error;
+            }
+            return originalExec.call(this, sql);
+        });
+        const warn = spyOn(logger, "log").mockImplementation(() => {});
+        const repairWarnings = () =>
+            warn.mock.calls.filter(([message]) =>
+                message.includes("chunk scope repair revision unreadable"),
+            );
+        try {
+            const db = useTempDb()!;
+            expect(repairWarnings()).toEqual([[expect.any(String), error]]);
+            const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+            recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+            seedRepairChunk(db, compartmentId, "git:wrong");
+            const { scans, restore } = countRepairScans(db);
+            try {
+                expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                    true,
+                );
+                registerForRepair(db);
+                expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                    false,
+                );
+                registerForRepair(db);
+                registerForRepair(db);
+                expect(scans).toHaveLength(3);
+                expect(repairWarnings()).toEqual([[expect.any(String), error]]);
+            } finally {
+                restore();
+            }
+        } finally {
+            warn.mockRestore();
+            exec.mockRestore();
+        }
     });
 
     it("registers a current identity by reading and probes repairs through project indexes", () => {
@@ -1772,10 +2525,20 @@ describe("project embedding registry", () => {
         recordSessionProjectIdentity(db, "ses-repair", "git:right");
 
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-repair", "git:wrong", "chunk:model"),
+            await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-repair",
+                "git:wrong",
+                "chunk:model",
+            ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(db, "ses-repair", "git:right", "chunk:model"),
+            await loadCompartmentChunkEmbeddingsForSearch(
+                db,
+                "ses-repair",
+                "git:right",
+                "chunk:model",
+            ),
         ).toHaveLength(1);
     });
 
@@ -1900,7 +2663,7 @@ describe("project embedding registry", () => {
         expect(result.chunksEmbedded).toBe(1);
         expect(result.memoriesEmbedded).toBe(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-memory-off",
                 "git:off",
@@ -1984,7 +2747,7 @@ describe("project embedding registry", () => {
         const first = await embedSessionCompartmentChunks(db, "git:window", "ses-window");
         expect(first.status).toBe("done");
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -2002,7 +2765,7 @@ describe("project embedding registry", () => {
 
         expect(getStoredModelId(db, "git:window")).toBe(firstSnapshot.modelId);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -2010,7 +2773,7 @@ describe("project embedding registry", () => {
             ),
         ).toHaveLength(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -2022,7 +2785,7 @@ describe("project embedding registry", () => {
         expect(second.status).toBe("done");
         expect(second.embedded).toBe(1);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-window",
                 "git:window",
@@ -2073,7 +2836,7 @@ describe("project embedding registry", () => {
         expect(await embedUnembeddedCompartmentChunksForProject(db, "git:unmapped")).toBe(0);
         expect(providerCalls).toBe(0);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-unmapped",
                 "git:unmapped",
@@ -2112,15 +2875,17 @@ describe("project embedding registry", () => {
         // Progress is monotonic and ends at total; the only session embedded is ses-embed.
         expect(progress.at(-1)).toEqual({ embedded: 3, total: 3 });
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
-                db,
-                "ses-embed",
-                "git:embed",
-                currentChunkModelId("git:embed"),
+            (
+                await loadCompartmentChunkEmbeddingsForSearch(
+                    db,
+                    "ses-embed",
+                    "git:embed",
+                    currentChunkModelId("git:embed"),
+                )
             ).length,
         ).toBeGreaterThanOrEqual(3);
         expect(
-            loadCompartmentChunkEmbeddingsForSearch(
+            await loadCompartmentChunkEmbeddingsForSearch(
                 db,
                 "ses-other",
                 "git:embed",
@@ -2249,6 +3014,148 @@ describe("project embedding registry", () => {
         expect(outcome.status).toBe("aborted");
         expect(outcome.embedded).toBeGreaterThanOrEqual(2);
         expect(outcome.embedded).toBeLessThan(4);
+    });
+
+    it("uses the new shadow batch epoch without changing stored vector identity", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-batch-epoch";
+        const { config, requests, advanceEpoch } = installSynapseEpochFixture();
+        const first = registerProjectShadowEmbedding(db, project, config(1), "/repo")!;
+
+        async function embedMemory(content: string) {
+            const { id } = insertMemory(db, {
+                projectPath: project,
+                category: "CONSTRAINTS",
+                content,
+            });
+            enqueueShadowEmbeddingItems(project, "memory", [String(id)]);
+            await flushShadowEmbeddingBacklog(project);
+            return id;
+        }
+
+        const oldId = await embedMemory("old memory");
+        expect(loadAllEmbeddings(db, project, first.modelId).get(oldId)?.embedding).toEqual(
+            new Float32Array([1, 1]),
+        );
+
+        advanceEpoch();
+        const second = registerProjectShadowEmbedding(db, project, config(2), "/repo");
+        const newId = await embedMemory("new memory");
+
+        expect(requests).toEqual([
+            { method: "embed.batch", requiredEpoch: 1 },
+            { method: "embed.batch", requiredEpoch: 2 },
+        ]);
+        expect(second).toMatchObject({
+            providerIdentity: first.providerIdentity,
+            modelId: first.modelId,
+            chunkModelId: first.chunkModelId,
+        });
+        expect(getShadowEmbeddingMeasurementCohort(project)?.epoch).toBe(2);
+        const stored = loadAllEmbeddings(db, project, first.modelId);
+        expect(stored.get(oldId)?.embedding).toEqual(new Float32Array([1, 1]));
+        expect(stored.get(newId)?.embedding).toEqual(new Float32Array([2, 1]));
+    });
+
+    it("replaces an initialized shadow query provider when only the epoch changes", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-query-epoch";
+        const { config, requests, providers, advanceEpoch } = installSynapseEpochFixture();
+        registerProjectShadowEmbedding(db, project, config(1), "/repo");
+        expect(await embedShadowTextForProject(project, "before")).toEqual(
+            new Float32Array([1, 1]),
+        );
+        expect(providers[0]?.isLoaded()).toBe(true);
+
+        advanceEpoch();
+        registerProjectShadowEmbedding(db, project, config(2), "/repo");
+        const result = await embedShadowTextForProject(project, "after");
+
+        expect(requests).toEqual([
+            { method: "embed.query", requiredEpoch: 1 },
+            { method: "embed.query", requiredEpoch: 2 },
+        ]);
+        expect(result).toEqual(new Float32Array([2, 1]));
+        expect(providers).toHaveLength(2);
+        expect(providers[0]?.isLoaded()).toBe(false);
+        expect(providers[1]?.isLoaded()).toBe(true);
+    });
+
+    it("keeps primary epoch-based replacement separate from stored vector identity", async () => {
+        const db = useTempDb();
+        const project = "git:primary-epoch";
+        const { config, requests, providers, advanceEpoch } = installSynapseEpochFixture();
+        const register = (epoch: number) =>
+            registerProjectEmbedding(
+                db,
+                project,
+                config(epoch),
+                { memoryEnabled: true, gitCommitEnabled: false },
+                "/repo",
+            );
+        const first = register(1);
+        expect((await embedTextForProject(project, "before"))?.vector).toEqual(
+            new Float32Array([1, 1]),
+        );
+        expect(register(1).generation).toBe(first.generation);
+        expect((await embedTextForProject(project, "same epoch"))?.vector).toEqual(
+            new Float32Array([1, 1]),
+        );
+        expect(providers).toHaveLength(1);
+
+        advanceEpoch();
+        const second = register(2);
+        expect((await embedTextForProject(project, "after"))?.vector).toEqual(
+            new Float32Array([2, 1]),
+        );
+        expect(requests.map(({ requiredEpoch }) => requiredEpoch)).toEqual([1, 1, 2]);
+        expect(second.runtimeFingerprint).not.toBe(first.runtimeFingerprint);
+        expect(second.generation).toBeGreaterThan(first.generation);
+        expect(second).toMatchObject({
+            providerIdentity: first.providerIdentity,
+            modelId: first.modelId,
+            chunkModelId: first.chunkModelId,
+        });
+        expect(providers).toHaveLength(2);
+        expect(providers[0]?.isLoaded()).toBe(false);
+    });
+
+    it("keeps completed shadow backfill coverage when only the epoch changes", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-backfill-epoch";
+        const { config, requests, advanceEpoch } = installSynapseEpochFixture();
+        const primary = registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/repo",
+        );
+        const { id } = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "memory with a primary vector",
+        });
+        saveEmbedding(db, id, new Float32Array([0, 1]), primary.modelId);
+
+        const first = registerProjectShadowEmbedding(db, project, config(1), "/repo")!;
+        await flushShadowEmbeddingBacklog(project);
+        expect(requests).toEqual([{ method: "embed.batch", requiredEpoch: 1 }]);
+        expect(loadAllEmbeddings(db, project, first.modelId).get(id)?.embedding).toEqual(
+            new Float32Array([1, 1]),
+        );
+
+        advanceEpoch();
+        const second = registerProjectShadowEmbedding(db, project, config(2), "/repo");
+        await flushShadowEmbeddingBacklog(project);
+
+        expect(getShadowEmbeddingMeasurementCohort(project)?.epoch).toBe(2);
+        expect(requests).toEqual([{ method: "embed.batch", requiredEpoch: 1 }]);
+        expect(second).toMatchObject({ modelId: first.modelId, chunkModelId: first.chunkModelId });
+        expect(getShadowBackfillRemaining(db, project)).toEqual({ memory: 0, commit: 0, chunk: 0 });
+        expect(loadAllEmbeddings(db, project, first.modelId).get(id)?.embedding).toEqual(
+            new Float32Array([1, 1]),
+        );
     });
 
     it("getShadowBackfillStopReason returns drained after a successful shadow backfill", async () => {

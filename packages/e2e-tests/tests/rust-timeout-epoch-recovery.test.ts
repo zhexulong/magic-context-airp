@@ -1,13 +1,13 @@
 /// <reference types="bun-types" />
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../src/test-db";
 import { join } from "node:path";
 import { RustTestHarness } from "../src/rust-harness";
 import { rustPrereqs } from "../src/rust-scenario-support";
 
 function regressPersistedTagEpoch(h: RustTestHarness, sessionId: string): void {
-    const db = new Database(join(h.env.dataDir, "cortexkit", "magic-context", "store.db"));
+    const db = openTestDb(join(h.env.dataDir, "cortexkit", "magic-context", "store.db"));
     try {
         const row = db
             .prepare("SELECT meta FROM mc_cache_state WHERE session_id = ?")
@@ -71,7 +71,9 @@ describe.skipIf(!rustPrereqs.ok)("rust timeout epoch recovery", () => {
         // size-limited last-known-good payload is preferable to raw history;
         // neither option applies a result from the module.
         expect(timeoutPasses.at(-1)?.applied).toBe(false);
-        expect(["raw", "lkg"]).toContain(timeoutPasses.at(-1)?.servedFrom);
+        const servedFrom = timeoutPasses.at(-1)?.servedFrom;
+        expect(servedFrom).toBeDefined();
+        expect(["raw", "lkg"]).toContain(servedFrom!);
         // Let the delayed execution finish before testing recovery.
         await Bun.sleep(7_000);
 

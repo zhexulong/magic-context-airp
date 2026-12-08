@@ -3,33 +3,40 @@ import { Database } from "bun:sqlite";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
-import { SubcClient } from "@cortexkit/subc-client";
 import { loadPluginConfig } from "../src/config";
 import { getDataDir, getMagicContextStorageDir } from "../src/shared/data-path";
 import {
     setStoragePrivatePermissionEnforcement,
     writeStorageFileAtomicSync,
 } from "../src/shared/storage-permissions";
-import { parseAgentDeliverReply } from "./cache-bust-sentinel";
+import { connectSubcWakeClient, parseAgentDeliverReply, type SubcWakeClientFactory } from "./cache-bust-sentinel";
+import { PREFRONTAL_MODULE_ID } from "./prefrontal-wake-module";
+import { parseStepAnswer, parseStepRender, type StepAnswer } from "./step-render-log";
 
 const HOUR = 3_600_000;
 const WINDOW = 10 * 60_000;
+const ANSWER_WINDOW = 60_000;
 const MAX_BYTES = 4 * 1024 * 1024; // per file, per invocation
 const AGENT_ID = "agent_b613e5cf2ee55b8c";
 type Kind = "p90" | "single" | "timeout" | "park" | "refusal" | "module_climb" | "busy_refusal" | "busy_replay" | "long_lock";
 const BUSY_REPLAY_THRESHOLD = 2;
 const LONG_LOCK_MS = 5_000;
 const UNKNOWN_SESSION = "unknown-session";
-type Pass = { at: number; elapsed: number; module: number | null };
-type Session = { passes: Pass[]; trend: Pass[]; lastAt: number; declines?: Record<string, Record<string, number>> };
+type Pass = { at: number; elapsed: number; module: number | null; runner?: number; wait?: number };
+type Session = { passes: Pass[]; trend: Pass[]; lastAt: number; answers?: StepAnswer[]; declines?: Record<string, Record<string, number>> };
 export type LkgDeclineSummary = { sessionId: string; hour: string; reasons: Record<string, number> };
 type Cursor = { dev: number; ino: number; offset: number };
 type Sent = { at: number; severity: number };
 type BusyCounts = { refusals: number; replays: number };
 type Hold = { at: number; site: string; ms: number };
 type State = { version: 1; files: Record<string, Cursor>; sessions: Record<string, Session>; sent: Record<string, Sent>; busy?: Record<string, Record<string, BusyCounts>>; holds?: Hold[]; pendingBusy?: Record<string, number>; lastSummaryDay?: string };
-export type LatencyAlert = { kind: Kind; sessionId: string; name: string; at: string; detail: string; lkgDeclines: Record<string, number>; count: number; p50: number; p90: number; max: number; moduleP50: number | null; moduleP90: number | null; moduleMax: number | null; pluginP50: number | null; pluginP90: number | null; pluginMax: number | null; busy?: BusyCounts; lock?: { site: string; count: number; p90: number; max: number }; load: number[]; loadSampledAt: string };
-export type LatencyOptions = { files: string[]; stateFile: string; db: string; peerDb?: string; connectionFile: string; send: boolean; now?: () => number; load?: () => number[]; wake?: (content: string, id: string) => Promise<void>; stdout?: (line: string) => void; stderr?: (line: string) => void; since?: number; until?: number; replay?: boolean; summary?: boolean };
+export type LatencyAlert = { kind: Kind; sessionId: string; name: string; at: string; detail: string; lkgDeclines: Record<string, number>; count: number; p50: number; p90: number; max: number; moduleP50: number | null; moduleP90: number | null; moduleMax: number | null; runnerP50?: number | null; runnerP90?: number | null; runnerMax?: number | null; worstPass?: Pass; pluginP50: number | null; pluginP90: number | null; pluginMax: number | null; busy?: BusyCounts; lock?: { site: string; count: number; p90: number; max: number }; load: number[]; loadSampledAt: string };
+export type LatencyOptions = { files: string[]; stateFile: string; db: string; peerDb?: string; connectionFile: string; send: boolean; now?: () => number; load?: () => number[]; wake?: (content: string, id: string) => Promise<void>;
+    /** The CortexKit daemon module that delivers the wake; defaults to `prefrontal`. */
+    wakeModuleId?: string;
+    /** Opens the subc connection a wake is sent on; tests replace it. */
+    connect?: SubcWakeClientFactory;
+    stdout?: (line: string) => void; stderr?: (line: string) => void; since?: number; until?: number; replay?: boolean; summary?: boolean };
 const empty = (): State => ({ version: 1, files: {}, sessions: {}, sent: {}, busy: {}, holds: [], pendingBusy: {} });
 const quantile = (values: number[], fraction: number) => values.length ? [...values].sort((a, b) => a - b)[Math.ceil(values.length * fraction) - 1] : 0;
 
@@ -63,10 +70,17 @@ export function readNewLines(path: string, cursor: Cursor | undefined, maxBytes 
 const LKG_DECLINE = /^lkg_(?:model_mismatch|invalidated_reshape|content_mismatch|unsafe_seam|seam_invalid|anthropic_reasoning_run_invalid)$/;
 const hourKey = (at: number) => new Date(Math.floor(at / HOUR) * HOUR).toISOString();
 
-function parse(line: string): { sessionId: string; at: number; pass?: Pass; kind?: Kind; detail?: string; decline?: string; busy?: keyof BusyCounts; hold?: { site: string; ms: number } } | null {
+function parse(line: string): { sessionId: string; at: number; pass?: Pass; answer?: StepAnswer; kind?: Kind; detail?: string; decline?: string; busy?: keyof BusyCounts; hold?: { site: string; ms: number } } | null {
     const at = Date.parse(line.match(/(?:\[)?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)/)?.[1] ?? "");
-    const sessionId = line.match(/\[magic-context\]\[([^\]]+)\]/)?.[1] ?? line.match(/\bsession=(ses_[\w-]+)/)?.[1];
     if (!Number.isFinite(at)) return null;
+    // Runner elapsed_ms covers the host plugin's whole request hook; wait_ms
+    // covers its wait for the runner, including module calls. Only the paired
+    // answer's setup_ms and ride_ms can identify the module's share of that wait.
+    const answer = parseStepAnswer(line);
+    if (answer) return { sessionId: answer.sessionId, at, answer };
+    const step = parseStepRender(line);
+    if (step) return { sessionId: step.sessionId, at, pass: { at, elapsed: step.elapsed, module: null, runner: step.wait, wait: step.wait } };
+    const sessionId = line.match(/\[magic-context\]\[([^\]]+)\]/)?.[1] ?? line.match(/\bsession=(ses_[\w-]+)/)?.[1];
     const hold = line.match(/\[magic-context\] slow write transaction: site=(\S+) held=([\d.]+)ms(?:\s|$)/);
     if (hold && Number.isFinite(Number(hold[2]))) return { sessionId: UNKNOWN_SESSION, at, hold: { site: hold[1]!, ms: Number(hold[2]) } };
     if (/\[magic-context\] storage-busy refusal stage=\S+/.test(line)) return { sessionId: sessionId ?? UNKNOWN_SESSION, at, busy: "refusals" };
@@ -98,6 +112,22 @@ function addLine(state: State, line: string, load: () => number[], file: string)
     // instead of guessing which concurrent turn was refused.
     const session = state.sessions[sessionId] ??= { passes: [], trend: [], lastAt: at };
     session.lastAt = at;
+    if (event.answer || event.pass?.runner !== undefined) {
+        // Version-one runner passes used to store the whole wait as module time.
+        // Reinterpret them only after a runner log identifies the session, leaving
+        // plugin-hosted sessions untouched and legacy waits out of module trends.
+        session.passes = session.passes.map((p) => p.runner === undefined && p.module !== null
+            ? { ...p, module: null, runner: p.module, wait: p.module } : p);
+        session.trend = session.trend.filter((p) => p.runner !== undefined && p.module !== null);
+        const answers = session.answers = (session.answers ?? []).filter((a) => a.at >= at - ANSWER_WINDOW);
+        if (event.answer) { answers.push(event.answer); return []; }
+        const newest = answers.filter((a) => a.at <= at).sort((a, b) => b.at - a.at)[0];
+        if (newest) {
+            answers.splice(answers.indexOf(newest), 1);
+            event.pass!.module = newest.module;
+            event.pass!.runner = Math.max(0, event.pass!.runner! - (newest.module ?? 0));
+        }
+    }
     if (event.decline) {
         const reasons = (session.declines ??= {})[hourKey(at)] ??= {};
         reasons[event.decline] = (reasons[event.decline] ?? 0) + 1;
@@ -111,7 +141,9 @@ function addLine(state: State, line: string, load: () => number[], file: string)
     const passes = session.passes;
     const elapsed = passes.map((p) => p.elapsed);
     const modules = passes.flatMap((p) => p.module === null ? [] : [p.module]);
-    const plugins = passes.flatMap((p) => p.module === null ? [] : [Math.max(0, p.elapsed - p.module)]);
+    const runners = passes.flatMap((p) => p.runner === undefined ? [] : [p.runner]);
+    const plugins = passes.flatMap((p) => p.module === null && p.runner === undefined ? [] : [pluginTime(p)]);
+    const worstPass = passes.reduce<Pass | undefined>((worst, pass) => !worst || pass.elapsed > worst.elapsed ? pass : worst, undefined);
     const report = (kind: Kind, detail: string, severity: number): LatencyAlert | null => {
         const key = JSON.stringify([kind === "long_lock" ? detail.split(" ")[0] : sessionId, kind]);
         const previous = state.sent[key];
@@ -123,6 +155,8 @@ function addLine(state: State, line: string, load: () => number[], file: string)
             moduleP50: modules.length ? quantile(modules, .5) : null,
             moduleP90: modules.length ? quantile(modules, .9) : null,
             moduleMax: modules.length ? Math.max(...modules) : null,
+            ...(runners.length ? { runnerP50: quantile(runners, .5), runnerP90: quantile(runners, .9), runnerMax: Math.max(...runners) } : {}),
+            ...(worstPass?.runner !== undefined ? { worstPass } : {}),
             pluginP50: plugins.length ? quantile(plugins, .5) : null,
             pluginP90: plugins.length ? quantile(plugins, .9) : null,
             pluginMax: plugins.length ? Math.max(...plugins) : null,
@@ -131,7 +165,7 @@ function addLine(state: State, line: string, load: () => number[], file: string)
     const alerts: LatencyAlert[] = [];
     const emit = (kind: Kind, detail: string, severity: number) => { const alert = report(kind, detail, severity); if (alert) alerts.push(alert); };
     if (event.pass) {
-        if (event.pass.elapsed > 12_000) emit("single", `pass ${event.pass.elapsed} ms (module ${event.pass.module ?? "n/a"} ms)`, event.pass.elapsed);
+        if (event.pass.elapsed > 12_000) emit("single", `pass ${event.pass.elapsed} ms (${event.pass.runner === undefined ? `module ${event.pass.module ?? "n/a"} ms` : runnerBreakdown(event.pass, (ms) => `${ms} ms`)})`, event.pass.elapsed);
         if (passes.length === 10 && quantile(elapsed, .9) > 5_000) emit("p90", "last 10 passes within 10 minutes", quantile(elapsed, .9));
         const trend = session.trend;
         if (trend.length >= 20) {
@@ -173,6 +207,16 @@ function addLine(state: State, line: string, load: () => number[], file: string)
     return alerts;
 }
 
+/**
+ * The prefrontal store whose agent roster supplies the agent name an alert
+ * shows for a session. A path the caller gives is used as is; otherwise the
+ * prefrontal store path under the data directory is used.
+ */
+export function resolvePeerDbPath(explicit: string | undefined, dataDir = getDataDir()): string {
+    if (explicit !== undefined) return explicit;
+    return join(dataDir, "cortexkit/prefrontal/store.db");
+}
+
 function names(dbPath: string, peerDbPath: string | undefined, alerts: LatencyAlert[]): void {
     if (!alerts.length) return;
     if (existsSync(dbPath)) {
@@ -208,6 +252,10 @@ function names(dbPath: string, peerDbPath: string | undefined, alerts: LatencyAl
 // produces one line per project instead of one alert per child.
 const isUnnamedSession = (alert: LatencyAlert) => alert.name === alert.sessionId || /^(git|dir):/.test(alert.name);
 const seconds = (ms: number | null) => `${((ms ?? 0) / 1000).toFixed(1)} s`;
+// Keep the measured whole wait even when the runner's share was clamped to zero.
+const pluginTime = (pass: Pass) => Math.max(0, pass.elapsed - (pass.wait ?? ((pass.module ?? 0) + (pass.runner ?? 0))));
+const runnerBreakdown = (pass: Pass, duration: (ms: number) => string = seconds) =>
+    `${pass.module === null ? `runner wait ${duration(pass.runner!)} (not split)` : `runner ${duration(pass.runner!)}, module ${duration(pass.module)}`}, plugin ${duration(pluginTime(pass))}`;
 const KIND_LABEL: Record<Kind, string> = { p90: "slow p90", single: "slow pass", timeout: "timeout", park: "park", refusal: "refused turn", module_climb: "module time climbing", busy_refusal: "storage-busy refusal", busy_replay: "busy-storage replay", long_lock: "long lock holder" };
 
 /** Only a park or a refused turn needs to interrupt; latency alone is reported at medium urgency. */
@@ -236,7 +284,8 @@ export function formatAlerts(alerts: LatencyAlert[]): string {
             .flatMap((alert) => Object.entries(alert.lkgDeclines).map(([reason, count]) => `${count} ${reason}`));
         const locks = group.alerts.flatMap((alert) => alert.lock ? [alert.lock] : []).map((lock) => `${lock.site} max ${seconds(lock.max)}, p90 ${seconds(lock.p90)} (${lock.count} holds)`);
         const busy = group.alerts.flatMap((alert) => alert.busy ? [alert.busy] : []).at(-1);
-        return `- ${who}: ${kinds}; worst pass ${seconds(worst.max)} (module ${seconds(worst.moduleMax)}); p90 up to ${seconds(p90)}${busy ? `; busy storage ${busy.refusals} refusals, ${busy.replays} replays/hour` : ""}${locks.length ? `; lock ${locks.join(", ")}` : ""}${declines.length ? `; LKG declines ${declines.join(", ")}` : ""}`;
+        const breakdown = worst.worstPass ? `: ${runnerBreakdown(worst.worstPass)}` : ` (module ${seconds(worst.moduleMax)})`;
+        return `- ${who}: ${kinds}; worst pass ${seconds(worst.max)}${breakdown}; p90 up to ${seconds(p90)}${busy ? `; busy storage ${busy.refusals} refusals, ${busy.replays} replays/hour` : ""}${locks.length ? `; lock ${locks.join(", ")}` : ""}${declines.length ? `; LKG declines ${declines.join(", ")}` : ""}`;
     });
     const load = alerts[0]?.load.map((value) => value.toFixed(0)).join("/") ?? "?";
     const from = alerts.map((alert) => alert.at).sort()[0];
@@ -245,9 +294,10 @@ export function formatAlerts(alerts: LatencyAlert[]): string {
 
 async function deliver(options: LatencyOptions, content: string, id: string, urgency: "high" | "normal"): Promise<void> {
     if (options.wake) return options.wake(content, id);
-    const client = await SubcClient.connect({ connectionFile: options.connectionFile, handshakeTimeoutMs: 2_000 });
+    const client = await (options.connect ?? connectSubcWakeClient)({ connectionFile: options.connectionFile, handshakeTimeoutMs: 2_000 });
     try {
-        const reply = await client.call("prefrontal-core", "agent.deliver", {
+        const moduleId = options.wakeModuleId ?? PREFRONTAL_MODULE_ID;
+        const reply = await client.call(moduleId, "agent.deliver", {
             agent_id: AGENT_ID, delivery_id: id,
             body: { kind: "peer_message", from_agent: "mc-transform-latency-sentinel", from_session_id: "health-sentinel-mc", from_harness: "magic-context", content, one_way: true }, urgency,
         }, { identity: { project_root: process.cwd(), harness: "magic-context", session: "health-sentinel-mc" }, consumerIdentity: null, timeoutMs: 15_000 });
@@ -322,7 +372,7 @@ if (import.meta.main) {
         );
         const args = process.argv.slice(2);
         const values = new Map<string, string>();
-        const flags = new Set(["--opencode-log", "--pi-log", "--module-log", "--db", "--peer-db", "--state-file", "--connection-file", "--since", "--until"]);
+        const flags = new Set(["--opencode-log", "--pi-log", "--module-log", "--harness-log", "--pi-runner-log", "--db", "--peer-db", "--state-file", "--connection-file", "--since", "--until"]);
         for (let i = 0; i < args.length; i++) {
             if (args[i] === "--once" || args[i] === "--send" || args[i] === "--replay" || args[i] === "--summary") continue;
             if (!flags.has(args[i]) || !args[i + 1] || args[i + 1].startsWith("--")) throw new Error(`invalid argument: ${args[i]}`);
@@ -334,12 +384,22 @@ if (import.meta.main) {
         const date = new Date().toISOString().slice(0, 10);
         const opencodeLog = values.get("--opencode-log") ?? join(tmpdir(), "opencode/magic-context/magic-context.log");
         const options: LatencyOptions = {
-            files: [args.includes("--summary") ? `${opencodeLog}.1` : "", opencodeLog, values.get("--pi-log") ?? join(tmpdir(), "pi/magic-context/magic-context.log"), values.get("--module-log") ?? join(homedir(), `.local/share/cortexkit/magic-context/logs/magic-context.${date}.log`)],
-            db: values.get("--db") ?? join(storage, "context.db"), peerDb: values.get("--peer-db") ?? join(getDataDir(), "cortexkit/prefrontal-core/store.db"), stateFile: values.get("--state-file") ?? join(storage, "transform-latency-sentinel-state.json"),
+            files: [args.includes("--summary") ? `${opencodeLog}.1` : "", opencodeLog, values.get("--pi-log") ?? join(tmpdir(), "pi/magic-context/magic-context.log"), values.get("--module-log") ?? join(homedir(), `.local/share/cortexkit/magic-context/logs/magic-context.${date}.log`),
+                // Thalamus's runner logs, whose `step render` times stand in for the plugin's transform times.
+                values.get("--harness-log") ?? join(homedir(), `.local/share/cortexkit/thalamus-harness/logs/thalamus-harness.${date}.log`),
+                values.get("--pi-runner-log") ?? join(homedir(), `.local/share/cortexkit/thalamus-pi/logs/thalamus-pi.${date}.log`)],
+            db: values.get("--db") ?? join(storage, "context.db"), stateFile: values.get("--state-file") ?? join(storage, "transform-latency-sentinel-state.json"),
             connectionFile: values.get("--connection-file") ?? join(getDataDir(), "cortexkit/run/subc-connection.json"), send: args.includes("--send"), replay, summary: args.includes("--summary"),
             since: values.has("--since") ? Date.parse(values.get("--since")!) : undefined, until: values.has("--until") ? Date.parse(values.get("--until")!) : undefined,
         };
         if (options.since !== undefined && !Number.isFinite(options.since) || options.until !== undefined && !Number.isFinite(options.until)) throw new Error("invalid UTC range");
-        do { await runLatencySentinel(options); if (args.includes("--once") || replay || options.summary) break; await Bun.sleep(300_000); } while (true);
+        do {
+            // Looked up before every run, so a sentinel left running across the
+            // rename starts reading the moved store as soon as it appears.
+            options.peerDb = resolvePeerDbPath(values.get("--peer-db"));
+            await runLatencySentinel(options);
+            if (args.includes("--once") || replay || options.summary) break;
+            await Bun.sleep(300_000);
+        } while (true);
     } catch (error) { console.error(error); process.exitCode = 1; }
 }

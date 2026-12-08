@@ -13,17 +13,35 @@ import {
     getDreamerTickFailure,
 } from "../features/magic-context/dreamer/tick-failure";
 import { insertMemory } from "../features/magic-context/memory/storage-memory";
+import {
+    _resetProjectEmbeddingRegistryForTests,
+    _setTestProviderFactoryForProject,
+    registerProjectEmbedding,
+} from "../features/magic-context/project-embedding-registry";
 import { recordSessionProjectIdentity } from "../features/magic-context/session-project-storage";
 import { markSessionCleanupPending, openDatabase } from "../features/magic-context/storage";
+import { setEmbeddingSessionBusy } from "../shared/embedding-activity";
 import { _resetHarnessForTesting, type HarnessId, setHarness } from "../shared/harness";
+import * as logger from "../shared/logger";
 import type { StatusDetail } from "../shared/rpc-types";
 import { statusSummaryFromDetail } from "../shared/status-summary";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
+import * as bootQuiet from "./boot-quiet";
 import {
+    _isDreamTimerTickInFlightForTests,
     _resetDreamTimerForTests,
     _setDreamTimerStagesForTests,
     startDreamScheduleTimer,
 } from "./dream-timer";
+
+async function waitForMaintenanceTick(): Promise<void> {
+    const deadline = performance.now() + 5000;
+    while (_isDreamTimerTickInFlightForTests() && performance.now() < deadline) await Bun.sleep(1);
+    expect(
+        _isDreamTimerTickInFlightForTests(),
+        "Watchdog: waiting for the maintenance tick to finish",
+    ).toBe(false);
+}
 
 /**
  * Regression coverage for the schema-fence / null-DB crash:
@@ -67,6 +85,151 @@ describe("schema-fence null-DB contract", () => {
 describe("dream-timer registration cleanup", () => {
     afterEach(() => {
         _resetDreamTimerForTests();
+    });
+    test("disabled dreamer ticks are labelled as general maintenance", async () => {
+        expect(openDatabase()).toBeTruthy();
+        let interval: (() => void) | undefined;
+        const timer = spyOn(globalThis, "setInterval").mockImplementation(((
+            callback: () => void,
+        ) => {
+            interval = callback;
+            return { unref() {} } as unknown as ReturnType<typeof setInterval>;
+        }) as typeof setInterval);
+        const log = spyOn(logger, "log");
+        const restore = _setDreamTimerStagesForTests({
+            runMessageHistoryMaintenance: async () => {},
+            runProjectMaintenance: async () => {},
+        });
+        let cleanup: (() => void) | undefined;
+        try {
+            cleanup = await startDreamScheduleTimer({
+                directory: "/maintenance-label",
+                projectIdentity: "dir:label",
+                harness: "pi",
+                ensureRegistered: async () => {},
+            });
+            interval?.();
+            for (let count = 0; count < 10; count++) await Promise.resolve();
+            const ticks = log.mock.calls
+                .map(([line]) => line)
+                .filter((line) => line.includes("tick (interval)"));
+            expect(ticks).toEqual(["[magic-context] maintenance tick (interval) — projects=1"]);
+        } finally {
+            cleanup?.();
+            restore();
+            timer.mockRestore();
+            log.mockRestore();
+        }
+    });
+    test("logs changed memory embedding skips and resets after embedding or failure", async () => {
+        const db = openDatabase();
+        expect(db).toBeTruthy();
+        const directory = createTestTempDirFromPath(join(tmpdir(), "mc-dream-timer-embeddings-"));
+        const projectIdentity = "git:timer-memory-embedding";
+        let interval: (() => void) | undefined;
+        const timer = spyOn(globalThis, "setInterval").mockImplementation((callback) => {
+            interval = callback;
+            return { unref() {} } as unknown as ReturnType<typeof setInterval>;
+        });
+        const log = spyOn(logger, "log");
+        const restore = _setDreamTimerStagesForTests({
+            runMessageHistoryMaintenance: async () => {},
+        });
+        const addMemory = (content: string) =>
+            insertMemory(db, { projectPath: projectIdentity, category: "CONSTRAINTS", content });
+        async function tick(): Promise<string[]> {
+            log.mockClear();
+            expect(interval).toBeDefined();
+            interval?.();
+            await waitForMaintenanceTick();
+            return log.mock.calls
+                .map(([line]) => line)
+                .filter(
+                    (line) =>
+                        line.includes(projectIdentity) &&
+                        /memory embedding|proactively embedded/.test(line),
+                );
+        }
+        let cleanup: (() => void) | undefined;
+        try {
+            cleanup = await startDreamScheduleTimer({
+                directory,
+                projectIdentity,
+                harness: "pi",
+                memoryEnabled: true,
+                smartNotesEnabled: false,
+                ensureRegistered: async () => {},
+            });
+            const skipped = `[magic-context] proactive memory embedding skipped for project ${projectIdentity}:`;
+            expect(await tick()).toEqual([`${skipped} embedding disabled`]);
+            expect(await tick()).toEqual([]);
+
+            _setTestProviderFactoryForProject(() => null);
+            registerProjectEmbedding(
+                db,
+                projectIdentity,
+                { provider: "local", model: "timer-memory-model" },
+                { memoryEnabled: true, gitCommitEnabled: false },
+                directory,
+            );
+            expect(await tick()).toEqual([`${skipped} nothing missing`]);
+            expect(await tick()).toEqual([]);
+            setEmbeddingSessionBusy("another-session", true);
+            expect(await tick()).toEqual([`${skipped} a session is busy`]);
+            expect(await tick()).toEqual([]);
+            setEmbeddingSessionBusy("another-session", false);
+            expect(await tick()).toEqual([`${skipped} nothing missing`]);
+            expect(await tick()).toEqual([]);
+            setEmbeddingSessionBusy("another-session", true);
+            expect(await tick()).toEqual([`${skipped} a session is busy`]);
+            setEmbeddingSessionBusy("another-session", false);
+
+            addMemory("Embed the first memory.");
+            expect(await tick()).toEqual([`${skipped} provider unavailable (1 missing at check)`]);
+            expect(await tick()).toEqual([]);
+            addMemory("Embed the second memory.");
+            expect(await tick()).toEqual([`${skipped} provider unavailable (2 missing at check)`]);
+
+            let result: "fail" | "empty" | "success" = "empty";
+            _setTestProviderFactoryForProject(() => ({
+                modelId: "timer-memory-model",
+                initialize: async () => true,
+                embed: async () => new Float32Array([1]),
+                embedBatch: async (texts) => {
+                    if (result === "fail") throw new Error("test provider failure");
+                    return result === "empty" ? [] : texts.map(() => new Float32Array([1]));
+                },
+                dispose: async () => {},
+                isLoaded: () => true,
+            }));
+            const noVectors = `${skipped} no vectors saved (2 missing at check)`;
+            expect(await tick()).toEqual([noVectors]);
+            expect(await tick()).toEqual([]);
+            result = "fail";
+            expect(await tick()).toEqual([
+                `[magic-context] proactive memory embedding failed for project ${projectIdentity} (2 missing at check):`,
+            ]);
+            result = "empty";
+            expect(await tick()).toEqual([noVectors]);
+            result = "success";
+            const embedded = `[magic-context] proactively embedded 2 memories for project ${projectIdentity}`;
+            expect(await tick()).toEqual([embedded]);
+            addMemory("Embed a new third memory.");
+            addMemory("Embed a new fourth memory.");
+            result = "empty";
+            expect(await tick()).toEqual([noVectors]);
+            result = "success";
+            expect(await tick()).toEqual([embedded]);
+            expect(await tick()).toEqual([`${skipped} nothing missing`]);
+        } finally {
+            setEmbeddingSessionBusy("another-session", false);
+            cleanup?.();
+            restore();
+            timer.mockRestore();
+            log.mockRestore();
+            _resetProjectEmbeddingRegistryForTests();
+            rmSync(directory, { recursive: true, force: true });
+        }
     });
     test("does not overlap maintenance ticks and releases the guard after completion", async () => {
         // Host boot completes the async storage open before registering timers.
@@ -299,10 +462,7 @@ describe("dream-timer registration cleanup", () => {
             cleanup = await startDreamScheduleTimer({ ...registration });
             rmSync(directory, { recursive: true, force: true });
             intervalCallback?.();
-            for (let attempt = 0; attempt < 20; attempt += 1) {
-                if (clearIntervalSpy.mock.calls.length > 0) break;
-                await Promise.resolve();
-            }
+            await waitForMaintenanceTick();
 
             expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
             expect(clearTimeoutSpy).toHaveBeenCalledWith(projectStartupHandle);
@@ -380,14 +540,13 @@ describe("dream-timer startup is fail-open at the index.ts call site (static)", 
 describe("dream-timer message-history maintenance (static)", () => {
     const source = readFileSync(join(import.meta.dir, "dream-timer.ts"), "utf8");
 
-    test("runs durable cleanup retries and the orphan sweep from the global tick", () => {
+    test("runs durable explicit-deletion cleanup retries from the global tick", () => {
         const tick = source.slice(
             source.indexOf("function runTick("),
             source.indexOf("function startupJitterMs("),
         );
         expect(tick).toContain("runMessageHistoryMaintenance(db)");
         expect(tick).toContain("retryPendingSessionCleanups(db)");
-        expect(tick).toContain("sweepOrphanedOpenCodeMessageIndexes(db, openOpenCodeDb)");
     });
 });
 
@@ -497,9 +656,7 @@ describe("dreamer tick stage containment", () => {
         return {
             tick: async () => {
                 intervalCallback?.();
-                // The tick body is a detached async function; yielding the loop
-                // repeatedly lets it run to completion before assertions.
-                for (let attempt = 0; attempt < 50; attempt += 1) await Bun.sleep(0);
+                await waitForMaintenanceTick();
             },
             dispose: () => {
                 for (const cleanup of cleanups) cleanup?.();
@@ -724,13 +881,16 @@ describe("dreamer tick stage containment", () => {
     // SQLITE_BUSY) must not escape as an unhandled rejection, which can end the
     // host process.
     test("contains a failure in a project's startup maintenance run", async () => {
+        // The maintenance timer only borrows a handle already opened at boot.
+        const db = timerDb();
+        clearDreamerTickFailure(db);
         const timeoutCallbacks: Array<() => void> = [];
-        const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
-            callback: () => void,
-        ) => {
-            timeoutCallbacks.push(callback);
-            return { unref: () => {} };
-        }) as unknown as typeof setTimeout);
+        const startupTimer = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation(
+            (callback) => {
+                timeoutCallbacks.push(callback);
+                return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+            },
+        );
         const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(
             (() => undefined) as typeof clearTimeout,
         );
@@ -761,23 +921,26 @@ describe("dreamer tick stage containment", () => {
                     throw new Error("SQLITE_BUSY: database is locked");
                 },
             });
-            // Fire the startup tick, then the per-project startup run it schedules.
-            for (let fired = 0; fired < 10 && timeoutCallbacks.length > 0; fired += 1) {
-                const callback = timeoutCallbacks.shift();
-                callback?.();
-                for (let attempt = 0; attempt < 50; attempt += 1) await Bun.sleep(0);
-            }
-            for (let attempt = 0; attempt < 20; attempt += 1) await Bun.sleep(1);
+            // The first timer starts the startup tick. Its completion leaves
+            // the project's own maintenance callback ready to be delivered.
+            expect(timeoutCallbacks).toHaveLength(1);
+            timeoutCallbacks.shift()!();
+            await waitForMaintenanceTick();
+            expect(timeoutCallbacks).toHaveLength(1);
+            timeoutCallbacks.shift()!();
+            // Let the mock registration rejection and its handler run before
+            // checking the durable outcome and any unhandled rejection.
+            await new Promise<void>((resolve) => setImmediate(resolve));
 
             expect(unhandled).toEqual([]);
-            const failure = getDreamerTickFailure(timerDb());
+            const failure = getDreamerTickFailure(db);
             expect(failure?.stage).toBe("project git:startup-throws");
             expect(failure?.message).toContain("SQLITE_BUSY");
         } finally {
             process.off("unhandledRejection", onUnhandled);
             cleanup?.();
             restoreStages();
-            setTimeoutSpy.mockRestore();
+            startupTimer.mockRestore();
             clearTimeoutSpy.mockRestore();
             setIntervalSpy.mockRestore();
             clearIntervalSpy.mockRestore();

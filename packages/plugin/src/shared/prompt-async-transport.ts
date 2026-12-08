@@ -7,10 +7,18 @@ import {
     releaseBudgetFinalizeChild,
     TOKEN_BUDGET_FINALIZE_MESSAGE,
 } from "../features/magic-context/dreamer/token-budget";
-import { sumTokensFromChildMessages } from "../features/magic-context/subagent-token-capture";
+import {
+    annotateSubagentInvocationError,
+    sumTokensFromChildMessages,
+} from "../features/magic-context/subagent-token-capture";
 import { describeAssistantError } from "./assistant-message-extractor";
 import { sessionLog } from "./logger";
 import type { PromptArgs, PromptTransport } from "./model-suggestion-retry";
+import {
+    abortChildRun,
+    noteModelActivityMonitored,
+    noteModelOutputReceived,
+} from "./model-suggestion-retry";
 
 type Client = ReturnType<typeof createOpencodeClient> | undefined;
 
@@ -59,6 +67,7 @@ export interface PromptAsyncWaitOptions {
     pollIntervalMs?: number;
     startGraceMs?: number;
     tokenBudget?: number;
+    modelConfigKey?: string;
     /** Shared across retries of one child session. */
     budgetGuard?: ReturnType<typeof createDreamTokenBudget>;
     onBudgetUpdate?: (
@@ -90,6 +99,19 @@ export function isHostSessionError(error: unknown): boolean {
         typeof error === "object" &&
         (error as { [HOST_SESSION_ERROR]?: unknown })[HOST_SESSION_ERROR] === true
     );
+}
+
+/** Return the original host error carried by a marked child-session failure. */
+export function hostSessionErrorOf(error: unknown): unknown {
+    if (!isHostSessionError(error)) return undefined;
+    return (error as { hostError?: unknown }).hostError;
+}
+
+function requestModelRef(request: PromptArgs): string | undefined {
+    const model = request.body?.model;
+    if (model && typeof model.providerID === "string" && typeof model.modelID === "string")
+        return `${model.providerID}/${model.modelID}`;
+    return undefined;
 }
 
 /** True when the host client can send without waiting and report session status. */
@@ -130,9 +152,22 @@ export function createPromptAsyncTransport(
         if (!readChildTokenBudget || !session?.prompt) return undefined;
         return Object.assign(
             async (request: PromptArgs) => {
-                await session.prompt?.(request);
-                const state = readChildTokenBudget(childSessionId);
-                if (state) options.onBudgetUpdate?.({ ...state, sessionId: childSessionId });
+                const previous = readChildTokenBudget(childSessionId);
+                const remaining =
+                    options.tokenBudget === undefined
+                        ? undefined
+                        : options.tokenBudget - (previous?.spent ?? 0);
+                if ((remaining !== undefined && remaining <= 0) || previous?.finalizeFired)
+                    throw new DreamTokenBudgetExceeded(childSessionId, previous?.spent ?? 0);
+                try {
+                    await session.prompt?.({
+                        ...request,
+                        ...(remaining === undefined ? {} : { tokenBudget: remaining }),
+                    });
+                } finally {
+                    const state = readChildTokenBudget(childSessionId);
+                    if (state) options.onBudgetUpdate?.({ ...state, sessionId: childSessionId });
+                }
             },
             { childSessionId },
         );
@@ -165,6 +200,60 @@ function messageId(message: unknown): string | null {
     return typeof id === "string" ? id : null;
 }
 
+function inFlightAtAbort(messages: unknown[], initialBaseline: Set<string>): Set<string> {
+    // OpenCode finishes a reply's tool batch before starting the next reply.
+    // Cleanup can mark the cancelled reply's outstanding parts as errors even
+    // though their callbacks may still reach the hook. Exempt each of those
+    // call IDs once at most: even with reused IDs, the stop takes no more than
+    // this many post-submission refusals plus the two counted refusals.
+    const reply = messages
+        .slice()
+        .reverse()
+        .find((message) => {
+            const id = messageId(message);
+            return id !== null && !initialBaseline.has(id) && infoOf(message).role === "assistant";
+        });
+    const parts = (reply as { parts?: unknown } | undefined)?.parts;
+    const ids = new Set<string>();
+    if (Array.isArray(parts)) {
+        for (const part of parts) {
+            if (part?.type !== "tool" || typeof part.callID !== "string") continue;
+            const state = part.state;
+            if (
+                state?.status === "pending" ||
+                state?.status === "running" ||
+                (state?.status === "error" &&
+                    state.error === "Tool execution aborted" &&
+                    state.metadata?.interrupted === true)
+            )
+                ids.add(part.callID);
+        }
+    }
+    return ids;
+}
+
+function recordedAssistantError(message: unknown): unknown {
+    const info = infoOf(message);
+    if (info.error != null) return info.error;
+    // A completed step can retain retry parts from a provider attempt that
+    // already recovered before this poll. Its successful settlement wins.
+    if (isSettledAssistant(message)) return undefined;
+    const parts = (message as { parts?: unknown[] } | null)?.parts;
+    if (!Array.isArray(parts)) return undefined;
+    // OpenCode records a failed provider attempt as a retry part before it
+    // settles the assistant row or emits session.error.
+    const retry = parts
+        .slice()
+        .reverse()
+        .find(
+            (part) =>
+                part !== null &&
+                typeof part === "object" &&
+                (part as { type?: unknown }).type === "retry",
+        ) as { error?: unknown } | undefined;
+    return retry?.error ?? undefined;
+}
+
 /** An assistant message the host has finished writing, successfully or not. */
 function isSettledAssistant(message: unknown): boolean {
     const info = infoOf(message);
@@ -187,6 +276,29 @@ function isTerminalAssistant(message: unknown): boolean {
             )
         )
     );
+}
+
+/**
+ * True when an assistant row shows the model has answered: any token usage, or a
+ * non-empty text or reasoning part, or a tool call. A row the host creates before
+ * the provider responds carries none of these.
+ */
+function showsModelOutput(message: unknown): boolean {
+    if (infoOf(message).role !== "assistant") return false;
+    const tokens = sumTokensFromChildMessages([message]);
+    if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite > 0) return true;
+    const parts = (message as { parts?: unknown } | null)?.parts;
+    if (!Array.isArray(parts)) return false;
+    return parts.some((part) => {
+        if (!part || typeof part !== "object") return false;
+        const { type, text } = part as { type?: unknown; text?: unknown };
+        if (type === "tool") return true;
+        return (
+            (type === "text" || type === "reasoning") &&
+            typeof text === "string" &&
+            text.trim().length > 0
+        );
+    });
 }
 
 function unwrapData(response: unknown): unknown {
@@ -301,33 +413,94 @@ export async function promptAsyncAndWaitForIdle(
     // Dispatch can fail before an assistant row exists. The plugin event hook
     // retains that provider/model error while this child is actively awaited.
     activeSessionErrors.set(sessionId, undefined);
+    const failForHostError = async (hostError: unknown): Promise<never> => {
+        // Stop the host's retry loop before handing the attempt to our model
+        // chain; otherwise the failed model keeps making requests in parallel.
+        await abortChildRun(client, sessionId);
+        const error = new Error(
+            `Host recorded session error: ${describeAssistantError(hostError)}`,
+        );
+        Object.assign(error, {
+            name: "DreamerProviderOutputFailureError",
+            transient: true,
+            [HOST_SESSION_ERROR]: true,
+            hostError,
+        });
+        annotateSubagentInvocationError(error, {
+            attemptedModel: requestModelRef(request),
+            modelConfigKey: options.modelConfigKey,
+            hostError,
+        });
+        throw error;
+    };
     try {
-        const sent = await session.promptAsync?.(request);
+        let sent: unknown;
+        try {
+            sent = await session.promptAsync?.(request);
+        } catch (error) {
+            annotateSubagentInvocationError(error, {
+                attemptedModel: requestModelRef(request),
+                modelConfigKey: options.modelConfigKey,
+                hostError: error,
+            });
+            throw error;
+        }
         if (sent && typeof sent === "object" && "error" in sent) {
             const rejection = (sent as { error?: unknown }).error;
             if (rejection) {
-                throw new Error(`prompt_async was rejected: ${describeRejection(rejection)}`);
+                const error = new Error(
+                    `prompt_async was rejected: ${describeRejection(rejection)}`,
+                    {
+                        cause: rejection,
+                    },
+                );
+                annotateSubagentInvocationError(error, {
+                    attemptedModel: requestModelRef(request),
+                    modelConfigKey: options.modelConfigKey,
+                    hostError: rejection,
+                });
+                throw error;
             }
         }
         let sentAt = Date.now();
         let sawBusy = false;
+        // From here on this wait reports whether the model has produced anything,
+        // which lets the model chain tell a silent model from a slow answer.
+        noteModelActivityMonitored(signal);
+        let sawOutput = false;
 
         for (;;) {
             await sleep(pollIntervalMs, signal);
             const hostError = activeSessionErrors.get(sessionId);
             if (hostError !== undefined) {
-                const error = new Error(
-                    `Host recorded session error: ${describeAssistantError(hostError)}`,
-                );
-                Object.assign(error, {
-                    name: "DreamerProviderOutputFailureError",
-                    transient: true,
-                    [HOST_SESSION_ERROR]: true,
-                });
-                throw error;
+                await failForHostError(hostError);
             }
             const status = await readStatus(session, sessionId, dir, signal);
             const messages = await readMessages(session, sessionId, dir, signal);
+            const latestAssistant = messages
+                .slice()
+                .reverse()
+                .find((message) => {
+                    const id = messageId(message);
+                    return (
+                        id !== null &&
+                        !completionBaseline.has(id) &&
+                        infoOf(message).role === "assistant"
+                    );
+                });
+            const assistantError = recordedAssistantError(latestAssistant);
+            if (assistantError !== undefined) await failForHostError(assistantError);
+            if (
+                !sawOutput &&
+                messages.some((message) => {
+                    const id = messageId(message);
+                    // Rows from before this send belong to an earlier attempt.
+                    return id !== null && !initialBaseline.has(id) && showsModelOutput(message);
+                })
+            ) {
+                sawOutput = true;
+                noteModelOutputReceived(signal);
+            }
             if (budget) {
                 const latest = messages.at(-1);
                 const latestId = messageId(latest);
@@ -379,7 +552,7 @@ export async function promptAsyncAndWaitForIdle(
                             budget.snapshot(),
                         );
                         budgetAbortedSessions.add(sessionId);
-                        registerBudgetFinalizeChild(sessionId, budget);
+                        const countRefusals = registerBudgetFinalizeChild(sessionId, budget);
                         if (!session.abort)
                             throw new DreamTokenBudgetExceeded(sessionId, budget.snapshot().spent);
                         await session.abort({ path: { id: sessionId } });
@@ -394,12 +567,19 @@ export async function promptAsyncAndWaitForIdle(
                         if ((await readStatus(session, sessionId, dir, signal)) !== "idle") {
                             throw new DreamTokenBudgetExceeded(sessionId, budget.snapshot().spent);
                         }
+                        const cancelled = await readMessages(session, sessionId, dir, signal);
                         // An aborted assistant is not the answer to the new user turn.
                         completionBaseline = new Set(
-                            (await readMessages(session, sessionId, dir, signal))
+                            (cancelled.length ? cancelled : messages)
                                 .map(messageId)
                                 .filter((value): value is string => value !== null),
                         );
+                        const exemptCallIds = inFlightAtAbort(cancelled, initialBaseline);
+                        countRefusals(exemptCallIds);
+                        sessionLog(sessionId, "dreamer token budget: counting tool refusals", {
+                            snapshot: cancelled.length ? "read" : "unreadable",
+                            exemptCallIds: [...exemptCallIds],
+                        });
                         const finalizeResponse = await session.promptAsync?.({
                             ...request,
                             body: {

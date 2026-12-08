@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 import { DREAMER_MEMORY_MAPPER_AGENT } from "../../../agents/dreamer";
 import { withContentLanguageDirective } from "../../../agents/language-directive";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
-import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
+import type {
+    HiddenCompletion,
+    HiddenCompletionExecutor,
+} from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import {
@@ -14,6 +17,7 @@ import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
 import { log } from "../../../shared/logger";
 import type { ModelInput } from "../../../shared/model-resolution";
+import { isRecord } from "../../../shared/record-type-guard";
 import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import {
@@ -28,13 +32,18 @@ import {
     normalizeVerificationFiles,
     readGitHead,
     recordMemoryVerifications,
+    updateMemoryVerification,
 } from "../memory";
 import { computeNormalizedHash } from "../memory/normalize-hash";
 import { queueMemoryMutation } from "../storage-memory-mutation-log";
 import type { SubagentInvocationStatus } from "../storage-subagent-invocations";
-import { failedInvocationStatus, recordChildInvocation } from "../subagent-token-capture";
+import {
+    failedInvocationStatus,
+    recordChildInvocation,
+    sumTokensFromChildMessages,
+} from "../subagent-token-capture";
 import { readFailedChildMessages } from "./failed-invocation-evidence";
-import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
+import { DREAMER_FIRST_OUTPUT_TIMEOUT_MS, runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import { type LeaseAcquisition, runLeaseGuardedWrite, startLeaseHeartbeat } from "./lease";
 import { assertNoDuplicateManifestIds } from "./manifest-parser";
 import { isDirectiveShapedProjectRule } from "./memory-claim-safety";
@@ -46,7 +55,6 @@ import {
 import {
     DreamerProviderOutputFailureError,
     providerOutputFailureFromInvalidManifest,
-    withDreamerModelCooldown,
 } from "./provider-output-failure";
 import { getTaskScheduleState, writeTaskScheduleState } from "./storage-task-schedule";
 import { DreamTokenBudgetExceeded } from "./token-budget";
@@ -55,11 +63,14 @@ import { partitionVerifyScope } from "./verify-gate";
 import {
     buildVerifyPrompt,
     type ParsedVerifyManifest,
+    parsePartialVerifyManifest,
     parseVerifyManifest,
+    seedVerifyCandidates,
     VERIFY_SYSTEM_PROMPT,
     type VerifyPromptMemory,
     validateVerifyManifest,
 } from "./verify-prompt";
+import { recordVerificationVerdict, verificationFilesFingerprint } from "./verify-state";
 
 /**
  * verify / verify-broad: check file-mapped memories against the CURRENT source
@@ -67,43 +78,105 @@ import {
  *
  * Per-memory verified_at (no global watermark): a timed-out batch banks what it
  * checked; the next run continues. Cost is unique-file-bounded like map, but
- * verify reads DEEPER (it checks claims, not just locates files), so it batches
- * SMALLER than map because deeper reads replay more prompt tokens. No max-turns;
- * a batch that fails to emit a manifest banks nothing and is retried next run.
+ * verify uses small batches because deeper reads replay more prompt tokens.
+ * Closed individual verdicts survive interruption; unfinished claims stay pending.
  *
  * Apply is cache-NEUTRAL: update/archive route through queueMemoryMutation,
  * never bumping the project memory epoch — the dreamer
  * must never bust the prompt cache.
  */
 
-// A 14-day Gemini fit predicts ~1.73M prompt tokens for 20 memories, including
-// ~600K fixed per-child overhead (~69% of the 2.5M incremental default budget).
-// Broad verification fits ~2.00M at 20, below 70% of its 3M default budget.
-// Both leave room to finalize without repeatedly paying overhead for tiny batches.
-// Observed costs vary widely around these means; heavy batches can still finalize
-// early (docs/reports/verify-token-budget-2026-09-30.md).
-const VERIFY_BATCH_SIZE = 20;
+export const VERIFY_BATCH_SIZE = 5;
+// Completed nightly runs spent 22,103,259 prompt tokens for 295 banked verdicts
+// (~74,926 each). Round up to 100k per input, with no spare allocation for a short batch.
+// All memories checked in one verifier child session share its batch token budget;
+// provider usage reports cannot attribute tokens to individual memories.
+export const VERIFY_TOKENS_PER_MEMORY = 100_000;
+export const VERIFY_RUN_TOKEN_BUDGET = 2_500_000;
+/**
+ * Default batch window, not a run deadline. On 2026-10-20 live data, five-memory
+ * batches finished in 64 s at the median, 90 s at the 90th percentile and 96 s at
+ * worst. Batches spending at most 500k prompt tokens across all requests in one
+ * verifier child session (including cache reads and writes) finished in 103 s at
+ * the 95th percentile. Four minutes leaves headroom for those batches, while a
+ * longer configured timeout can give slower models more time through
+ * computeVerifyBatchSliceMs.
+ */
+export const VERIFY_BATCH_DEFAULT_MS = 240_000;
+
+export function verifyBatchTokenBudget(size: number, configured?: number): number {
+    return Math.min(configured ?? Number.MAX_SAFE_INTEGER, size * VERIFY_TOKENS_PER_MEMORY);
+}
+
+function verifyAssistantText(messages: unknown[]): string | null {
+    const text = messages
+        .filter(
+            (m) =>
+                isRecord(m) &&
+                (m.role === "assistant" || (isRecord(m.info) && m.info.role === "assistant")),
+        )
+        .map(
+            (m) =>
+                extractLatestAssistantText([m]) ||
+                (isRecord(m) && Array.isArray(m.content)
+                    ? m.content
+                          .filter(isRecord)
+                          .filter((p) => p.type === "text")
+                          .map((p) => p.text)
+                          .join("\n")
+                    : ""),
+        )
+        .join("\n");
+    if (!text.trim()) return null;
+    const start = text.lastIndexOf("<verify>");
+    return start >= 0 ? text.slice(start) : text;
+}
+
+function validateVerifyCompletion(
+    messages: unknown[],
+    text: string,
+    expectedIds: ReadonlySet<number>,
+    responseText = text,
+): ParsedVerifyManifest {
+    let parsed: ParsedVerifyManifest;
+    try {
+        parsed = validateVerifyManifest(text, expectedIds);
+    } catch (error) {
+        throw providerOutputFailureFromInvalidManifest(messages, responseText) ?? error;
+    }
+    const ids = [...parsed.verified, ...parsed.updated, ...parsed.archived, ...parsed.skipped].map(
+        (entry) => entry.id,
+    );
+    // A valid manifest covering every requested id once is authoritative even
+    // when tiny. Missing or extra ids cannot rule out a provider-outage fragment.
+    if (ids.length !== expectedIds.size || ids.some((id) => !expectedIds.has(id))) {
+        const providerFailure = providerOutputFailureFromInvalidManifest(messages, responseText);
+        if (providerFailure) throw providerFailure;
+    }
+    return parsed;
+}
+
 // One batch already exhausts the configured model fallback chain. A second
 // identical provider-shaped completion means continuing this run only hammers
 // the same outage, so leave the remaining memories for the scheduler retry.
 const IDENTICAL_PROVIDER_FAILURE_BATCH_LIMIT = 2;
 
 /**
- * Minimum wall-clock budget for one verify batch. Verify reads deeper
- * than map, which already gets this floor, so an even split of
- * the task deadline across many batches (120 s for ten batches in 20 minutes)
- * cannot finish one tool loop. A batch below the floor is not started; its
- * memories keep their old verified_at and a later run picks them up.
+ * Do not start an investigation with less than thirty seconds left. Completed
+ * verdicts are recoverable, so a batch no longer needs four uninterrupted minutes.
  */
-export const VERIFY_BATCH_FLOOR_MS = 240_000;
+export const VERIFY_BATCH_FLOOR_MS = 30_000;
 
-/** Evenly split the remaining deadline, but never below the batch floor. The
- * caller checks that the remaining budget covers the floor before starting a
- * batch, so the result always fits the deadline. */
+/**
+ * Give each batch the larger of the default window or an equal share of the
+ * remaining task time across the batches left, never past the task deadline.
+ * The default avoids tiny slices on large backlogs; the equal share lets slower
+ * models use a longer configured timeout without allocating it all up front.
+ */
 export function computeVerifyBatchSliceMs(remainingMs: number, batchesRemaining: number): number {
     return Math.min(
         remainingMs,
-        Math.max(VERIFY_BATCH_FLOOR_MS, Math.floor(remainingMs / batchesRemaining)),
+        Math.max(VERIFY_BATCH_DEFAULT_MS, remainingMs / Math.max(1, batchesRemaining)),
     );
 }
 
@@ -119,6 +192,7 @@ interface VerifyBatchResult extends VerifyVerdictCounts {
     providerFailure?: DreamerProviderOutputFailureError;
     /** The batch's prompt ran out of time (our slice or a host request timer). */
     timedOut?: boolean;
+    tokenLimited?: boolean;
 }
 
 export interface VerifyArgs {
@@ -135,8 +209,11 @@ export interface VerifyArgs {
     forceBroad?: boolean;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
+    /** How long a model may stay silent before the chain moves to the next model.
+     *  Defaults to DREAMER_FIRST_OUTPUT_TIMEOUT_MS. */
+    firstOutputTimeoutMs?: number;
     tokenBudget?: number;
-    onBudgetUpdate?: (state: { spent: number; finalizeFired: boolean }) => void;
+    onBudgetUpdate?: (state: { spent: number; finalizeFired: boolean; sessionId?: string }) => void;
     language?: string;
     moduleRoute?: DreamerModuleRoute;
     onProgress?: (processed: number, refused: number) => void;
@@ -152,12 +229,13 @@ export interface VerifyResult extends VerifyVerdictCounts {
     /** The open broad-cycle watermark, when this run used verify-broad. */
     broadCycleStartAt?: number;
     /**
-     * Why a run stopped before draining its scope. "deadline": the remaining
-     * budget could not give the next batch its floor. "batch-timeout": a batch
+     * Why a run stopped before draining its scope. "deadline": the run deadline
+     * passed before the next batch could start, or the remaining time could not
+     * meet VERIFY_BATCH_FLOOR_MS. "batch-timeout": a batch
      * ran out of time, so the next batch would meet the same budget; earlier
      * batches stay banked.
      */
-    stopReason?: "deadline" | "batch-timeout";
+    stopReason?: "deadline" | "batch-timeout" | "token-budget";
 }
 
 function closeBroadCycle(args: VerifyArgs, cycleStartAt: number | undefined): void {
@@ -180,10 +258,6 @@ function closeBroadCycle(args: VerifyArgs, cycleStartAt: number | undefined): vo
 }
 
 export async function runVerify(args: VerifyArgs): Promise<VerifyResult> {
-    return withDreamerModelCooldown(() => runVerifyWithCooldown(args));
-}
-
-async function runVerifyWithCooldown(args: VerifyArgs): Promise<VerifyResult> {
     const runStartedAt = Date.now();
     const result: VerifyResult = {
         verified: 0,
@@ -242,9 +316,24 @@ async function runVerifyWithCooldown(args: VerifyArgs): Promise<VerifyResult> {
     let consecutiveProviderFailures = 0;
     let priorProviderFailureFingerprint: string | null = null;
     let lastProviderFailure: DreamerProviderOutputFailureError | null = null;
+    let runSpent = 0;
+    const runTokenBudget = Math.min(
+        args.tokenBudget ?? VERIFY_RUN_TOKEN_BUDGET,
+        VERIFY_RUN_TOKEN_BUDGET,
+    );
     try {
         for (let i = 0; i < batches.length; i += 1) {
-            const remainingMs = Math.max(0, args.deadline - Date.now());
+            const now = Date.now();
+            // The configured task deadline bounds both new starts and each
+            // batch's slice; there is no separate run window or in-flight grace.
+            const remainingMs = Math.max(0, args.deadline - now);
+            if (now >= args.deadline) {
+                result.stopReason = "deadline";
+                log(
+                    `[dreamer] ${args.forceBroad ? "verify-broad" : "verify"}: stopping before batch ${i + 1}/${batches.length} — the run deadline passed ${now - args.deadline}ms ago`,
+                );
+                break;
+            }
             if (remainingMs < VERIFY_BATCH_FLOOR_MS) {
                 result.stopReason = "deadline";
                 log(
@@ -253,8 +342,25 @@ async function runVerifyWithCooldown(args: VerifyArgs): Promise<VerifyResult> {
                 break;
             }
             const sliceMs = computeVerifyBatchSliceMs(remainingMs, batches.length - i);
-
-            const counts = await verifyOneBatch(args, batches[i], sliceMs, abortController.signal);
+            if (runSpent >= runTokenBudget) {
+                result.stopReason = "token-budget";
+                break;
+            }
+            let batchSpent = 0;
+            const counts = await verifyOneBatch(
+                {
+                    ...args,
+                    tokenBudget: runTokenBudget - runSpent,
+                    onBudgetUpdate: (state) => {
+                        runSpent += Math.max(0, state.spent - batchSpent);
+                        batchSpent = Math.max(batchSpent, state.spent);
+                        args.onBudgetUpdate?.(state);
+                    },
+                },
+                batches[i],
+                sliceMs,
+                abortController.signal,
+            );
             result.verified += counts.verified;
             result.updated += counts.updated;
             result.archived += counts.archived;
@@ -277,10 +383,14 @@ async function runVerifyWithCooldown(args: VerifyArgs): Promise<VerifyResult> {
                 result.refused,
             );
 
+            if (counts.tokenLimited) {
+                result.stopReason = "token-budget";
+                break;
+            }
+
             if (counts.timedOut) {
-                // Every later batch gets the same or a smaller share of the deadline,
-                // so starting one would repeat this timeout. Keep what earlier
-                // batches committed and stop.
+                // Stop rather than spending more of the task budget after a batch
+                // timeout. Keep the verdicts that earlier batches committed.
                 result.stopReason = "batch-timeout";
                 log(
                     `[dreamer] ${args.forceBroad ? "verify-broad" : "verify"}: batch ${i + 1}/${batches.length} timed out after its ${sliceMs}ms slice; stopping with ${result.remaining} remaining`,
@@ -329,21 +439,69 @@ async function verifyOneBatch(
     sliceMs: number,
     signal: AbortSignal,
 ): Promise<VerifyBatchResult> {
+    const batchController = new AbortController();
+    const abort = () => batchController.abort(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    const timer = setTimeout(
+        () => batchController.abort(new Error(`verify slice timed out after ${sliceMs}ms`)),
+        sliceMs,
+    );
+    const batchSignal = batchController.signal;
+    const tokenBudget = verifyBatchTokenBudget(batch.length, args.tokenBudget);
+    const expectedIds = new Set(batch.map((memory) => memory.id));
     let agentSessionId: string | null = null;
+    let hiddenSessionId: string | null = null;
     let promptSettled = false;
     const startedAt = Date.now();
     let budgetFinalized = false;
+    let failedCompletion: HiddenCompletion | undefined;
+    let headAtPrompt: string | null = null;
+    const skipSnapshots = new Map<number, string | null>();
     const onBudgetUpdate: NonNullable<VerifyArgs["onBudgetUpdate"]> = (state) => {
         budgetFinalized ||= state.finalizeFired;
-        args.onBudgetUpdate?.(state);
+        args.onBudgetUpdate?.({
+            ...state,
+            ...(hiddenSessionId ? { sessionId: hiddenSessionId } : {}),
+        });
+    };
+    const reportUsage = (messages: unknown[], sessionId: string | null, fallbackSpent = 0) => {
+        const usage = sumTokensFromChildMessages(messages);
+        onBudgetUpdate({
+            spent: Math.max(fallbackSpent, usage.input + usage.cacheRead + usage.cacheWrite),
+            finalizeFired: budgetFinalized,
+            ...(sessionId ? { sessionId } : {}),
+        });
     };
     try {
-        const headAtPrompt = await readGitHead(args.sessionDirectory);
+        if (!args.moduleRoute) {
+            for (const memory of batch) {
+                skipSnapshots.set(
+                    memory.id,
+                    await shared.raceWithSignal(
+                        verificationFilesFingerprint(args.sessionDirectory, memory.mappedFiles),
+                        batchSignal,
+                    ),
+                );
+            }
+        }
+        headAtPrompt = await shared.raceWithSignal(readGitHead(args.sessionDirectory), batchSignal);
         const evidence =
             !args.forceBroad && batch.every((m) => m.verifiedAt)
-                ? await buildVerifyDiffEvidence(args.sessionDirectory, batch)
+                ? await shared.raceWithSignal(
+                      buildVerifyDiffEvidence(args.sessionDirectory, batch),
+                      batchSignal,
+                  )
                 : null;
-        const prompt = buildVerifyPrompt(args.projectIdentity, batch, evidence);
+        const prompt = buildVerifyPrompt(
+            args.projectIdentity,
+            await shared.raceWithSignal(
+                seedVerifyCandidates(batch, args.sessionDirectory),
+                batchSignal,
+            ),
+            evidence,
+        );
+        batchSignal.throwIfAborted();
         if (args.hiddenCompletionExecutor) {
             const run = await runHiddenSingleShotPrompt({
                 executor: args.hiddenCompletionExecutor,
@@ -354,44 +512,68 @@ async function verifyOneBatch(
                 prompt,
                 title: "magic-context-dream-verify",
                 callContext: "dreamer:verify",
-                metadata: { tokenBudget: args.tokenBudget, onBudgetUpdate },
+                metadata: { tokenBudget, onBudgetUpdate },
                 model: args.model,
                 fallbackModels: args.fallbackModels,
                 language: args.language,
                 timeoutMs: sliceMs,
-                signal,
+                firstOutputTimeoutMs: args.firstOutputTimeoutMs ?? DREAMER_FIRST_OUTPUT_TIMEOUT_MS,
+                signal: batchSignal,
+                onFailureOutput: (completion) => {
+                    failedCompletion = completion;
+                },
+                onOpened: (sessionId) => {
+                    hiddenSessionId = sessionId;
+                    onBudgetUpdate({ spent: 0, finalizeFired: false, sessionId });
+                },
                 parse: (text, completion) => {
-                    const providerFailure = providerOutputFailureFromInvalidManifest(
+                    const manifest =
+                        verifyAssistantText(completion.messages ?? []) ??
+                        (text.trim() ? text : null);
+                    if (!manifest) throw new Error("verify returned no output");
+                    return validateVerifyCompletion(
                         completion.messages ?? [],
+                        manifest,
+                        expectedIds,
                         text,
                     );
-                    if (providerFailure) throw providerFailure;
-                    return validateVerifyManifest(text, new Set(batch.map((memory) => memory.id)));
                 },
             });
             recordInvocation(args, startedAt, {
                 status: "completed",
                 messages: run.completion.messages ?? [],
+                tokens: run.completion.usage,
             });
-            return applyParsedVerifyManifest(
+            reportUsage(
+                run.completion.messages ?? [],
+                run.childSessionId,
+                run.completion.usage.input +
+                    (run.completion.usage.cacheRead ?? 0) +
+                    (run.completion.usage.cacheWrite ?? 0),
+            );
+            return await applyParsedVerifyManifest(
                 args,
                 batch,
                 run.validated,
                 evidence?.head ?? headAtPrompt,
                 budgetFinalized,
+                skipSnapshots,
             );
         }
         const client = args.client;
         if (!client) throw new Error("verify requires a client or hidden completion executor");
-        const createResponse = await createChildSessionWithFence({
-            client,
-            db: args.db,
-            parentSessionId: args.parentSessionId,
-            title: args.forceBroad
-                ? "magic-context-dream-verify-broad"
-                : "magic-context-dream-verify",
-            directory: args.sessionDirectory,
-        });
+        const createResponse = await shared.raceWithSignal(
+            createChildSessionWithFence({
+                client,
+                db: args.db,
+                parentSessionId: args.parentSessionId,
+                title: args.forceBroad
+                    ? "magic-context-dream-verify-broad"
+                    : "magic-context-dream-verify",
+                directory: args.sessionDirectory,
+            }),
+            batchSignal,
+        );
         const created = shared.normalizeSDKResponse(
             createResponse,
             null as { id?: string } | null,
@@ -401,6 +583,7 @@ async function verifyOneBatch(
         );
         agentSessionId = typeof created?.id === "string" ? created.id : null;
         if (!agentSessionId) throw new Error("Could not create verify session.");
+        onBudgetUpdate({ spent: 0, finalizeFired: false, sessionId: agentSessionId });
 
         const run = await shared.promptSyncWithValidatedOutputRetry(
             client,
@@ -418,11 +601,12 @@ async function verifyOneBatch(
                 // Send without holding a request open for the whole batch, so the
                 // slice below is the only timer (see prompt-async-transport.ts).
                 transport: shared.createPromptAsyncTransport(client, agentSessionId, {
-                    tokenBudget: args.tokenBudget,
+                    tokenBudget,
                     onBudgetUpdate,
                 }),
                 timeoutMs: sliceMs,
-                signal,
+                firstOutputTimeoutMs: args.firstOutputTimeoutMs ?? DREAMER_FIRST_OUTPUT_TIMEOUT_MS,
+                signal: batchSignal,
                 fallbackModels: args.fallbackModels,
                 callContext: "dreamer:verify",
                 fetchOutput: async () => {
@@ -438,29 +622,23 @@ async function verifyOneBatch(
                     if (hasLengthCappedOutput(messages)) {
                         throw new Error("verify returned length-capped output");
                     }
-                    const text = extractLatestAssistantText(messages);
+                    const text = verifyAssistantText(messages);
                     if (!text) throw new Error("verify returned no output");
-                    // A provider outage can arrive as a closed but tiny XML fragment.
-                    // Detect that response shape before accepting a subset, so transport
-                    // garbage cannot bank a verdict simply because its root is complete.
-                    const providerFailure = providerOutputFailureFromInvalidManifest(
-                        messages,
-                        text,
-                    );
-                    if (providerFailure) throw providerFailure;
-                    return validateVerifyManifest(text, new Set(batch.map((memory) => memory.id)));
+                    return validateVerifyCompletion(messages, text, expectedIds);
                 },
             },
         );
         promptSettled = true;
 
         recordInvocation(args, startedAt, { status: "completed", messages: run.output });
+        reportUsage(run.output, agentSessionId);
         return await applyParsedVerifyManifest(
             args,
             batch,
             run.validated,
             evidence?.head ?? headAtPrompt,
             budgetFinalized,
+            skipSnapshots,
         );
     } catch (error) {
         const desc = describeError(error);
@@ -471,34 +649,44 @@ async function verifyOneBatch(
             `[dreamer] verify batch ${providerFailure ? "provider failure" : "failed"}: ${desc.brief}`,
             desc.stackHead ? { stackHead: desc.stackHead } : undefined,
         );
+        const messages =
+            failedCompletion?.messages ??
+            (await readFailedChildMessages(args.client, agentSessionId, args.sessionDirectory)) ??
+            [];
+        reportUsage(
+            messages,
+            hiddenSessionId ?? agentSessionId,
+            failedCompletion?.usage.input ?? 0,
+        );
         recordInvocation(args, startedAt, {
             status: failedInvocationStatus(error),
             error,
-            messages: await readFailedChildMessages(
-                args.client,
-                agentSessionId,
-                args.sessionDirectory,
-            ),
+            messages,
+            tokens: failedCompletion?.usage,
         });
-        if (
-            error instanceof DreamerModuleFailureError ||
-            error instanceof DreamTokenBudgetExceeded ||
-            signal.aborted
-        )
-            throw error;
+        if (error instanceof DreamerModuleFailureError || signal.aborted) throw error;
         // A timeout is a budget verdict, not a failure of this run: report it so the
         // run can stop cleanly with its earlier batches banked.
-        if (
+        const interrupted =
+            batchSignal.aborted ||
+            error instanceof DreamTokenBudgetExceeded ||
             promptFailure?.failureClass === "provider_timeout" ||
-            shared.isPromptTimeoutError(error)
-        ) {
+            shared.isPromptTimeoutError(error);
+        if (interrupted) {
+            const text = verifyAssistantText(messages) ?? failedCompletion?.text ?? "";
+            const recovered = parsePartialVerifyManifest(text, new Set(batch.map((m) => m.id)));
+            const counts = await applyParsedVerifyManifest(
+                args,
+                batch,
+                recovered,
+                headAtPrompt,
+                true,
+                skipSnapshots,
+            );
             return {
-                verified: 0,
-                updated: 0,
-                archived: 0,
-                skipped: 0,
-                refused: 0,
-                timedOut: true,
+                ...counts,
+                timedOut: !(error instanceof DreamTokenBudgetExceeded),
+                tokenLimited: error instanceof DreamTokenBudgetExceeded,
             };
         }
         if (
@@ -517,15 +705,22 @@ async function verifyOneBatch(
         };
     } finally {
         if (agentSessionId && args.client)
-            await teardownChildSession({
-                client: args.client,
-                sessionId: agentSessionId,
-                sessionDirectory: args.sessionDirectory,
-                promptSettled,
-                privacySensitive: true,
-                context: "[dreamer] verify",
-                log,
-            });
+            await shared
+                .raceWithSignal(
+                    teardownChildSession({
+                        client: args.client,
+                        sessionId: agentSessionId,
+                        sessionDirectory: args.sessionDirectory,
+                        promptSettled,
+                        privacySensitive: true,
+                        context: "[dreamer] verify",
+                        log,
+                    }),
+                    batchSignal,
+                )
+                .catch(() => {});
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
     }
 }
 
@@ -541,7 +736,8 @@ async function verifyOneBatch(
  * - archive: archive + queue an archive mutation (m[1] delta). Skipped when the
  *   memory is no longer primary-mutable (already archived/superseded), so a stale
  *   manifest can't fight a concurrent change.
- * - skip/refusal: count the verdict for progress without changing the memory.
+ * - skip: remember the backing-file snapshot without claiming content verification.
+ * - refusal: count the refusal without changing the memory.
  * Directive-shaped PROJECT_RULES and unsafe content-loss rewrites are refused
  * before either the local or MODULE authority write path is built.
  * All writes happen under ONE lease-guarded transaction.
@@ -560,6 +756,7 @@ async function applyParsedVerifyManifest(
     parsed: ParsedVerifyManifest,
     headAtPrompt?: string | null,
     budgetFinalized = false,
+    skipSnapshots?: Map<number, string | null>,
 ): Promise<VerifyVerdictCounts> {
     const batchIds = new Set(batch.map((m) => m.id));
     const batchById = new Map(batch.map((memory) => [memory.id, memory]));
@@ -585,8 +782,8 @@ async function applyParsedVerifyManifest(
     );
     assertNoDuplicateManifestIds(validIds, "verify");
 
-    // The token guard asks the child to stop investigating and return only ids it
-    // checked, so low coverage is expected then. Without that stop request, reject
+    // Token or deadline stops leave only the ids already checked, so low coverage
+    // is expected then. Without an investigation stop, reject
     // low coverage before writes: the child may have answered a different batch.
     if (!budgetFinalized && validIds.length * 2 < batch.length) {
         throw new Error(
@@ -595,7 +792,7 @@ async function applyParsedVerifyManifest(
     }
     if (budgetFinalized && validIds.length < batch.length) {
         log(
-            `[dreamer] verify: accepted partial manifest after token budget: ${validIds.length}/${batch.length}`,
+            `[dreamer] verify: accepted partial manifest after investigation stop: ${validIds.length}/${batch.length}`,
         );
     }
     if (validIds.length === 0) {
@@ -610,10 +807,11 @@ async function applyParsedVerifyManifest(
     type VerifyWrite =
         | { kind: "verify"; id: number; files: string[] }
         | { kind: "update"; id: number; files: string[]; content: string; hash: string }
+        | { kind: "skip"; id: number; fingerprint: string | null }
         | { kind: "archive"; id: number; reason: string };
     const writes: VerifyWrite[] = [];
     let refused = 0;
-    const skipped = valid.skipped.length;
+    let skipped = valid.skipped.length;
     for (const v of valid.verified) {
         const files = await normalizeFiles(args, v.files);
         writes.push({ kind: "verify", id: v.id, files });
@@ -667,6 +865,18 @@ async function applyParsedVerifyManifest(
             continue;
         }
         writes.push({ kind: "archive", id: a.id, reason: a.reason });
+    }
+    // Module-owned memories keep their existing authority path; local skip
+    // snapshots must not bypass the module's memory command contract.
+    if (!args.moduleRoute) {
+        for (const entry of valid.skipped) {
+            const original = batchById.get(entry.id);
+            if (!original) continue;
+            const fingerprint = skipSnapshots
+                ? (skipSnapshots.get(entry.id) ?? null)
+                : await verificationFilesFingerprint(args.sessionDirectory, original.mappedFiles);
+            writes.push({ kind: "skip", id: entry.id, fingerprint });
+        }
     }
 
     let verified = 0;
@@ -739,10 +949,24 @@ async function applyParsedVerifyManifest(
         for (const w of writes) {
             const memory = getMemoryById(args.db, w.id);
             if (!isPrimaryMutable(memory)) continue;
+            if (memory.content !== batchById.get(w.id)?.content) {
+                log(
+                    `[dreamer] verify skipped: memory_id=${w.id} verdict=${w.kind} reason=content-changed-since-prompt`,
+                );
+                if (w.kind === "skip") skipped -= 1;
+                continue;
+            }
             if (w.kind === "verify") {
                 recordMemoryVerifications(args.db, w.id, w.files, now);
-                if (verifiedHead) recordVerifiedCommit(args.db, memory, now, verifiedHead);
+                updateMemoryVerification(args.db, w.id, "verified");
+                recordVerificationVerdict(args.db, memory, "verified", now);
+                const verifiedMemory = getMemoryById(args.db, w.id);
+                if (verifiedHead && verifiedMemory)
+                    recordVerifiedCommit(args.db, verifiedMemory, now, verifiedHead);
                 verified += 1;
+            } else if (w.kind === "skip") {
+                updateMemoryVerification(args.db, w.id, "unverified");
+                recordVerificationVerdict(args.db, memory, "skip", now, w.fingerprint);
             } else if (w.kind === "update") {
                 // memories has UNIQUE(project_path, category, normalized_hash).
                 // A rewrite that lands on another memory's exact content would
@@ -763,6 +987,8 @@ async function applyParsedVerifyManifest(
                     continue;
                 }
                 rewriteMemoryContent(args.db, memory, w.content, w.hash);
+                updateMemoryVerification(args.db, w.id, "unverified");
+                recordVerificationVerdict(args.db, memory, "update", now);
                 queueMemoryMutation(args.db, {
                     projectPath: args.projectIdentity,
                     mutationType: "update",
@@ -773,6 +999,8 @@ async function applyParsedVerifyManifest(
                 updated += 1;
             } else {
                 archiveMemory(args.db, w.id, w.reason);
+                updateMemoryVerification(args.db, w.id, "stale");
+                recordVerificationVerdict(args.db, memory, "archive", now);
                 queueMemoryMutation(args.db, {
                     projectPath: args.projectIdentity,
                     mutationType: "archive",
@@ -839,18 +1067,29 @@ function rewriteMemoryContent(db: Database, memory: Memory, content: string, has
 function recordInvocation(
     args: VerifyArgs,
     startedAt: number,
-    params: { status: SubagentInvocationStatus; messages?: unknown[]; error?: unknown },
+    params: {
+        status: SubagentInvocationStatus;
+        messages?: unknown[];
+        tokens?: HiddenCompletion["usage"];
+        error?: unknown;
+    },
 ): void {
     if (!args.parentSessionId) return;
     recordChildInvocation({
         db: args.db,
         parentSessionId: args.parentSessionId,
-        harness: "opencode",
+        harness: args.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
         subagent: "dreamer",
         task: args.forceBroad ? "verify-broad" : "verify",
         startedAt,
         status: params.status,
         messages: params.messages,
+        tokens:
+            args.hiddenCompletionExecutor?.capabilities.harness === "opencode2"
+                ? params.tokens
+                : undefined,
+        attemptedModel: args.model,
+        configuredModels: args.fallbackModels,
         error: params.error,
     });
 }

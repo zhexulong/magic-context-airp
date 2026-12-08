@@ -213,6 +213,55 @@ describe("OpenCodeRetrospectiveRawProvider", () => {
         });
     });
 
+    it("marks only user lines that follow an assistant reply in the same session", () => {
+        const contextDb = setupContextDb();
+        const opencodeDb = setupOpenCodeDb();
+        insertMessage(opencodeDb, {
+            id: "assistant-before-first-user",
+            ts: 50,
+            role: "assistant",
+            parts: [{ type: "text", text: "not a reply to a user" }],
+        });
+        insertMessage(opencodeDb, {
+            id: "first-user",
+            ts: 100,
+            role: "user",
+            parts: [{ type: "text", text: "first request" }],
+        });
+        insertMessage(opencodeDb, {
+            id: "assistant-reply",
+            ts: 150,
+            role: "assistant",
+            parts: [{ type: "text", text: "private assistant response" }],
+        });
+        insertMessage(opencodeDb, {
+            id: "correction",
+            ts: 200,
+            role: "user",
+            parts: [{ type: "text", text: "please correct that" }],
+        });
+
+        const provider = new OpenCodeRetrospectiveRawProvider({ contextDb, opencodeDb });
+
+        expect(provider.readUserMessagesSince("s1", 0, 10).messages).toEqual([
+            {
+                sessionId: "s1",
+                ordinal: 2,
+                role: "user",
+                text: "first request",
+                ts: 100,
+            },
+            {
+                sessionId: "s1",
+                ordinal: 4,
+                role: "user",
+                text: "please correct that",
+                ts: 200,
+                followsAssistantReply: true,
+            },
+        ]);
+    });
+
     it("sets truncated=true only when the raw read hits its cap", () => {
         const contextDb = setupContextDb();
         const opencodeDb = setupOpenCodeDb();
@@ -220,7 +269,7 @@ describe("OpenCodeRetrospectiveRawProvider", () => {
             insertMessage(opencodeDb, {
                 id: `m${i}`,
                 ts: 100 + i,
-                role: "user",
+                role: i === 2 ? "assistant" : "user",
                 parts: [{ type: "text", text: `msg ${i}` }],
             });
         }
@@ -231,6 +280,7 @@ describe("OpenCodeRetrospectiveRawProvider", () => {
         // cap 2 < 3 rows → truncated (the SQL saw a 3rd row past the limit).
         const capped = provider.readUserMessagesSince("s1", 0, 2);
         expect(capped.truncated).toBe(true);
+        expect(capped.firstOmittedTs).toBe(102);
         expect(capped.messages).toHaveLength(2);
         // oldest-first: kept the 2 OLDEST.
         expect(capped.messages.map((m) => m.text)).toEqual(["msg 0", "msg 1"]);

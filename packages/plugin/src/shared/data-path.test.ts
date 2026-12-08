@@ -1,5 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -7,14 +15,17 @@ import {
     getCacheDir,
     getDataDir,
     getLegacyOpenCodeMagicContextStorageDir,
+    getMagicContextHistorianDir,
+    getMagicContextHistorianSessionDir,
     getMagicContextLogPath,
     getMagicContextStorageDir,
     getMagicContextStorageResolution,
     getOpenCodeCacheDir,
     getOpenCodeStorageDir,
     getProjectMagicContextDir,
-    getProjectMagicContextHistorianDir,
+    isMagicContextStorageOutsideEngram,
 } from "./data-path";
+import * as logger from "./logger";
 import { createTestTempDirFromPath } from "./test-temp-dir";
 
 const savedEnv = {
@@ -108,10 +119,43 @@ describe("data-path", () => {
             expect(getMagicContextStorageDir()).toBe(
                 path.join(os.homedir(), ".local", "share", "cortexkit", "magic-context"),
             );
+            expect(isMagicContextStorageOutsideEngram()).toBe(false);
         } finally {
             if (savedTestDir !== undefined) process.env.MAGIC_CONTEXT_TEST_DATA_DIR = savedTestDir;
             if (savedNodeEnv !== undefined) process.env.NODE_ENV = savedNodeEnv;
         }
+    });
+
+    test("an external storage override is outside the Engram backup folder", () => {
+        const root = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-storage-backup-"));
+        process.env.MAGIC_CONTEXT_STORAGE_DIR = path.join(root, "external-store");
+
+        expect(isMagicContextStorageOutsideEngram()).toBe(true);
+    });
+
+    test("storage below the Engram backup folder is considered inside it", () => {
+        const root = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-storage-backup-"));
+        const backupDir = path.join(root, "default", "magic-context");
+
+        expect(isMagicContextStorageOutsideEngram(path.join(backupDir, "nested"), backupDir)).toBe(
+            false,
+        );
+    });
+
+    test("a storage symlink into the default folder is considered inside it", () => {
+        const root = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-storage-backup-"));
+        const backupDir = path.join(root, "default", "magic-context");
+        const storageLink = path.join(root, "storage-link");
+        mkdirSync(backupDir, { recursive: true });
+        symlinkSync(backupDir, storageLink, "dir");
+
+        expect(isMagicContextStorageOutsideEngram(storageLink, backupDir)).toBe(false);
+    });
+
+    test("an unset storage override keeps the platform default inside the backup folder", () => {
+        expect(process.env.MAGIC_CONTEXT_STORAGE_DIR).toBeUndefined();
+        expect(process.env.XDG_DATA_HOME).toBeUndefined();
+        expect(isMagicContextStorageOutsideEngram()).toBe(false);
     });
 
     test("getMagicContextStorageDir backstops to a temp dir under NODE_ENV=test with no guard set", () => {
@@ -228,19 +272,35 @@ describe("data-path", () => {
     });
 
     test("getProjectMagicContextDir composes <project>/.cortexkit/magic-context", () => {
-        // Project-local artifacts (historian state file, failure dumps) live
-        // inside the project so OpenCode's external_directory permission system
-        // treats them as project-internal. Without this, historian's Read tool
-        // would trigger a permission prompt on every run when artifacts lived
-        // under os.tmpdir(). Moved from .opencode/ to the shared .cortexkit/.
+        // Project-local artifacts (the dreamer's docs-update proposals) live
+        // inside the project because they target the project's own docs.
+        // Moved from .opencode/ to the shared .cortexkit/.
         expect(getProjectMagicContextDir("/Users/me/Work/proj")).toBe(
             path.join("/Users/me/Work/proj", ".cortexkit", "magic-context"),
         );
     });
 
-    test("getProjectMagicContextHistorianDir appends historian/", () => {
-        expect(getProjectMagicContextHistorianDir("/Users/me/Work/proj")).toBe(
-            path.join("/Users/me/Work/proj", ".cortexkit", "magic-context", "historian"),
+    test("historian dumps live per session under the harness temp dir, not in a project", () => {
+        expect(getMagicContextHistorianDir("opencode")).toBe(
+            path.join(os.tmpdir(), "opencode", "magic-context", "historian"),
+        );
+        expect(getMagicContextHistorianSessionDir("ses_abc123", "pi")).toBe(
+            path.join(os.tmpdir(), "pi", "magic-context", "historian", "ses_abc123"),
+        );
+    });
+
+    test("the historian session dir keeps unsafe session ids inside the historian root", () => {
+        const root = getMagicContextHistorianDir("opencode");
+        expect(getMagicContextHistorianSessionDir("a/b\\c:d", "opencode")).toBe(
+            path.join(root, "a-b-c-d"),
+        );
+        for (const id of ["", ".", ".."]) {
+            expect(getMagicContextHistorianSessionDir(id, "opencode")).toBe(
+                path.join(root, "unknown-session"),
+            );
+        }
+        expect(getMagicContextHistorianSessionDir("../..", "opencode")).toBe(
+            path.join(root, "..-.."),
         );
     });
 
@@ -248,7 +308,7 @@ describe("data-path", () => {
         // Project-local paths anchor to the project directory the caller
         // passes in, NOT to any user-config env var. Setting XDG_DATA_HOME
         // (which changes the shared storage dir) must not change the
-        // project-local historian dir.
+        // project-local artifact dir.
         process.env.XDG_DATA_HOME = "/tmp/custom-data";
         expect(getProjectMagicContextDir("/some/project")).toBe(
             path.join("/some/project", ".cortexkit", "magic-context"),
@@ -286,63 +346,102 @@ describe("data-path", () => {
 });
 
 describe("ensureCortexKitArtifactGitignore", () => {
-    test("creates .cortexkit/.gitignore with a fenced magic-context block", () => {
+    const dirs: string[] = [];
+    const legacy = "# >>> cortexkit:magic-context\nmagic-context/\n# <<< cortexkit:magic-context\n";
+    function fixture() {
         const dir = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-gi-"));
-        try {
-            ensureCortexKitArtifactGitignore(dir);
-            const gi = readFileSync(path.join(dir, ".cortexkit", ".gitignore"), "utf8");
-            expect(gi).toContain("# >>> cortexkit:magic-context");
-            expect(gi).toContain("magic-context/");
-            expect(gi).toContain("# <<< cortexkit:magic-context");
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
+        dirs.push(dir);
+        mkdirSync(path.join(dir, ".cortexkit"), { recursive: true });
+        return {
+            dir,
+            shared: path.join(dir, ".cortexkit/.gitignore"),
+            nested: path.join(dir, ".cortexkit/magic-context/.gitignore"),
+        };
+    }
+    afterEach(() => {
+        for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
     });
 
-    test("is idempotent — a second call does not duplicate the block", () => {
-        const dir = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-gi-"));
-        try {
-            ensureCortexKitArtifactGitignore(dir);
-            ensureCortexKitArtifactGitignore(dir);
-            const gi = readFileSync(path.join(dir, ".cortexkit", ".gitignore"), "utf8");
-            const occurrences = gi.split("# >>> cortexkit:magic-context").length - 1;
-            expect(occurrences).toBe(1);
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
+    test("creates only the self-ignoring nested file and does not rewrite matching bytes", () => {
+        const { dir, nested, shared } = fixture();
+        ensureCortexKitArtifactGitignore(dir);
+        expect(readFileSync(nested, "utf8")).toBe("*\n");
+        const before = statSync(nested).mtimeMs;
+        ensureCortexKitArtifactGitignore(dir);
+        expect(statSync(nested).mtimeMs).toBe(before);
+        expect(existsSync(shared)).toBe(false);
     });
 
-    test("preserves a sibling module's existing entries (appends, never clobbers)", () => {
-        const dir = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-gi-"));
-        try {
-            const ckDir = path.join(dir, ".cortexkit");
-            mkdirSync(ckDir, { recursive: true });
-            // Simulate a sibling (e.g. AFT) already owning a fenced block.
-            writeFileSync(
-                path.join(ckDir, ".gitignore"),
-                "# >>> cortexkit:aft\naft/scratch/\n# <<< cortexkit:aft\n",
-            );
-            ensureCortexKitArtifactGitignore(dir);
-            const gi = readFileSync(path.join(ckDir, ".gitignore"), "utf8");
-            expect(gi).toContain("# >>> cortexkit:aft");
-            expect(gi).toContain("aft/scratch/");
-            expect(gi).toContain("# >>> cortexkit:magic-context");
-            expect(gi).toContain("magic-context/");
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
+    test.each([
+        "",
+        "*",
+        "*\r\n",
+        "artifacts/\n",
+    ])("repairs differing nested bytes %j", (existing) => {
+        const { dir, nested } = fixture();
+        mkdirSync(path.dirname(nested), { recursive: true });
+        writeFileSync(nested, existing);
+        ensureCortexKitArtifactGitignore(dir);
+        expect(readFileSync(nested, "utf8")).toBe("*\n");
     });
 
-    test("does not ignore the project config — only the artifact dir", () => {
-        const dir = createTestTempDirFromPath(path.join(os.tmpdir(), "mc-gi-"));
+    test.each([
+        legacy,
+        ` \r\n\t\n${legacy}\n `,
+        legacy.replaceAll("\n", "\r\n"),
+        legacy.trimEnd(),
+    ])("deletes the old shared file when only our block and whitespace remain %j", (existing) => {
+        const { dir, nested, shared } = fixture();
+        writeFileSync(shared, existing);
+        ensureCortexKitArtifactGitignore(dir);
+        expect(readFileSync(nested, "utf8")).toBe("*\n");
+        expect(existsSync(shared)).toBe(false);
+    });
+
+    test("removes our complete blocks while preserving every other byte", () => {
+        const { dir, shared } = fixture();
+        const prefix = "# café\r\n# >>> cortexkit:aft\r\naft/scratch/\r\n# <<< cortexkit:aft\r\n\n";
+        const suffix = "# >>> cortexkit:other\nother/\n# <<< cortexkit:other\nlast-without-newline";
+        writeFileSync(shared, prefix + legacy.replaceAll("\n", "\r\n") + legacy + suffix);
+        ensureCortexKitArtifactGitignore(dir);
+        ensureCortexKitArtifactGitignore(dir);
+        expect(readFileSync(shared)).toEqual(Buffer.from(prefix + suffix));
+    });
+
+    test("shared cleanup preserves non-UTF8 bytes outside our block", () => {
+        const { dir, shared } = fixture();
+        const prefix = Buffer.from([0xff, 0x80, 0x0a]);
+        const suffix = Buffer.from("# >>> cortexkit:aft\naft/\n# <<< cortexkit:aft\n");
+        writeFileSync(shared, Buffer.concat([prefix, Buffer.from(legacy), suffix]));
+        ensureCortexKitArtifactGitignore(dir);
+        expect(readFileSync(shared)).toEqual(Buffer.concat([prefix, suffix]));
+    });
+
+    test.each([
+        "# >>> cortexkit:aft\naft/scratch/\n# <<< cortexkit:aft\n",
+        "# >>> cortexkit:magic-context\nmagic-context/\n# >>> cortexkit:aft\naft/\n# <<< cortexkit:aft\n# <<< cortexkit:magic-context\n",
+        "prefix # >>> cortexkit:magic-context\nmagic-context/\n# <<< cortexkit:magic-context\n",
+    ])("leaves unowned or incomplete shared blocks unchanged %j", (existing) => {
+        const { dir, shared } = fixture();
+        writeFileSync(shared, existing);
+        ensureCortexKitArtifactGitignore(dir);
+        expect(readFileSync(shared)).toEqual(Buffer.from(existing));
+    });
+
+    test("logs a nested write failure without throwing or retiring the shared rule", () => {
+        const { dir, nested, shared } = fixture();
+        mkdirSync(nested, { recursive: true });
+        writeFileSync(shared, legacy);
+        const logged = spyOn(logger, "log").mockImplementation(() => {});
         try {
-            ensureCortexKitArtifactGitignore(dir);
-            const gi = readFileSync(path.join(dir, ".cortexkit", ".gitignore"), "utf8");
-            // The config file stays tracked: it must NOT appear as an ignore.
-            expect(gi).not.toContain("magic-context.jsonc");
-            expect(gi).not.toContain("*.jsonc");
+            expect(() => ensureCortexKitArtifactGitignore(dir)).not.toThrow();
+            expect(readFileSync(shared, "utf8")).toBe(legacy);
+            expect(logged).toHaveBeenCalledWith("Failed to ensure project artifact gitignore", {
+                directory: dir,
+                error: expect.any(String),
+            });
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            logged.mockRestore();
         }
     });
 });

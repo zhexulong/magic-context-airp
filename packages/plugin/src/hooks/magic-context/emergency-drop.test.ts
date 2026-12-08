@@ -4,11 +4,17 @@ import { describe, expect, it } from "bun:test";
 import { CTX_REDUCE_KEEP } from "../../features/magic-context/reclaim-protection";
 import {
     type EmergencyDropTag,
+    emergencyServedMassRemovedSince,
     estimateEmergencyDropReclaimTokens,
     planEmergencyDrop,
     resolveToolTier,
+    snapshotEmergencyServedMass,
     TARGET_FRACTION,
+    tagsSinceReading,
 } from "./emergency-drop";
+import { estimateTokens } from "./read-session-formatting";
+import { neutralizeDroppedReasoningPart } from "./sentinel";
+import type { MessageLike, TagTarget } from "./tag-messages";
 
 // Most tests exercise selection/latch logic where the floor set equals the
 // candidate set; planWithFloor keeps them on the old single-set shape. The
@@ -96,6 +102,132 @@ describe("planEmergencyDrop — guards", () => {
             ceilingTokens: 100_000,
         });
         expect(plan.shouldDrop).toBe(false);
+    });
+});
+
+describe("emergency drop after a provider size refusal", () => {
+    const tools = Array.from({ length: 42 }, (_, i) =>
+        tag(i + 1, i % 2 ? "read" : "bash", 1, {
+            servedTokens: 5_850,
+            reclaimableTokens: 5_850,
+            sinceReading: i >= 20,
+        }),
+    );
+    const base = {
+        tags: tools,
+        floorTags: tools,
+        maxTag: tools.length,
+        protectedCutoff: 35,
+        currentTotalInputTokens: 368_415,
+        ceilingTokens: 29_250,
+        usagePercentage: 96,
+        priorInputSample: 365_000,
+        hasPriorDrop: true,
+    };
+    const fixed = 20_600;
+    const refusedInputTokens = fixed + tools.length * 5_850;
+    const remaining = (dropped: readonly number[]) =>
+        fixed + tools.filter((t) => !dropped.includes(t.tagNumber)).length * 5_850;
+
+    it("the rejected request count recovers the 45k session with a stale reading", () => {
+        expect(planEmergencyDrop(base).reason).toContain("already exceeds ceiling");
+        const recovery = { ...base, refusedInputTokens };
+        const plan = planEmergencyDrop(recovery);
+        expect(plan.shouldDrop).toBe(true);
+        expect(remaining(plan.tagNumbers)).toBeLessThan(45_000);
+    });
+
+    it("a refused request can reclaim when usage is missing", () => {
+        const recovery = { ...base, currentTotalInputTokens: 0, refusedInputTokens };
+        expect(planEmergencyDrop(recovery).shouldDrop).toBe(true);
+    });
+
+    it("when neither plan drops, the skip reason comes from the refused request", () => {
+        const recovery = {
+            ...base,
+            currentTotalInputTokens: 0,
+            refusedInputTokens: 35_000 + tools.length * 5_850,
+        };
+        expect(planEmergencyDrop(recovery)).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+        expect(planEmergencyDrop(recovery).reason).toContain("already exceeds ceiling");
+    });
+
+    it("a new refusal bypasses the pressure-episode latch", () => {
+        const latched = { ...base, usagePercentage: 90 };
+        expect(planEmergencyDrop(latched).reason).toContain("pressure-episode-latched");
+        const recovery = { ...latched, refusedInputTokens };
+        expect(remaining(planEmergencyDrop(recovery).tagNumbers)).toBeLessThan(45_000);
+    });
+
+    it("the refused count already includes results newer than the provider reading", () => {
+        const tools = [12_500, 12_500, 15_000].map((tokens, i) =>
+            tag(i + 1, "bash", 1, {
+                servedTokens: tokens,
+                reclaimableTokens: tokens,
+                sinceReading: i === 2,
+            }),
+        );
+        const recovery = {
+            ...base,
+            tags: tools,
+            floorTags: tools,
+            currentTotalInputTokens: 130_000,
+            ceilingTokens: 60_000,
+            refusedInputTokens: 44_000,
+        };
+        expect(planEmergencyDrop(recovery).tagNumbers).toEqual([1, 2]);
+    });
+
+    it("any refusal estimate preserves every released drop and cannot add output bytes", () => {
+        let cases = 0;
+        let extended = 0;
+        for (const usagePercentage of [0, 89, 95, 120]) {
+            for (const hasPriorDrop of [false, true]) {
+                for (const ceilingTokens of [0, 29_250, 130_000, 250_000]) {
+                    for (const currentTotalInputTokens of [
+                        0,
+                        80_000,
+                        refusedInputTokens,
+                        368_415,
+                    ]) {
+                        for (const removedThisPassTokens of [0, 50_000]) {
+                            const input = {
+                                ...base,
+                                usagePercentage,
+                                hasPriorDrop,
+                                ceilingTokens,
+                                currentTotalInputTokens,
+                                removedThisPassTokens,
+                            };
+                            const released = planEmergencyDrop(input);
+                            for (const estimate of [
+                                Number.NaN,
+                                -10,
+                                0,
+                                1,
+                                50_000,
+                                refusedInputTokens,
+                                999_999,
+                                Infinity,
+                            ]) {
+                                const recovery = { ...input, refusedInputTokens: estimate };
+                                const next = planEmergencyDrop(recovery);
+                                expect(
+                                    next.tagNumbers.slice(0, released.tagNumbers.length),
+                                ).toEqual(released.tagNumbers);
+                                expect(remaining(next.tagNumbers)).toBeLessThanOrEqual(
+                                    remaining(released.tagNumbers),
+                                );
+                                if (next.tagNumbers.length > released.tagNumbers.length) extended++;
+                                cases++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expect(cases).toBe(2048);
+        expect(extended).toBeGreaterThan(0);
     });
 });
 
@@ -236,9 +368,9 @@ describe("planEmergencyDrop — target math", () => {
     });
 
     it("latches the whole force-pressure episode across fresh usage samples", () => {
-        // 20 T3 tags × 1000 bytes (≈250 tokens each). currentTotal 100k, ceiling
+        // 20 T3 tags × 20000 bytes (≈5000 tokens each). currentTotal 100k, ceiling
         // 60k. First pass drops down to target and latches the usage sample.
-        const tags = Array.from({ length: 20 }, (_, i) => tag(i + 1, "bash", 1000));
+        const tags = Array.from({ length: 20 }, (_, i) => tag(i + 1, "bash", 20_000));
         const first = planWithFloor({
             tags,
             maxTag: 20,
@@ -418,7 +550,7 @@ describe("planEmergencyDrop — idempotence via status='active' (no scalar water
             // The caller reset the episode latch to 0 because another mutation
             // already priced this pass, so newly eligible tags may ride it.
             priorInputSample: 0,
-            currentTotalInputTokens: 10_000,
+            currentTotalInputTokens: 5_000,
             ceilingTokens: 1_000,
         });
         // dropped tags are never reselected (status guard)…
@@ -466,7 +598,7 @@ describe("planEmergencyDrop — idempotence via status='active' (no scalar water
 
 describe("planEmergencyDrop — token protection window cutoff & >=95% yield (#423 parity)", () => {
     it("consumes exact tag-number cutoff directly in tag-number coordinate space", () => {
-        const tags = Array.from({ length: 10 }, (_, i) => tag(i + 1, "bash", 2000));
+        const tags = Array.from({ length: 10 }, (_, i) => tag(i + 1, "bash", 4000));
         // Cutoff = 8 in tag-number coordinate space. Tags 8, 9, 10 are protected.
         const plan = planWithFloor({
             tags,
@@ -487,7 +619,7 @@ describe("planEmergencyDrop — token protection window cutoff & >=95% yield (#4
     });
 
     it("branches on absent cutoff (null) applying no tag-number threshold (empty window)", () => {
-        const tags = [tag(1, "bash", 10_000), tag(2, "bash", 10_000)];
+        const tags = [tag(1, "bash", 40_000), tag(2, "bash", 40_000)];
         const plan = planWithFloor({
             tags,
             maxTag: 2,
@@ -505,7 +637,7 @@ describe("planEmergencyDrop — token protection window cutoff & >=95% yield (#4
     });
 
     it("yields the window at >=95% usage (#423 parity)", () => {
-        const tags = [tag(1, "bash", 10_000), tag(2, "bash", 10_000), tag(3, "bash", 10_000)];
+        const tags = [tag(1, "bash", 40_000), tag(2, "bash", 40_000), tag(3, "bash", 40_000)];
         // Cutoff 1 would normally protect tags 1, 2, 3
         const plan = planWithFloor({
             tags,
@@ -524,7 +656,7 @@ describe("planEmergencyDrop — token protection window cutoff & >=95% yield (#4
     });
 
     it("at 94% a fully-protected candidate set degrades to noop('no-candidates') without consuming episode latch", () => {
-        const tags = [tag(10, "bash", 10_000), tag(11, "bash", 10_000)];
+        const tags = [tag(10, "bash", 40_000), tag(11, "bash", 40_000)];
         // Cutoff 10 protects all candidate tags
         const plan = planWithFloor({
             tags,
@@ -539,8 +671,6 @@ describe("planEmergencyDrop — token protection window cutoff & >=95% yield (#4
 
         expect(plan.shouldDrop).toBe(false);
         expect(plan.reason.startsWith("no-candidates")).toBe(true);
-        // The fixed floor (15000) alone exceeds the 10000 ceiling; the reason says so.
-        expect(plan.reason).toContain("already exceeds ceiling 10000");
         // Episode latch remains unconsumed (plan returned shouldDrop: false)
     });
 });
@@ -562,9 +692,8 @@ it("reclaim measurement charges retained skeleton tokens instead of original tag
 });
 
 describe("planEmergencyDrop — minimum achievable reclaim", () => {
-    // Shape of the live worker that sat at 100% for an hour: the fixed floor
-    // (~326K) is already above the ceiling (~251K), almost every tool output is
-    // dropped, and the only candidate is a fresh result worth ~149 tokens.
+    // A reachable fixed floor with a tiny candidate isolates the cache-price
+    // minimum from the separate impossible-fixed-overhead guard.
     const workerShape = (extra: Partial<Parameters<typeof planEmergencyDrop>[0]> = {}) => {
         const fresh = tag(330, "bash", 596); // 596 bytes x 0.25 = 149 tokens
         const conversation = tag(1, null, 36_204, { type: "message" }); // ~9,051 tokens
@@ -575,20 +704,19 @@ describe("planEmergencyDrop — minimum achievable reclaim", () => {
             protectedCutoff: null,
             usagePercentage: 100,
             currentTotalInputTokens: 335_200,
-            ceilingTokens: 251_000,
+            ceilingTokens: 327_000,
             priorInputSample: 0,
             hasPriorDrop: false,
             ...extra,
         });
     };
 
-    it("skips a pass whose selection reclaims less than the minimum, and says the floor is above the ceiling", () => {
+    it("skips a pass whose selection reclaims less than the minimum", () => {
         const plan = workerShape();
         expect(plan.shouldDrop).toBe(false);
         expect(plan.tagNumbers).toEqual([]);
         expect(plan.reason).toContain("achievable reclaim below minimum");
         expect(plan.reason).toContain("reclaim≈149 < 2000");
-        expect(plan.reason).toContain("already exceeds ceiling 251000");
     });
 
     it("lets the same small selection ride a pass another mutation already prices", () => {
@@ -608,12 +736,394 @@ describe("planEmergencyDrop — minimum achievable reclaim", () => {
             protectedCutoff: null,
             usagePercentage: 100,
             currentTotalInputTokens: 338_200,
-            ceilingTokens: 251_000,
+            ceilingTokens: 327_000,
             priorInputSample: 0,
             hasPriorDrop: false,
         });
         expect(plan.shouldDrop).toBe(true);
         expect(plan.tagNumbers).toEqual([10, 330]);
-        expect(plan.reason).toContain("already exceeds ceiling 251000");
+    });
+});
+
+// Fixed overhead is not reclaimable by deleting tool results, even if a fit
+// rebuild has already paid for the cache rewrite or real usage reaches 95%.
+describe("issue 731 impossible fixed overhead", () => {
+    for (const fixture of [
+        { name: "subagent sample latch", usage: 90_000, active: 6_407, floor: 83_593, count: 2 },
+        { name: "producer force gate", usage: 90_000, active: 6_407, floor: 83_593, count: 2 },
+        {
+            name: "protected episode at 90%",
+            usage: 90_000,
+            active: 10_195,
+            floor: 79_805,
+            count: 5,
+        },
+        {
+            name: "protected episode at 96%",
+            usage: 96_000,
+            active: 10_195,
+            floor: 85_805,
+            count: 5,
+        },
+    ]) {
+        it(`preserves the Rust ${fixture.name} fixture's impossible fixed floor`, () => {
+            // Use the calibrated active-token totals reported by the Rust transform,
+            // rather than assuming that a long run of one character is token-rich.
+            const tools = Array.from({ length: fixture.count }, (_, n) =>
+                tag(n + 1, "read", 1, { servedTokens: fixture.active / fixture.count }),
+            );
+            const plan = planEmergencyDrop({
+                tags: tools,
+                floorTags: tools,
+                maxTag: fixture.count,
+                protectedCutoff: null,
+                currentTotalInputTokens: fixture.usage,
+                ceilingTokens: 65_000,
+                usagePercentage: fixture.usage / 1000,
+                passAlreadyPriced: true,
+                priorInputSample: 0,
+                hasPriorDrop: false,
+            });
+            expect(plan.shouldDrop).toBe(false);
+            expect(plan.tagNumbers).toEqual([]);
+            expect(plan.reason).toContain(
+                `fixed floor ≈${fixture.floor} already exceeds ceiling 65000`,
+            );
+        });
+    }
+
+    it("preserves every tool result above the ceiling, including on priced and real-95 passes", () => {
+        const tools = [
+            tag(3, "read", 1, { servedTokens: 1_600, reclaimableTokens: 1_350 }),
+            tag(5, "bash", 1, { servedTokens: 1_581, reclaimableTokens: 1_368 }),
+        ];
+        for (const usagePercentage of [72.3, 95]) {
+            for (const passAlreadyPriced of [true, false]) {
+                const plan = planEmergencyDrop({
+                    tags: tools,
+                    floorTags: tools,
+                    maxTag: 5,
+                    protectedCutoff: null,
+                    currentTotalInputTokens: 144_520,
+                    ceilingTokens: 93_938,
+                    usagePercentage,
+                    passAlreadyPriced,
+                    priorInputSample: 0,
+                    hasPriorDrop: false,
+                });
+                expect(plan.shouldDrop).toBe(false);
+                expect(plan.tagNumbers).toEqual([]);
+                expect(plan.reason).toContain("fixed floor ≈141339 already exceeds ceiling 93938");
+            }
+        }
+    });
+
+    it("real 95 percent still yields the protected tail when drops reach the target", () => {
+        const tools = [tag(1, "bash", 40_000), tag(2, "read", 40_000)];
+        const plan = planEmergencyDrop({
+            tags: tools,
+            floorTags: tools,
+            maxTag: 2,
+            protectedCutoff: 1,
+            currentTotalInputTokens: 20_000,
+            ceilingTokens: 13_000,
+            usagePercentage: 95,
+            priorInputSample: 0,
+            hasPriorDrop: false,
+        });
+        expect(plan.shouldDrop).toBe(true);
+        expect(plan.tagNumbers).toEqual([1, 2]);
+        expect(plan.reclaimTokens).toBe(16_100);
+    });
+});
+
+describe("planEmergencyDrop — the request this pass serves", () => {
+    // A force-band pass of a subagent on a prefix-bound thinking model: the
+    // previous request read 288,351 provider tokens, and the queued drops that
+    // landed earlier in the same pass took that request down to 63,730. What is
+    // left active is 8 read results (31,874) and their arguments (287).
+    const reads = Array.from({ length: 8 }, (_, n) =>
+        tag(n + 1, "read", 1, { servedTokens: 4_020, reclaimableTokens: 3_900 }),
+    );
+    const base = {
+        tags: reads,
+        floorTags: reads,
+        maxTag: 8,
+        protectedCutoff: null,
+        currentTotalInputTokens: 288_351,
+        ceilingTokens: 250_000,
+        usagePercentage: 95.4,
+        priorInputSample: 0,
+        hasPriorDrop: false,
+        passAlreadyPriced: true,
+    };
+
+    it("does not count what the same pass already dropped as fixed floor", () => {
+        const plan = planEmergencyDrop({ ...base, removedThisPassTokens: 288_351 - 63_730 });
+        expect(plan.reason).not.toContain("already exceeds ceiling");
+        // Floor of the served request: 63,730 − 8 × 4,020.
+        expect(plan.reason).toContain("floor≈31570");
+        expect(plan.reason).toContain("served≈63730");
+        // That request is far below the ceiling: nothing more to drop.
+        expect(plan.shouldDrop).toBe(false);
+        expect(plan.reason).toContain("reclaim<=min");
+    });
+
+    it("still skips a pass whose fixed part of the served request exceeds the ceiling", () => {
+        // Only 5,000 tokens left this pass: the served request still holds
+        // ~251,000 tokens no tool drop can remove.
+        const plan = planEmergencyDrop({ ...base, removedThisPassTokens: 5_000 });
+        expect(plan.shouldDrop).toBe(false);
+        expect(plan.tagNumbers).toEqual([]);
+        expect(plan.reason).toContain("fixed floor ≈251191 already exceeds ceiling 250000");
+    });
+
+    it("never takes the removed mass out of a reading too small to hold it and the active tags", () => {
+        // The reading (96,000) is below the active tags (100,000) the request
+        // still carries, so it does not describe this request. The planner
+        // works against it as before, and the measured removal changes nothing.
+        const tools = [
+            tag(1, "bash", 1, { servedTokens: 60_000, reclaimableTokens: 60_000 }),
+            tag(2, "read", 1, { servedTokens: 40_000, reclaimableTokens: 40_000 }),
+        ];
+        const input = {
+            tags: tools,
+            floorTags: tools,
+            maxTag: 2,
+            protectedCutoff: null,
+            currentTotalInputTokens: 96_000,
+            ceilingTokens: 65_000,
+            usagePercentage: 96,
+            priorInputSample: 0,
+            hasPriorDrop: false,
+            passAlreadyPriced: true,
+        };
+        const plan = planEmergencyDrop({ ...input, removedThisPassTokens: 372_390 });
+        const today = planEmergencyDrop(input);
+        expect(plan.shouldDrop).toBe(true);
+        expect(plan.tagNumbers).toEqual(today.tagNumbers);
+        expect(plan.reclaimTokens).toBe(today.reclaimTokens);
+        expect(plan.reason).toContain("after ≈0 removed this pass (≈372390 measured)");
+        // Between the two: only what the reading holds beyond the active tags
+        // comes out of it.
+        const partial = planEmergencyDrop({
+            ...input,
+            currentTotalInputTokens: 130_000,
+            removedThisPassTokens: 50_000,
+        });
+        expect(partial.reason).toContain("served≈100000 after ≈30000 removed this pass");
+    });
+
+    it("a tag newer than the reading adds to what the pass serves without lowering the floor", () => {
+        // The reading (100,000) measured 8 reads of 4,020 each; the newest
+        // step's 30,000-token output arrived after it.
+        const reads = Array.from({ length: 8 }, (_, n) =>
+            tag(n + 1, "read", 1, { servedTokens: 4_020, reclaimableTokens: 3_900 }),
+        );
+        const input = {
+            tags: reads,
+            maxTag: 9,
+            protectedCutoff: null,
+            currentTotalInputTokens: 100_000,
+            ceilingTokens: 60_000,
+            usagePercentage: 90,
+            priorInputSample: 0,
+            hasPriorDrop: false,
+            passAlreadyPriced: true,
+        };
+        const newest = tag(9, "bash", 1, { servedTokens: 30_000, reclaimableTokens: 30_000 });
+        const withNewest = planEmergencyDrop({
+            ...input,
+            floorTags: [...reads, { ...newest, sinceReading: true }],
+        });
+        const without = planEmergencyDrop({ ...input, floorTags: reads });
+        // The fixed part the reading holds is 100,000 − 8 × 4,020 either way.
+        expect(withNewest.reason).toContain("fixed floor ≈67840 already exceeds ceiling 60000");
+        expect(without.reason).toContain("fixed floor ≈67840 already exceeds ceiling 60000");
+        // Counted as present at the reading, the same tag would have lowered it.
+        const biased = planEmergencyDrop({ ...input, floorTags: [...reads, newest] });
+        expect(biased.reason).toContain("floor≈37840");
+        // Below the ceiling, the newer tag adds to the gap the drop must close.
+        const room = { ...input, ceilingTokens: 120_000 };
+        const gapWith = planEmergencyDrop({
+            ...room,
+            floorTags: [...reads, { ...newest, sinceReading: true }],
+        });
+        const gapWithout = planEmergencyDrop({ ...room, floorTags: reads });
+        expect(gapWith.reclaimTokens - gapWithout.reclaimTokens).toBe(30_000);
+    });
+
+    it("at 95% a result that arrived after the reading is dropped even when the reading's own fixed part exceeds the ceiling", () => {
+        // The previous request read 15,360 tokens, almost none of it tagged;
+        // then a 325,000-token result arrived. The fixed part of the reading
+        // (15,329) exceeds the 10,400 ceiling, but the request only overflows
+        // the window because of the newer result, which a drop removes.
+        const old = tag(1, "bash", 1, { servedTokens: 31, reclaimableTokens: 31 });
+        const newest = {
+            ...tag(2, "read", 1, { servedTokens: 325_852, reclaimableTokens: 325_841 }),
+            sinceReading: true,
+        };
+        const input = {
+            tags: [old, newest],
+            floorTags: [old, newest],
+            maxTag: 2,
+            protectedCutoff: null,
+            currentTotalInputTokens: 15_360,
+            ceilingTokens: 10_400,
+            usagePercentage: 96,
+            priorInputSample: 0,
+            hasPriorDrop: false,
+            passAlreadyPriced: true,
+        };
+        const plan = planEmergencyDrop(input);
+        expect(plan.shouldDrop).toBe(true);
+        expect(plan.tagNumbers).toContain(2);
+        expect(plan.reason).toContain("newer than the reading (counted in the reading)");
+        // The same plan as when the newer result is counted in the reading.
+        const counted = planEmergencyDrop({
+            ...input,
+            tags: [old, { ...newest, sinceReading: false }],
+            floorTags: [old, { ...newest, sinceReading: false }],
+        });
+        expect(plan.tagNumbers).toEqual(counted.tagNumbers);
+        expect(plan.reclaimTokens).toBe(counted.reclaimTokens);
+        // Below 95% the accurate floor stands and the pass skips.
+        expect(planEmergencyDrop({ ...input, usagePercentage: 90 }).reason).toContain(
+            "fixed floor ≈15329 already exceeds ceiling 10400",
+        );
+        // With nothing newer, a fixed part above the ceiling still skips at 95%.
+        const fixedOnly = planEmergencyDrop({ ...input, tags: [old], floorTags: [old] });
+        expect(fixedOnly.shouldDrop).toBe(false);
+        expect(fixedOnly.reason).toContain("already exceeds ceiling");
+    });
+
+    it("gauges the gap on the served request, so earlier drops count toward the target", () => {
+        const tools = [tag(1, "bash", 1, { servedTokens: 40_000, reclaimableTokens: 40_000 })];
+        const input = {
+            tags: tools,
+            floorTags: tools,
+            maxTag: 1,
+            protectedCutoff: null,
+            currentTotalInputTokens: 200_000,
+            ceilingTokens: 150_000,
+            priorInputSample: 0,
+            hasPriorDrop: false,
+        };
+        // Without earlier drops: floor 160,000 exceeds the ceiling.
+        expect(planEmergencyDrop(input).reason).toContain("already exceeds ceiling");
+        // 100,000 already left: floor 60,000, target 60,000 + 0.3 × 90,000 =
+        // 87,000, served 100,000, gap 13,000; the one tool reaches it.
+        const plan = planEmergencyDrop({ ...input, removedThisPassTokens: 100_000 });
+        expect(plan.shouldDrop).toBe(true);
+        expect(plan.reclaimTokens).toBe(13_000);
+        expect(plan.tagNumbers).toEqual([1]);
+    });
+});
+
+describe("emergency served-mass snapshot", () => {
+    const calibration = { toolsRatio: 1, proseRatio: 1 };
+    // A fake tool target whose content leaves the request when dropped, taking
+    // the thinking beside it off the request too, as the real drop does.
+    function toolTarget(output: string, thinking: Record<string, unknown>) {
+        let dropped = false;
+        const target: TagTarget = {
+            dropReasoningParts: [thinking],
+            measureReclaim: () => ({
+                beforeTools: dropped ? 0 : estimateTokens(output),
+                afterTools: 0,
+                beforeProse: 0,
+                afterProse: 0,
+            }),
+            setContent: () => false,
+        };
+        return {
+            target,
+            drop: () => {
+                dropped = true;
+                neutralizeDroppedReasoningPart(thinking);
+            },
+        };
+    }
+
+    it("counts the dropped tags and the reasoning they took off the request, each shared block once", () => {
+        const shared = { type: "reasoning", text: "thinking ".repeat(200) };
+        const first = toolTarget("first output ".repeat(300), shared);
+        const second = toolTarget("second output ".repeat(300), shared);
+        const kept = toolTarget("kept output ".repeat(300), {
+            type: "reasoning",
+            text: "kept thinking ".repeat(100),
+        });
+        const targets = new Map<number, TagTarget>([
+            [1, first.target],
+            [2, second.target],
+            [3, kept.target],
+        ]);
+        const tags = [1, 2, 3].map((n) => tag(n, "bash", 1));
+        // A block an earlier pass already took off the request.
+        const unserved = { type: "reasoning", text: "old thinking ".repeat(200) };
+        const fourth = toolTarget("fourth output ".repeat(300), unserved);
+        targets.set(4, fourth.target);
+        tags.push(tag(4, "bash", 1));
+        const messages = [
+            {
+                info: { id: "a1", role: "assistant" },
+                parts: [shared, kept.target.dropReasoningParts![0]],
+            },
+        ] as unknown as MessageLike[];
+        const snapshot = snapshotEmergencyServedMass(tags, targets, calibration, messages);
+        expect(emergencyServedMassRemovedSince(snapshot, targets, calibration)).toBe(0);
+
+        first.drop();
+        second.drop();
+        fourth.drop();
+        const expected =
+            estimateTokens("first output ".repeat(300)) +
+            estimateTokens("second output ".repeat(300)) +
+            estimateTokens("fourth output ".repeat(300)) +
+            estimateTokens("thinking ".repeat(200));
+        expect(emergencyServedMassRemovedSince(snapshot, targets, calibration)).toBe(expected);
+        // Measurements already taken on the current request are reused.
+        expect(
+            emergencyServedMassRemovedSince(
+                snapshot,
+                targets,
+                calibration,
+                new Map([[3, { servedTokens: 0 }]]),
+            ),
+        ).toBe(expected + estimateTokens("kept output ".repeat(300)));
+    });
+});
+
+describe("tagsSinceReading", () => {
+    it("marks the tags of the newest assistant with content and everything after it", () => {
+        const message = (role: string, parts: unknown[]) => ({ info: { role }, parts });
+        const oldText = { type: "text", text: "old" };
+        const oldTool = { type: "tool", callID: "a" };
+        const newText = { type: "text", text: "new" };
+        const newTool = { type: "tool", callID: "b" };
+        const followUp = { type: "text", text: "follow-up" };
+        const messages = [
+            message("user", [{ type: "text", text: "task" }]),
+            message("assistant", [oldText, oldTool]),
+            message("assistant", [newText, newTool]),
+            message("user", [followUp]),
+            // A pending shell with no content is not the reply to the reading.
+            message("assistant", []),
+        ];
+        const target = (part: unknown, owner: (typeof messages)[number]): TagTarget => ({
+            mutationParts: [{ message: owner as never, part }],
+            setContent: () => false,
+        });
+        const targets = new Map<number, TagTarget>([
+            [1, target(oldText, messages[1]!)],
+            [2, target(oldTool, messages[1]!)],
+            [3, target(newText, messages[2]!)],
+            [4, target(newTool, messages[2]!)],
+            [5, target(followUp, messages[3]!)],
+            // A target known only by its message.
+            [6, { message: messages[2] as never, setContent: () => false }],
+        ]);
+        expect([...tagsSinceReading(messages, targets)].sort()).toEqual([3, 4, 5, 6]);
+        expect(tagsSinceReading([], targets).size).toBe(0);
     });
 });

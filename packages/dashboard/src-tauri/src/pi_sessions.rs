@@ -391,7 +391,7 @@ fn omp_xdg_allowed(
     active_named_profile: bool,
     unix: bool,
 ) -> bool {
-    unix && (active_named_profile || configured_agent.map_or(true, |agent| agent == expected_agent))
+    unix && (active_named_profile || configured_agent.is_none_or(|agent| agent == expected_agent))
 }
 
 fn deduplicate_session_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1545,7 +1545,10 @@ mod tests {
         }
         let cache = cache.read().unwrap();
         assert_eq!(cache.entries.len(), MAX_CACHED_DETAILS);
-        assert!(cache.fresh(&last).is_some(), "the newest session was evicted");
+        assert!(
+            cache.fresh(&last).is_some(),
+            "the newest session was evicted"
+        );
         assert!(cache.fresh(&dir.path().join("s0.jsonl")).is_none());
     }
 

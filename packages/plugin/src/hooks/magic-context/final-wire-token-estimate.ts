@@ -1,19 +1,23 @@
 import {
-    getLargestMeasuredToolDefinitionTokens,
     getMeasuredToolDefinitionTokens,
+    getSessionToolDefinitionTokens,
     getToolDefinitionMeasurementSignature,
 } from "../../features/magic-context/tool-definition-tokens";
+import { isRecord } from "../../shared/record-type-guard";
 import {
     hasMeasuredDecisionCalibration,
     providerMass,
     resolveDecisionCalibration,
 } from "./decision-calibration";
+import { incompleteWirePartFields } from "./final-wire-completeness";
 import {
     estimateImageTokensFromDataUrl,
+    estimateNativeMediaImageTokens,
     estimateToolAttachmentImageTokens,
 } from "./image-token-estimate";
 import {
     createTokenCountMemo,
+    estimateTokens,
     hasTokenizerForFit,
     tokenCountUsesByteBound,
 } from "./read-session-formatting";
@@ -74,12 +78,65 @@ function serializedTokens(value: unknown, bounded = false): number {
 
 type WireBucket = keyof MessageTokenEstimate;
 
+/** Price native image parts and tool attachments identically for wire and distance accounting. */
+export function estimatePartImageTokens(raw: unknown): number {
+    if (!isRecord(raw)) return 0;
+    const part = raw as {
+        type?: string;
+        ignored?: boolean;
+        mime?: string;
+        url?: unknown;
+        state?: unknown;
+    };
+    if (part.ignored) return 0;
+    if (part.type === "media") return estimateNativeMediaImageTokens(raw);
+    if (part.type === "file" && part.mime?.startsWith("image/")) {
+        return typeof part.url === "string" && part.url.startsWith("data:")
+            ? estimateImageTokensFromDataUrl(part.url)
+            : 1200;
+    }
+    return part.type === "tool" ? estimateToolAttachmentImageTokens(part.state) : 0;
+}
+
+/**
+ * What OpenCode 2 sends for a reasoning part besides its text. OpenCode 2's
+ * parts carry the signature in `encrypted` or under `providerMetadata` (keyed
+ * by the route, `anthropic` on the Anthropic API), never under `metadata` as
+ * OpenCode 1's do. Its Anthropic Messages encoder (OpenCode v2.2.7,
+ * `packages/ai/src/protocols/anthropic-messages.ts`, the reasoning branch of
+ * the assistant message encoder, with `signatureFromMetadata` and
+ * `redactedDataFromMetadata`) sends a part with a non-blank signature as a
+ * `thinking` block even when its text is empty, and a part with redacted data
+ * and no signature as `redacted_thinking`; a part with neither and no text is
+ * skipped. "signature" or "redacted" names which block the part becomes;
+ * undefined means it adds nothing beyond its text.
+ */
+export function openCode2ThinkingPayload(part: unknown): "signature" | "redacted" | undefined {
+    if (!isRecord(part)) return undefined;
+    const records = isRecord(part.providerMetadata)
+        ? Object.values(part.providerMetadata).filter(isRecord)
+        : [];
+    const signature =
+        typeof part.encrypted === "string"
+            ? part.encrypted
+            : records
+                  .map((record) => record.signature)
+                  .find((value): value is string => typeof value === "string");
+    if (signature === undefined)
+        return records.some((record) => typeof record.redactedData === "string")
+            ? "redacted"
+            : undefined;
+    return signature.trim().length > 0 ? "signature" : undefined;
+}
+
 /**
  * Visit every field of a message that reaches the provider request: `text` with
  * the field's value (a string, or a value the request carries serialized), and
  * `image` with the token count of an image the request carries. Fields OpenCode
  * keeps only for itself, such as tool metadata, are not visited. Token estimates
- * and wire byte counts both walk this, so they agree on what the wire holds.
+ * and fit byte bounds both walk this. Encrypted thinking signatures and redacted
+ * payloads remain in exact request identity for authentication and replay, but
+ * their ciphertext is not conversation text to tokenize.
  */
 function visitWireContent(
     message: MessageLike,
@@ -88,6 +145,17 @@ function visitWireContent(
         image: (bucket: WireBucket, tokens: number) => void;
     },
 ): void {
+    let opaqueCounted = false;
+    const opaque = () => {
+        if (opaqueCounted) return;
+        opaqueCounted = true;
+        const usage = (
+            message.info as unknown as
+                | { tokens?: { reasoning?: number; output?: number } }
+                | undefined
+        )?.tokens;
+        visit.image("conversation", opaqueThinkingCost(usage?.reasoning, usage?.output).tokens);
+    };
     for (const part of message.parts) {
         if (!part || typeof part !== "object") continue;
         const p = part as {
@@ -97,6 +165,7 @@ function visitWireContent(
             signature?: string;
             data?: string;
             ignored?: boolean;
+            redacted?: boolean;
             state?: { input?: unknown; output?: unknown; content?: unknown; error?: unknown };
             args?: unknown;
             input?: unknown;
@@ -105,7 +174,7 @@ function visitWireContent(
             result?: unknown;
             mime?: string;
             url?: unknown;
-            metadata?: { anthropic?: { signature?: string } };
+            metadata?: { anthropic?: { signature?: string; redactedData?: string } };
         };
         if (p.ignored) continue;
         const text = (value: unknown) => {
@@ -116,26 +185,32 @@ function visitWireContent(
             case "text":
                 text(p.text);
                 break;
-            case "reasoning":
-                text(p.text);
-                text(p.metadata?.anthropic?.signature);
+            case "reasoning": {
+                const opencode2 = openCode2ThinkingPayload(part);
+                if (p.redacted || p.metadata?.anthropic?.redactedData || opencode2 === "redacted")
+                    opaque();
+                else {
+                    text(p.text);
+                    if (!p.text && (p.metadata?.anthropic?.signature || opencode2 === "signature"))
+                        opaque();
+                }
                 break;
+            }
             case "thinking":
-                text(p.thinking);
-                text(p.signature);
+                if (p.redacted) opaque();
+                else {
+                    text(p.thinking);
+                    if (!p.thinking && p.signature) opaque();
+                }
                 break;
             case "redacted_thinking":
-                text(p.data);
+                // Encrypted thinking/signatures are not input prose. Preserve
+                // their bytes for replay and prefix matching, not tokenization.
+                opaque();
                 break;
             case "file":
-                if (typeof p.mime === "string" && p.mime.startsWith("image/")) {
-                    visit.image(
-                        "conversation",
-                        typeof p.url === "string" && p.url.startsWith("data:")
-                            ? estimateImageTokensFromDataUrl(p.url)
-                            : 1200,
-                    );
-                }
+            case "media":
+                visit.image("conversation", estimatePartImageTokens(part));
                 break;
             case "tool":
                 tool(p.state?.input ?? p.input ?? p.args);
@@ -143,7 +218,7 @@ function visitWireContent(
                 tool(p.state?.error);
                 // Legacy skeletons may still carry media. Count what the wire
                 // actually contains, not what its output marker implies.
-                visit.image("toolCall", estimateToolAttachmentImageTokens(p.state));
+                visit.image("toolCall", estimatePartImageTokens(part));
                 break;
             case "tool-call":
                 tool(p.input ?? p.args);
@@ -168,10 +243,25 @@ function visitWireContent(
 
 /** Count the token-bearing fields in the message representation sent to OpenCode. */
 export function estimateMessageTokens(message: MessageLike, bounded = false): MessageTokenEstimate {
+    return countWireMessageTokens(message, (value) => serializedTokens(value, bounded));
+}
+
+/** Refusal counts are used once; don't retain the message text as a cache key. */
+export function estimateRefusedMessageTokens(message: MessageLike): MessageTokenEstimate {
+    return countWireMessageTokens(message, (value) => {
+        const text = serializedText(value);
+        return text ? estimateTokens(text) : 0;
+    });
+}
+
+function countWireMessageTokens(
+    message: MessageLike,
+    count: (value: unknown) => number,
+): MessageTokenEstimate {
     const total: MessageTokenEstimate = { conversation: 0, toolCall: 0 };
     visitWireContent(message, {
         text: (bucket, value) => {
-            total[bucket] += serializedTokens(value, bounded);
+            total[bucket] += count(value);
         },
         image: (bucket, tokens) => {
             total[bucket] += tokens;
@@ -219,6 +309,13 @@ export interface FinalWireTokenEstimateInput {
     providerID: string | undefined;
     modelID: string | undefined;
     agentName: string | undefined;
+    /**
+     * The session the request belongs to. On OpenCode 2 it selects the exact
+     * tool set this session's request carries. For a route with no measurement
+     * it names the session whose last known tool figure may stand in: its
+     * exact set on OpenCode 2, or its last route's activity total on OpenCode 1.
+     */
+    sessionId?: string;
     systemPromptHash?: string;
     /** Bound tokenizer work for refusal checks; ordinary admission uses its
      * separate fit estimator. */
@@ -233,9 +330,18 @@ export interface FinalWireTokenEstimateInput {
  * No durable session aggregate or another route's usage can stand in for this.
  */
 export function createFinalWireUsageTracker() {
+    const fallbackLogged = new Set<string>();
     const served = new Map<
         string,
-        { envelope: string; prefix: string[]; parent: string; at: number }
+        {
+            envelope: string;
+            prefix: string[];
+            parent: string;
+            at: number;
+            signed: boolean;
+            estimate: number;
+            driftLogged?: boolean;
+        }
     >();
     const wireRows = (input: FinalWireTokenEstimateInput) =>
         input.messages.filter((message) =>
@@ -256,6 +362,7 @@ export function createFinalWireUsageTracker() {
             input.providerID,
             input.modelID,
             input.agentName,
+            input.sessionId,
         );
         if (!tools) return;
         return JSON.stringify([
@@ -270,9 +377,10 @@ export function createFinalWireUsageTracker() {
     return {
         estimate(
             sessionId: string,
-            input: FinalWireTokenEstimateInput,
+            request: FinalWireTokenEstimateInput,
             limit?: number,
         ): FinalWireTokenEstimate {
+            const input = { ...request, sessionId: request.sessionId ?? sessionId };
             let measuredPrefix: FinalWireTokenEstimateInput["measuredPrefix"];
             try {
                 const previous = served.get(sessionId);
@@ -308,17 +416,81 @@ export function createFinalWireUsageTracker() {
                                 inputTokens,
                                 appendedMessages: rows.slice(previous.prefix.length),
                             };
+                        if (inputTokens > 0 && previous.signed && !previous.driftLogged) {
+                            sessionLog(
+                                sessionId,
+                                `thinking estimate drift: estimate=${previous.estimate} provider=${inputTokens} ratio=${(previous.estimate / inputTokens).toFixed(4)} (previous served request; telemetry only)`,
+                            );
+                            previous.driftLogged = true;
+                        }
                     }
                 }
             } catch {
                 /* If prior usage cannot be matched to this request, estimate from
                  * current calibration instead. */
             }
+            const fallbackSteps = opaqueThinkingFallbackSteps(input.messages);
+            if (fallbackSteps > 0 && !fallbackLogged.has(sessionId)) {
+                sessionLog(
+                    sessionId,
+                    `opaque thinking fallback: steps=${fallbackSteps} tokensPerStep=1000 (native usage unavailable; telemetry only)`,
+                );
+                fallbackLogged.add(sessionId);
+            }
             return estimateOutgoingWireForRefusal({ ...input, measuredPrefix }, limit);
         },
-        capture(sessionId: string, input: FinalWireTokenEstimateInput): void {
+        capture(sessionId: string, request: FinalWireTokenEstimateInput): void {
+            const input = { ...request, sessionId: request.sessionId ?? sessionId };
+            const previous = served.get(sessionId);
             served.delete(sessionId);
             try {
+                const alreadyLogged = fallbackLogged.delete(sessionId);
+                const fallbackSteps = opaqueThinkingFallbackSteps(input.messages);
+                if (!alreadyLogged && fallbackSteps > 0)
+                    sessionLog(
+                        sessionId,
+                        `opaque thinking fallback: steps=${fallbackSteps} tokensPerStep=1000 (native usage unavailable; telemetry only)`,
+                    );
+                if (previous?.signed && !previous.driftLogged) {
+                    const [providerID, modelID] = JSON.parse(previous.envelope);
+                    const reply = [...input.messages].reverse().find((row) => {
+                        const info = row.info as unknown as Record<string, unknown> | undefined;
+                        const time = info?.time as { completed?: number } | undefined;
+                        return (
+                            info?.role === "assistant" &&
+                            info.parentID === previous.parent &&
+                            info.providerID === providerID &&
+                            info.modelID === modelID &&
+                            !info.error &&
+                            ["stop", "tool-calls", "length"].includes(String(info.finish)) &&
+                            typeof time?.completed === "number" &&
+                            time.completed >= previous.at
+                        );
+                    });
+                    const usage = (
+                        reply?.info as unknown as
+                            | {
+                                  tokens?: {
+                                      input?: number;
+                                      cache?: { read?: number; write?: number };
+                                  };
+                              }
+                            | undefined
+                    )?.tokens;
+                    const counts = [usage?.input, usage?.cache?.read, usage?.cache?.write];
+                    if (
+                        counts.every(
+                            (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0,
+                        )
+                    ) {
+                        const inputTokens = counts.reduce<number>((sum, n) => sum + (n ?? 0), 0);
+                        if (inputTokens > 0)
+                            sessionLog(
+                                sessionId,
+                                `thinking estimate drift: estimate=${previous.estimate} provider=${inputTokens} ratio=${(previous.estimate / inputTokens).toFixed(4)} (previous served request; telemetry only)`,
+                            );
+                    }
+                }
                 const envelope = envelopeFor(input);
                 const rows = wireRows(input);
                 const parent = [...rows].reverse().find((row) => row.info.role === "user")?.info.id;
@@ -328,12 +500,65 @@ export function createFinalWireUsageTracker() {
                 // Keep this exact-match evidence small without limiting the larger durable replay cache.
                 if (prefix.reduce((sum, text) => sum + text.length, 0) > 4 * 1024 * 1024) return;
                 if (served.size >= 16) served.delete(served.keys().next().value!);
-                served.set(sessionId, { envelope, prefix, parent, at: Date.now() });
+                const signed = input.messages.some((row) =>
+                    row.parts.some((part) => {
+                        const p = part as {
+                            signature?: string;
+                            metadata?: {
+                                anthropic?: { signature?: string; redactedData?: string };
+                            };
+                        };
+                        return Boolean(p.signature || p.metadata?.anthropic?.signature);
+                    }),
+                );
+                served.set(sessionId, {
+                    envelope,
+                    prefix,
+                    parent,
+                    at: Date.now(),
+                    signed,
+                    estimate: signed ? estimateFinalWireInputTokens(input).tokens : 0,
+                });
             } catch {
                 /* A failed evidence capture must not reject a healthy request. */
             }
         },
     };
+}
+
+export function opaqueThinkingFallbackSteps(messages: readonly MessageLike[]): number {
+    return messages.filter((message) => {
+        if (!message || !Array.isArray(message.parts)) return false;
+        const usage = (
+            message.info as unknown as
+                | { tokens?: { reasoning?: number; output?: number } }
+                | undefined
+        )?.tokens;
+        return (
+            opaqueThinkingCost(usage?.reasoning, usage?.output).fallback &&
+            message.parts.some((part) => {
+                if (!part || typeof part !== "object") return false;
+                const p = part as {
+                    type?: string;
+                    ignored?: boolean;
+                    redacted?: boolean;
+                    text?: string;
+                    thinking?: string;
+                    signature?: string;
+                    metadata?: { anthropic?: { signature?: string; redactedData?: string } };
+                };
+                return (
+                    !p.ignored &&
+                    (p.type === "redacted_thinking" ||
+                        (p.type === "reasoning" &&
+                            (p.redacted ||
+                                p.metadata?.anthropic?.redactedData ||
+                                (!p.text && p.metadata?.anthropic?.signature))) ||
+                        (p.type === "thinking" && (p.redacted || (!p.thinking && p.signature))))
+                );
+            })
+        );
+    }).length;
 }
 
 export interface FinalWireTokenEstimate {
@@ -350,12 +575,22 @@ export interface FinalWireTokenEstimate {
     /**
      * True when the tool-definition figure is this route's own measurement. When
      * false, `toolDefinitionTokens` is either unknown or an upper envelope taken
-     * from the largest tool set measured on any route.
+     * from this session's last known tool figure (its exact set on OpenCode 2,
+     * its last route's activity total on OpenCode 1).
      */
     toolDefinitionsMeasured?: boolean;
     /** Unscaled transform-array/system/tool measurement; provider framing is unmeasured. */
     rawTokens?: number;
     rawComponents?: { system: number; tools: number; prose: number };
+    /**
+     * Calibrated provider mass for reading context pressure, not for fit. A
+     * seeded model gets its measured ratios, an unseeded model counts at the
+     * neutral 1:1 ratio, and tool definitions this route has not measured count
+     * at the session's last known tool figure, without the fit envelope.
+     * `tokens` keeps the fit envelope for admission and must not be read as a
+     * pressure reading: for an unseeded model it doubles the whole request.
+     */
+    pressureTokens?: number;
     completeness?: "complete" | "partial";
     componentsComplete?: boolean;
 }
@@ -386,6 +621,7 @@ export function estimateOutgoingWireForRefusal(
                           input.providerID,
                           input.modelID,
                           input.agentName,
+                          input.sessionId,
                       )
                     : undefined;
             const envelope = measured
@@ -426,6 +662,25 @@ export function estimateOutgoingWireForRefusal(
     return estimateFinalWireInputTokens({ ...input, boundedTokenization: true });
 }
 
+/** Count a draft with an observed envelope without running the live fit checks. */
+export function estimateFrozenRequestInputTokens(
+    input: FinalWireTokenEstimateInput,
+): number | undefined {
+    if (
+        input.toolDefinitionTokens === undefined ||
+        !(input.systemPromptTokens > 0) ||
+        !input.messages.every(hasCountableParts)
+    )
+        return undefined;
+    const raw = { system: input.systemPromptTokens, prose: 0, tools: input.toolDefinitionTokens };
+    for (const message of input.messages) {
+        const tokens = estimateRefusedMessageTokens(message);
+        raw.prose += tokens.conversation;
+        raw.tools += tokens.toolCall;
+    }
+    return providerMass(raw, resolveDecisionCalibration(input.providerID, input.modelID));
+}
+
 export function estimateFinalWireInputTokens(
     input: FinalWireTokenEstimateInput,
 ): FinalWireTokenEstimate {
@@ -441,22 +696,32 @@ export function estimateFinalWireInputTokens(
     const measuredToolDefinitions =
         input.toolDefinitionTokens ??
         (input.providerID && input.modelID
-            ? getMeasuredToolDefinitionTokens(input.providerID, input.modelID, input.agentName)
+            ? getMeasuredToolDefinitionTokens(
+                  input.providerID,
+                  input.modelID,
+                  input.agentName,
+                  input.sessionId,
+              )
             : undefined);
     const calibration = resolveDecisionCalibration(input.providerID, input.modelID);
-    const largestToolDefinitions =
+    // A route with no measurement of its own borrows this session's last known
+    // tool figure (typically the same tools under the model it just switched
+    // from), never the largest figure in the store. On OpenCode 1 that is the
+    // last route's activity total, which can include tools other sessions on
+    // that route were offered.
+    const borrowedToolDefinitions =
         measuredToolDefinitions === undefined
-            ? getLargestMeasuredToolDefinitionTokens()
+            ? getSessionToolDefinitionTokens(input.sessionId)
             : undefined;
-    // An unknown route inherits an upper envelope from observed tool sets, not zero.
+    // An unknown route inherits an upper envelope from the borrowed set, not zero.
     // Account for calibration below one on known models; unknown models already apply
     // UNKNOWN_FIT_RATIO to the whole request in providerMass.
     const toolDefinitions =
         measuredToolDefinitions ??
-        (largestToolDefinitions === undefined
+        (borrowedToolDefinitions === undefined
             ? undefined
             : Math.ceil(
-                  (largestToolDefinitions * UNKNOWN_FIT_RATIO) /
+                  (borrowedToolDefinitions * UNKNOWN_FIT_RATIO) /
                       (calibration.seeded ? calibration.toolsRatio : UNKNOWN_FIT_RATIO),
               ));
     const rawComponents = {
@@ -465,6 +730,15 @@ export function estimateFinalWireInputTokens(
         prose: messageTokens.conversation,
     };
     const tokens = providerMass(rawComponents, calibration, true);
+    const pressureToolDefinitions = measuredToolDefinitions ?? borrowedToolDefinitions ?? 0;
+    const pressureTokens = providerMass(
+        {
+            system: rawComponents.system,
+            tools: pressureToolDefinitions + messageTokens.toolCall,
+            prose: rawComponents.prose,
+        },
+        calibration,
+    );
     const complete =
         Number.isFinite(tokens) &&
         tokens > 0 &&
@@ -521,6 +795,7 @@ export function estimateFinalWireInputTokens(
         refusalBasis: refusalGrade ? (useMeasured ? "provider-prefix" : "calibrated") : undefined,
         rawTokens: rawComponents.system + rawComponents.tools + rawComponents.prose,
         rawComponents,
+        pressureTokens,
         completeness: complete ? "complete" : "partial",
         componentsComplete:
             toolDefinitions !== undefined && input.messages.every(hasCountableParts),
@@ -574,61 +849,8 @@ export function estimateAppendedWireTokens(
 }
 
 function hasCountableParts(message: MessageLike): boolean {
-    return message.parts.every((part) => {
-        if (!part || typeof part !== "object") return false;
-        const p = part as unknown as Record<string, unknown>;
-        if (p.ignored === true) return true;
-        switch (p.type) {
-            case "text":
-            case "reasoning":
-                return typeof p.text === "string";
-            case "thinking":
-                return typeof p.thinking === "string";
-            case "redacted_thinking":
-                return typeof p.data === "string";
-            case "tool": {
-                const state =
-                    p.state !== null && typeof p.state === "object"
-                        ? (p.state as Record<string, unknown>)
-                        : undefined;
-                const hasInput =
-                    state?.input !== undefined || p.input !== undefined || p.args !== undefined;
-                const hasResult =
-                    state?.output !== undefined ||
-                    state?.content !== undefined ||
-                    state?.error !== undefined ||
-                    p.output !== undefined ||
-                    p.result !== undefined ||
-                    p.content !== undefined;
-                return hasInput && hasResult;
-            }
-            case "tool-call":
-                return p.input !== undefined || p.args !== undefined;
-            case "tool-invocation":
-                return (
-                    (p.args !== undefined || p.input !== undefined) &&
-                    (p.result !== undefined ||
-                        p.output !== undefined ||
-                        (p.state !== null && typeof p.state === "object"))
-                );
-            case "tool-result":
-                return p.result !== undefined || p.content !== undefined || p.output !== undefined;
-            case "tool_use":
-                return p.input !== undefined || p.args !== undefined;
-            case "tool_result":
-                return p.content !== undefined || p.result !== undefined || p.output !== undefined;
-            case "step-start":
-            case "step-finish":
-                return true;
-            case "file":
-                // An inline image is counted from its pixel dimensions, and that count
-                // is capped per image, so it is a bounded estimate. Every session with a
-                // memory mural carries one in m[0]; leaving it uncountable made every
-                // fit check on those sessions untrusted, so last-known-good replay was
-                // refused on every engine blip. Other attachments stay uncountable.
-                return typeof p.url === "string" && p.url.startsWith("data:image/");
-            default:
-                return false;
-        }
-    });
+    return message.parts.every((part) => incompleteWirePartFields(part).length === 0);
 }
+
+import { sessionLog } from "../../shared/logger";
+import { opaqueThinkingCost } from "./opaque-thinking";

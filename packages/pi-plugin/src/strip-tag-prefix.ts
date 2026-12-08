@@ -22,6 +22,7 @@ import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-con
 
 export function stripTagPrefixFromAssistantMessage(message: {
 	role: string;
+	provider?: string;
 
 	content: unknown;
 }): boolean {
@@ -44,7 +45,10 @@ export function stripTagPrefixFromAssistantMessage(message: {
 
 		if (typeof textPart.text !== "string") continue;
 
-		const stripped = stripPersistedAssistantText(textPart.text);
+		const stripped = stripPersistedAssistantText(
+			textPart.text,
+			message.provider === "anthropic",
+		);
 
 		if (stripped !== textPart.text) {
 			textPart.text = stripped;
@@ -54,4 +58,91 @@ export function stripTagPrefixFromAssistantMessage(message: {
 	}
 
 	return mutated;
+}
+
+/**
+ * The text Oh My Pi's `assistant_message` hook (registered below) leaves in one
+ * text part of a finished reply: the same rule as
+ * {@link stripTagPrefixFromAssistantMessage}. The request check reads a text
+ * block that lost its signature to this hook through this same function
+ * (`matchLiftedMessage`), so the two cannot drift apart.
+ *
+ * A text part with no `§` in it is left exactly as the model wrote it. The
+ * shared cleanup also trims surrounding whitespace, and Oh My Pi treats any
+ * byte change as a rewrite: it drops the part's `textSignature` (the binding
+ * of the text to its native OpenAI Responses item and phase) and, from 18.19.0,
+ * copies the trimmed text into the stored native item. A whitespace-only trim
+ * removes no tag notation, so it is not worth losing that binding.
+ */
+export function ompHookCleanedText(text: string, provider: string): string {
+	if (!text.includes("§")) return text;
+	return stripPersistedAssistantText(text, provider === "anthropic");
+}
+
+/**
+ * Content for an Oh My Pi `assistant_message` result: a copy of `content` with
+ * each text part cleaned by {@link ompHookCleanedText}, or undefined when
+ * nothing changes. Parts stay in their positions and keep every other field,
+ * because Oh My Pi rejects a replacement that changes anything except text.
+ */
+export function strippedAssistantContent(
+	content: unknown,
+	provider = "anthropic",
+): unknown[] | undefined {
+	if (!Array.isArray(content)) return undefined;
+	let copy: unknown[] | undefined;
+	for (let index = 0; index < content.length; index++) {
+		const part = content[index] as { type?: unknown; text?: unknown } | null;
+		if (part === null || typeof part !== "object" || part.type !== "text") {
+			continue;
+		}
+		if (typeof part.text !== "string") continue;
+		const stripped = ompHookCleanedText(part.text, provider);
+		if (stripped === part.text) continue;
+		copy ??= content.slice();
+		copy[index] = { ...part, text: stripped };
+	}
+	return copy;
+}
+
+/** The one Oh My Pi extension call this module needs; stock Pi's types lack the event. */
+type AssistantMessageHookApi = {
+	on(
+		event: "assistant_message",
+		handler: (event: unknown) => { content: unknown[] } | undefined,
+	): unknown;
+};
+
+/**
+ * Strip the tag prefix from the reply Oh My Pi saves.
+ *
+ * Oh My Pi hands `message_end` handlers a detached copy of the message
+ * (`cloneMessageNotification`), so the in-place `message_end` strip changes
+ * nothing there. Its supported hook for editing a finished assistant message
+ * is `assistant_message`: it runs before the message reaches agent context,
+ * `message_end` listeners and session persistence, and takes replacement
+ * `content` whose text parts may differ only in `text`. Stock Pi has no such
+ * event and keeps using the `message_end` strip.
+ */
+export function registerOmpAssistantMessageStrip(
+	pi: unknown,
+	isActive: () => boolean,
+): void {
+	const api = pi as AssistantMessageHookApi;
+	api.on("assistant_message", (event) => {
+		try {
+			if (!isActive()) return undefined;
+			const message = (event as { message?: unknown } | null)?.message as
+				| { role?: unknown; content?: unknown; provider?: string }
+				| undefined;
+			if (message?.role !== "assistant") return undefined;
+			const content = strippedAssistantContent(
+				message.content,
+				message.provider ?? "unknown",
+			);
+			return content === undefined ? undefined : { content };
+		} catch {
+			return undefined;
+		}
+	});
 }

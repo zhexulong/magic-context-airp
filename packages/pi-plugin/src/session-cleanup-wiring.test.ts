@@ -49,12 +49,18 @@ describe("clearContextHandlerSession internals", () => {
 		// a stale pendingMaterializationSessions entry would force the
 		// pipeline to materialize pending ops on a session that no
 		// longer exists.
-		expect(body).toContain("pendingMaterializationSessions.delete(sessionId)");
+		expect(body).toContain(
+			"clearPendingMaterialization(pendingMaterializationSessions, sessionId)",
+		);
 	});
 
 	test("deletes from systemPromptRefreshSessions", () => {
 		// Pinned: was also missing pre-audit.
 		expect(body).toContain("systemPromptRefreshSessions.delete(sessionId)");
+	});
+
+	test("deletes pending /ctx-flush tool decisions", () => {
+		expect(body).toContain("pendingFlushedToolTags.delete(sessionId)");
 	});
 });
 

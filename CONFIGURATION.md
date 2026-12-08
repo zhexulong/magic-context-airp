@@ -142,9 +142,13 @@ Project memories therefore flow across OpenCode, Pi, and OMP, while per-session 
 
 For semantic search to work cross-harness, every host resolves embedding config per project identity on each retrieval path. Keep the effective `embedding` block consistent across OpenCode, Pi, and OMP for the same project.
 
+### Owner-only storage
+
+On Unix, Magic Context makes its data folder owner-only by default. If the data folder is a symbolic link, Magic Context follows it and makes the whole target folder private (`0700` for directories and `0600` for files, which removes file execute bits), leaving links inside it alone. It does this only if the target is not a filesystem root, your home folder, or a mount point, and every top-level entry belongs to Magic Context (`.DS_Store` is ignored). Otherwise the startup check leaves the target as it is. Give the store a folder of its own so Magic Context can protect it. Turning off `storage.enforce_private_permissions` skips startup permission tightening even for a linked folder.
+
 ### Trusted-group shared storage
 
-By default, Magic Context enforces owner-only `0700` storage directories and `0600` storage files. For a deliberate Unix deployment where trusted users share one store and an operator manages permissions externally, set this **in user config only**:
+For a deliberate Unix deployment where trusted users share one store and an operator manages permissions externally, set this **in user config only**:
 
 ```jsonc
 {
@@ -240,7 +244,7 @@ Magic Context uses the runtime's built-in SQLite: `bun:sqlite` under Bun (OpenCo
 
 LLM providers cache conversation prefixes server-side. The cache window depends on your provider and subscription tier — Claude Pro offers 5 minutes, Max offers 1 hour, and pricing for cached vs. uncached tokens differs between API and subscription usage.
 
-Magic Context defers all mutations until the cached prefix expires. `cache_ttl` is how long Magic Context *assumes* a provider's cached prefix stays valid — it is MC's own deferral gate, not a control over the provider's cache. It does not change the provider's actual cache lifetime. The generic fallback is `"5m"`. GPT-5.6 and later (including every `gpt-6*` model) instead default to **30m**, including through `openai/`, `openai-codex/`, `openrouter/openai/`, and `azure/` prefixes. [OpenAI documents](https://developers.openai.com/api/docs/guides/prompt-caching) at least 30 minutes since the latest write or reuse (see “Cache lifetime” and “Summary of model differences”). Earlier models retain the generic fallback. You can tune it:
+Magic Context replays the cached prefix byte for byte and batches its changes into occasional rebuilds. `cache_ttl` is how long Magic Context *assumes* a provider's cached prefix stays valid. It does not change the provider's actual cache lifetime, and it does not trigger rebuilds or folds: when only the provider forgot its cache, the next request sends the same bytes, which keeps signed thinking valid and costs the same re-read. Queued changes land at the execute threshold or on a real rebuild (a model, system-prompt or tool change, or `/ctx-flush`). Magic Context uses `cache_ttl` for diagnostics (`/ctx-status`, logs) and, on OpenCode 2, to time an idle checkpoint in the host's own session store, which does not change what is sent. The experimental Rust transform (`transform_mode: "rust"`) still rebuilds on it. The generic fallback is `"5m"`. GPT-5.6 and later (including every `gpt-6*` model) instead default to **30m**, including through `openai/`, `openai-codex/`, `openrouter/openai/`, and `azure/` prefixes. [OpenAI documents](https://developers.openai.com/api/docs/guides/prompt-caching) at least 30 minutes since the latest write or reuse (see “Cache lifetime” and “Summary of model differences”). Earlier models retain the generic fallback. You can tune it:
 
 ```jsonc
 {
@@ -266,17 +270,14 @@ Precedence: explicit per-model entry → built-in known-model lifetime → objec
 
 Supported formats: `"30s"`, `"5m"`, `"1h"`.
 
-**`"never"` sentinel:** set `cache_ttl` to `"never"` to mean Magic Context *never assumes* the cached prefix expires — it disables the idle-TTL heuristic entirely. Both consumers —
-the scheduler (which converts defer passes to execute after TTL expiry) and the HARD-fold trigger (which folds
-m[1] into m[0] on a "free" prefix rebuild) — no longer act on idle time. Use this on lanes kept warm by an
-external keepwarm mechanism (prewarm proxies, dedicated cache-keep tools) where the idle heuristic false-positives
-and causes paid full-prefix cache-writes. After a genuine cold start (e.g. the keepwarm process died), MC
-won't detect the free-fold window on that lane — mutations then apply only at the execute threshold.
+**`"never"` sentinel:** set `cache_ttl` to `"never"` to mean Magic Context *never assumes* the cached prefix expires:
+`/ctx-status` shows no expiry, and OpenCode 2 schedules no idle checkpoint. Use this when an external keepwarm
+mechanism (prewarm proxies, dedicated cache-keep tools) keeps the provider's cache warm.
 
 `"never"` only changes MC's assumption; it does not extend the provider's cache lifetime. Provider-side extended
 TTL is a separate request-level concern (`cache_control: { ttl: "1h" }` in the request body).
 
-Higher-tier models with longer cache windows benefit from a longer TTL. Setting it too low wastes cache hits. Setting it too high delays reduction on long sessions.
+Set it to your provider's real cache lifetime so the diagnostics match what the provider does. It does not change when queued changes land.
 
 ---
 
@@ -289,7 +290,7 @@ Higher-tier models with longer cache windows benefit from a longer TTL. Setting 
 | `auto_update` | `boolean` | `true` | User-config-only plugin self-update toggle; project configs cannot disable it. |
 | `fail_closed_blocking` | `boolean` | `true` | User-config-only. When Magic Context cannot operate (schema fence mismatch, storage open/migration failure), block the primary-session prompt with a loud recovery error instead of silently degrading to native compaction. Set `false` only to restore the old degrade-silently behavior (not recommended). Project configs cannot set this. |
 | `language` | `string` | unset | User-config-only output language for Magic Context generated prose and primary guidance, as a 2-letter ISO 639-1 code, for example `"tr"`, `"es"`, or `"pt"`. Structural tokens stay in English. |
-| `cache_ttl` | `string` or `object` | `"5m"` | Time after a response before applying pending ops. String or per-model map. |
+| `cache_ttl` | `string` or `object` | `"5m"` | How long Magic Context assumes the provider keeps its cache. Used for diagnostics; it triggers no rebuild. String or per-model map. |
 | `output_reserve` | `number` or `object` | automatic | User-config-only output-token reservation override. `0` disables reservation; supports per-model maps. See below. |
 | `protected_tokens` | absolute integer (4,000–1,000,000) | derived | Token floor protected from automatic reclaim. This is a token count, not a tag count — values below 4,000 are rejected with a pointer message. When omitted, derives as `clamp(round(0.05 × usableSoft), min(16,000, round(0.08 × usableSoft)), 64,000)`. Project config may only raise the resolved user-or-derived floor. |
 | `toast_duration_ms` | `number` (0–60000) | `5000` | TUI toast lifetime for Magic Context notifications in milliseconds. Increase this if toasts disappear too quickly, or set to `0` to disable Magic Context toasts entirely. |
@@ -305,6 +306,21 @@ Higher-tier models with longer cache windows benefit from a longer TTL. Setting 
 | `todowrite` | `object` | See below | **Pi only.** Controls Magic Context's built-in `todowrite` tool and persistent task overlay. OpenCode has its own built-in `todowrite`, so this setting has no effect there. |
 | `sqlite` | `object` | See below | Per-connection SQLite tuning for Magic Context's own `context.db`. |
 | `storage.enforce_private_permissions` | `boolean` | `true` | User-config-only. By default, TypeScript mode creates/re-tightens 0700 directories and 0600 files. `false` delegates TypeScript-mode permissions to the operator; Rust transform mode always keeps the shared data directory owner-only (0700), regardless of this setting. |
+
+Registry-backed metadata checks read `npm_config_registry` (or
+`NPM_CONFIG_REGISTRY`), then the user `.npmrc` (`npm_config_userconfig` or
+`NPM_CONFIG_USERCONFIG`, otherwise `~/.npmrc`), and otherwise use public npm.
+Within each source, a `@cortexkit:registry` entry (or the
+`npm_config_@cortexkit:registry` variable) takes priority over the default
+`registry`. `${VAR}` references in the user `.npmrc` are expanded, and inline
+comments are removed as npm does. A project `.npmrc` and npm's global config
+are not read, so a cloned repository can't choose where the check goes. Blank
+values are ignored. An explicit per-check registry override takes precedence.
+The check does not retry public npm if the selected registry fails. Tarball
+downloads stay on the selected registry, and HTTP is used only when that
+registry is HTTP. Only the registry keys are read. The checks don't use npmrc
+authentication, and the host plugin installer keeps its own npm
+configuration.
 
 `protected_tags` is deprecated and ignored. Remove it and use `protected_tokens` when an explicit absolute floor is needed.
 
@@ -487,7 +503,9 @@ Each hidden agent (historian and dreamer) uses the `model` you configure for it.
 For OMP, harness selection is whole-block precedence: `historian.omp ?? historian.pi` and `dreamer.omp ?? dreamer.pi` (including task overrides). An explicit OMP block is authoritative even if it omits a model; only an absent block falls back to Pi. Within the selected block, if the configured primary fails (auth, transient, or returns unusable output), the fallback order is:
 
 1. Your explicit `fallback_models` for that agent, in order.
-2. **Historian only:** your active session model, as a last resort (a model you're already using). The dreamer uses only its configured `fallback_models`.
+2. Report failure when those attempts are exhausted. A configured historian never adds the active session model, on any host, including automatic summarization, `/ctx-wrapup`, `/ctx-recomp`, and compression/staging passes.
+
+With no historian model in the selected harness block, OpenCode inherits the session model; Pi and OMP do not summarize. A non-empty string or object `model` entry configures the historian; metadata and schema defaults do not. `historian.disable: true` stops it on every host.
 
 If you set no `fallback_models`, a failing primary simply retries — it never jumps to an unconfigured model. Set `fallback_models` to add alternates of your own (each `"provider/model-id"`).
 
@@ -653,7 +671,7 @@ Dreamer scheduling and agent metadata remain at `dreamer`, while task execution 
 | `dreamer.tasks.review-user-memories`, `dreamer.tasks.promote-primers` | `schedule`, `promotion_threshold` | Task-specific promotion metadata. |
 | `dreamer.temperature`, `top_p`, `prompt`, `tools`, `disable`, `description`, `mode`, `color`, `maxSteps`, `permission`, `maxTokens`, `inject_docs` | metadata | Retained at `dreamer`; these fields never move into a harness block. |
 
-To disable the dreamer entirely, set `dreamer.disable: true`. To disable a single task, set its top-level `dreamer.tasks.<task>.schedule` to `""`; it can still be run on demand via `/ctx-dream <task>`.
+To disable the dreamer entirely, set `dreamer.disable: true`. This also turns off smart notes (`ctx_note` no longer offers `surface_condition`, whatever `smart_notes.enabled` says) and stops the historian from collecting user observations for `review-user-memories`; `dreamer.inject_docs` still applies. Each task follows the setting it serves: memory tasks need `memory.enabled: true`, `evaluate-smart-notes` needs `smart_notes.enabled`, `maintain-docs` and `review-user-memories` need only their schedule. Magic Context logs one `config note` line at startup for each such setting that has no effect. To disable a single task, set its top-level `dreamer.tasks.<task>.schedule` to `""`; it can still be run on demand via `/ctx-dream <task>`.
 
 ### The tasks
 
@@ -704,7 +722,9 @@ Controls semantic search for cross-session memories.
 
 Instruction-tuned embedding models are trained to distinguish retrieval queries from passages, so Magic Context automatically prepends the model card's query recipe for Qwen3-Embedding, gte-Qwen instruct, e5 instruct, and Nomic families. Plain local encoders are unchanged. Query instructions affect only live search vectors, not stored document vectors, so changing `query_instruction` does not re-embed the corpus; changing a non-empty `document_prefix` does because it changes every stored vector.
 
-The local provider downloads model files from Hugging Face. Set the standard `HF_ENDPOINT` environment variable to the base URL of a Hugging Face-compatible mirror when `huggingface.co` is unavailable; a trailing slash is optional. The mirror only changes where identical model files are downloaded and does not change embedding identities or trigger re-embedding.
+The local provider downloads model files from Hugging Face. Set the standard `HF_ENDPOINT` environment variable to the base URL of a Hugging Face-compatible mirror when `huggingface.co` is unavailable; a trailing slash is optional. The mirror only changes where identical model files are downloaded and does not change embedding identities or trigger re-embedding. Local embeddings follow each model's declared sentence-transformers pooling mode and normalization; models without a pooling declaration keep the existing mean-pooling behavior. If remote pooling metadata cannot be fetched, the local provider temporarily keeps legacy mean pooling with normalization, and a later background setup retries fetching the metadata; a later declared non-mean mode receives its own embedding identity.
+
+When a local model's pooling changes, background jobs re-embed memory and git-commit vectors. Inactive sessions' old history vectors are excluded from semantic search, so that history uses keyword search until the session is active again; in Pi, run `/ctx-embed start` in that session to re-embed it on demand. OpenCode exposes the same per-session history embed action in the TUI.
 
 When `provider: "off"`:
 
@@ -732,16 +752,41 @@ When `provider: "off"`:
 
 ---
 
+## `rerank`
+
+Optional reranking for **explicit `ctx_search` only**, shared by OpenCode and Pi. With no block configured, today's local Synapse reranker and ranking fallback are unchanged. Automatic per-turn hints never call a reranker.
+
+Configure hosted scoring in **user config**, beside `embedding` (the providers are independent):
+
+```jsonc
+"rerank": {
+  "provider": "remote",
+  "endpoint": "https://api.cohere.com/v2",
+  "model": "rerank-v3.5",
+  "api_key": "{env:RERANK_API_KEY}",
+  "timeout_ms": 1500,
+  "top_n": 20
+}
+```
+
+`provider` accepts `synapse` (default), `remote`, or `off`. Remote mode requires `endpoint` and `model`; `api_key` is an optional Bearer token and supports the same user-level `{env:NAME}` / `{file:path}` expansion as embedding keys. Project config may only set `"rerank": {"provider": "off"}`. Project endpoint, model, credentials and limits are dropped with a warning, and no project variable tokens expand. Restart the host after changing this block.
+
+The client posts to `<endpoint>/rerank` with `{model, query, documents}` and reads `[{index, relevance_score}]` rows from `results` (Cohere, OpenRouter and Jina-style services) or `data` (Voyage). Use a `tei+` base URL (for example `tei+http://localhost:8080`) for Hugging Face TEI's `{query, texts}` request and `[{index, score}]` response.
+
+`timeout_ms` defaults to 1500 and is clamped to 50–15000; the tool's abort signal also cancels the call. `top_n` (1–20, default 20) caps the existing fused candidate pool; requests ask for every submitted document's score. Batches larger than 20 are refused rather than split. Each location/title/body document is UTF-8-safe truncated to 1024 bytes to bound disclosure and latency. Missing, duplicate, out-of-range or non-finite scores reject the entire reply. Results sort descending with stable ties.
+
+Any hosted failure keeps the original unreranked order and adds one short, redacted “Reranking skipped” line to the tool result. Remote mode never falls back to Synapse. Doctor reports the provider and limits without printing keys or routing strings. The dashboard currently supports this block through Raw JSONC only; a dedicated form is a follow-up.
+
 ## `memory`
 
 Cross-session memory settings. All memories are scoped to the current project (identified by git root commit hash, with directory-hash fallback for non-git projects).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | `boolean` | `true` | Enable cross-session memory. When `false`, the `ctx_memory` tool is hidden, no `<project-memory>` block is injected, and historian/recomp do not promote any session facts to project memories. The `ctx_search` tool stays available but its memory source returns no results, and no memory rows are embedded. Session history is still embedded automatically and silently for semantic `ctx_search` whenever an embedding provider is configured; set `embedding.provider: "off"` to stop all embedding. |
+| `enabled` | `boolean` | `true` | Enable cross-session memory. When `false`, the `ctx_memory` tool is hidden, no `<project-memory>` block is injected, and historian/recomp do not promote any session facts to project memories. The `ctx_search` tool stays available but its memory source returns no results, and no memory rows are embedded. Session history is still embedded automatically and silently for semantic `ctx_search` whenever an embedding provider is configured; set `embedding.provider: "off"` to stop all embedding. While `false`, the dreamer's project-memory tasks (`map-memories`, `verify`, `verify-broad`, `curate`, `compress-cues`, `classify-memories`, `retrospective`, `promote-primers`, `refresh-primers`) run neither on schedule nor through `/ctx-dream`; `maintain-docs`, `evaluate-smart-notes` and `review-user-memories` still run. `memory.auto_search` and `memory.git_commit_indexing` do not depend on it. |
 | `injection_budget_tokens` | `number` (500–20000) | `4000` | Token budget for memory injection into `<session-history>`. |
 | `auto_promote` | `boolean` | `true` | Promote eligible session facts to project memories automatically after historian or `/ctx-recomp` runs. When `false`, historian and recomp do not write any new memories — agents can still create memories explicitly via `ctx_memory write`, and existing memories continue to be injected and searched normally. |
-| `retrieval_count_promotion_threshold` | `number` | `3` | Retrievals needed before a memory is auto-promoted to permanent. |
+| `retrieval_count_promotion_threshold` | `number` | `3` | Currently has no effect: no code reads it, and memories are not promoted to permanent by retrieval count. Kept so existing configs stay valid. |
 
 ---
 
@@ -750,7 +795,7 @@ Cross-session memory settings. All memories are scoped to the current project (i
 
 In Dreamer v2 the former `user_memories` sub-feature block became a first-class scheduled task: **`review-user-memories`** (see the `dreamer.tasks` table above). The `doctor` command migrates a legacy `dreamer.user_memories` config to the equivalent task entry automatically, preserving your enable/disable state and tuning values. (A legacy `dreamer.pin_key_files` block is dropped — key-files pinning has moved out of Magic Context.)
 
-- **`review-user-memories`** (was `user_memories`): set its `schedule` to enable, `""` to disable. Carries `promotion_threshold` (2–20, default 3). When scheduled, the historian extracts behavioral observations and this task promotes recurring patterns to stable user memories injected via `<user-profile>`. Privacy-sensitive — only runs when scheduled.
+- **`review-user-memories`** (was `user_memories`): set its `schedule` to enable, `""` to disable. Carries `promotion_threshold` (2–20, default 3). When scheduled and the dreamer is runnable (`dreamer.disable` not `true`), the historian extracts behavioral observations and this task promotes recurring patterns to stable user memories injected via `<user-profile>`. Privacy-sensitive — only runs when scheduled.
 
 ## History & Recall Features
 

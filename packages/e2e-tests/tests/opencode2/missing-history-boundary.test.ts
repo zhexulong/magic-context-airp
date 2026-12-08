@@ -10,6 +10,7 @@ import {
 	isolation,
 	spawnOpencode2,
 	waitForPluginActive,
+	waitForOpenCode2HistorianIdle,
 } from "../../src/opencode2-runner/spawn";
 
 // The history boundary is the end message of the newest compartment. When the
@@ -63,6 +64,7 @@ function hostDbPath(host: { env: NodeJS.ProcessEnv }): string {
 function readRows<T>(path: string, sql: string, ...params: unknown[]): T[] {
 	const db = new Database(path, { readonly: true, fileMustExist: true });
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		return db.prepare(sql).all(...params) as T[];
 	} finally {
 		db.close();
@@ -73,6 +75,7 @@ function writeRows(path: string, sql: string, ...params: unknown[]): number {
 	if (!existsSync(path)) throw new Error(`missing store ${path}`);
 	const db = new Database(path);
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		db.prepare(sql).run(...params);
 		// Count the target rows, not the history-version trigger's additional writes.
 		return (db.prepare("SELECT changes() AS changed").get() as { changed: number }).changed;
@@ -244,6 +247,7 @@ async function buildSession(label: string): Promise<Scenario> {
 	const before = compartments(host, session.id).length;
 	await client.session.command({ sessionID: session.id, name: "ctx-wrapup", text: "2" });
 	await waitFor(() => compartments(host, session.id), (rows) => rows.length > before, "second wrapup");
+	await waitForOpenCode2HistorianIdle(host, session.id);
 	// Flush makes the next turn a priced pass, which moves the baseline to the
 	// newest compartment end.
 	await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
@@ -258,16 +262,9 @@ async function buildSession(label: string): Promise<Scenario> {
 	)[0]?.count;
 	expect(cuts).toBeGreaterThan(0);
 	await turn(client, session.id, "Turn 25: after the host compaction");
-	// A historian run started by the turns above may still publish; wait until
-	// the compartment count holds, then fold once more so the baseline sits on
-	// the newest compartment end.
-	let count = -1;
-	for (;;) {
-		const next = compartments(host, session.id).length;
-		if (next === count) break;
-		count = next;
-		await Bun.sleep(1_500);
-	}
+	// The completed turn claimed any historian work before it reached the provider.
+	// Flush after that work is published so the baseline sits on the newest end.
+	await waitForOpenCode2HistorianIdle(host, session.id);
 	await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
 	await turn(client, session.id, "Turn 26: settle the baseline after the compaction");
 	const latest = compartments(host, session.id).at(-1);
@@ -346,7 +343,7 @@ test("a deleted history boundary re-anchors on one rebuild pass and the request 
 		expect(after.some((row) => row.endMessageId === deleted)).toBe(false);
 		expect(baselineBoundary(scenario.host, sessionId)).toBe(anchor.endMessageId);
 		const log = await waitForLog(scenario.logPath, "history boundary repair");
-		expect(log).toContain(`history boundary repair: newest compartment end ${deleted} is not in the host store`);
+		expect(log).toContain(`history boundary repair: compartment end ${deleted} is not in the host store`);
 
 		// The pass after the repair is ordinary replay: the same prefix, and no
 		// second repair.
@@ -453,12 +450,13 @@ test("a boundary with no surviving anchor is never served as the whole window", 
 		const served = servedFor(scenario, marker, start);
 		const sizes = served.map((request) => requestTokens(request.body));
 		console.log(`[missing-boundary] no-anchor served=${JSON.stringify(sizes)} oversized=${JSON.stringify(scenario.oversized)}`);
-		// Either the last good request is replayed (under the window) or the turn
-		// is refused before any provider request. Never the whole window.
+		// Without a surviving anchor the turn is refused before any provider request.
 		expect(scenario.oversized).toEqual([]);
 		for (const size of sizes) expect(size).toBeLessThan(WINDOW);
-		const log = await waitForLog(scenario.logPath, /lkg_replay_served|prefix trim refused and the untrimmed request/);
-		expect(log).toMatch(/lkg_replay_served|prefix trim refused and the untrimmed request/);
+		const refusal = /\[MC-S06\][^\n]*Host checkpoint replay boundary is unavailable/;
+		const log = await waitForLog(scenario.logPath, refusal);
+		expect(log).toContain("no older compartment end is in the host store; nothing to re-anchor on");
+		expect(log).toMatch(refusal);
 	} catch (error) {
 		console.error(
 			scenario.host.stderr(),

@@ -1,13 +1,19 @@
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { writeJsonAtomically } from "../../src/write-json-atomically";
 import { join } from "node:path";
 import { openDatabase } from "../../../plugin/src/features/magic-context/storage";
 import { getDataDir } from "../../../plugin/src/shared/data-path";
+import {
+    promptSyncWithModelSuggestionRetry,
+    promptTransportBudget,
+} from "../../../plugin/src/shared/model-suggestion-retry";
 import { createV2HiddenCompletionExecutor } from "../../../plugin/src/v2/hidden-completion";
 import {
     HiddenChildHook,
     registerHiddenChildAgents,
 } from "../../../plugin/src/v2/hooks/hidden-child";
 import { nativeSessionRemove } from "../../../plugin/src/v2/hidden-child-native";
+import { HiddenModelActivity } from "../../../plugin/src/v2/hidden-model-activity";
 import { gaDatabasePath, V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { hiddenTerminalError } from "../../../plugin/src/v2/hooks/hidden-terminal-error";
 
@@ -30,6 +36,9 @@ export default {
         const db = openDatabase();
         if (!db) throw new Error("Hidden-child proof database did not open");
         const hook = new HiddenChildHook();
+        const activity = new HiddenModelActivity(context.event);
+        let progressMarks = 0;
+        let attemptActivity: ReturnType<typeof promptTransportBudget>;
         await registerHiddenChildAgents(context.agent);
         await context.session.hook("context", async (draft: any) => {
             const record: Record<string, unknown> = {
@@ -63,7 +72,15 @@ export default {
         const executor = await createV2HiddenCompletionExecutor(
             {
                 ...context.session,
+                createHolder: (input) => context.session.create(input),
                 removeSession: nativeSessionRemove(context.session),
+                watchModelActivity: (sessionID, onOutput) =>
+                    activity.watch(sessionID, () => {
+                        onOutput();
+                        // Inspect the timeout's activity, not just callback delivery.
+                        if (attemptActivity && Reflect.get(attemptActivity, "received") === true)
+                            progressMarks++;
+                    }),
                 terminalError: async ({ sessionID }: { sessionID: string }) => {
                     const until = Date.now() + 50;
                     do {
@@ -83,6 +100,7 @@ export default {
                 projectIdentity: dir,
                 directory: dir,
                 hook,
+                hostVersion: context.app?.version,
                 ensureAgent: () => (agentsReady ??= context.agent.reload()),
                 openReader: () =>
                     new V2StoreReader(
@@ -97,6 +115,8 @@ export default {
             let handle: Awaited<ReturnType<typeof executor.open>> | null = null;
             let settled = false;
             const startedAt = Date.now();
+            progressMarks = 0;
+            attemptActivity = undefined;
             try {
                 handle = await executor.open({
                     parentSessionId: command.parentSessionID,
@@ -109,7 +129,7 @@ export default {
                     title: "ignored shared title",
                     directory: dir,
                 });
-                await executor.attempt(handle, {
+                const request: Parameters<typeof executor.attempt>[1] = {
                     path: { id: handle.id },
                     body: {
                         model: { providerID: "openai", modelID: "mock-model-cheap" },
@@ -121,10 +141,24 @@ export default {
                             },
                         ],
                     },
-                });
+                };
+                if (command.seq === 1) {
+                    const runHandle = handle;
+                    await promptSyncWithModelSuggestionRetry({} as never, request, {
+                        timeoutMs: 20_000,
+                        allowModelSuggestions: false,
+                        transport: async (attempt) => {
+                            attemptActivity = promptTransportBudget(attempt.signal);
+                            if (!attemptActivity) throw new Error("Missing hidden timeout activity");
+                            await executor.attempt(runHandle, attempt);
+                        },
+                    });
+                } else {
+                    await executor.attempt(handle, request);
+                }
                 const completion = await executor.collect(handle, 50);
                 settled = true;
-                return { ok: true, childID: handle.id, completion, startedAt };
+                return { ok: true, childID: handle.id, completion, startedAt, progressMarks };
             } catch (error) {
                 return {
                     ok: false,
@@ -151,9 +185,9 @@ export default {
                 const command = JSON.parse(readFileSync(commandPath, "utf8")) as Command;
                 unlinkSync(commandPath);
                 const result = await run(command);
-                writeFileSync(
+                writeJsonAtomically(
                     join(dir, `hidden-child-result-${command.seq}.json`),
-                    JSON.stringify({ ...result, finishedAt: Date.now() }),
+                    { ...result, finishedAt: Date.now() },
                 );
             }
         })();

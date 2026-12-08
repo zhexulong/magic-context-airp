@@ -5,7 +5,6 @@ import {
     getActiveTagsBySession,
     getMaxTagNumberBySession,
     replaceSourceContent,
-    updateTagDropMode,
     updateTagStatus,
 } from "../../features/magic-context/storage";
 import {
@@ -14,18 +13,27 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import type { TagEntry } from "../../features/magic-context/types";
 import { sessionLog } from "../../shared";
-import { applyNewToolDrop, hasSmallToolInput } from "./apply-operations";
+import { applyPersistedToolDrop, hasSmallToolInput } from "./apply-operations";
 import { applyCavemanCleanup, type CavemanCleanupConfig } from "./caveman-cleanup";
 import type { DroppedTokenReduction } from "./dropped-token-estimate";
 import {
     type EmergencyDropTag,
+    type EmergencyServedSnapshot,
+    emergencyServedMassRemovedSince,
     estimateEmergencyDropReclaimTokens,
     measureEmergencyTag,
     planEmergencyDrop,
+    tagsInEmergencyDropOrder,
 } from "./emergency-drop";
 import { stripSystemInjection } from "./system-injection-stripper";
 import type { MessageLike, TagTarget } from "./tag-messages";
 import { stripTagPrefix } from "./tag-part-guards";
+
+/** A pass whose drain had nothing to apply removed nothing before planning. */
+const NOTHING_SERVED_BEFORE_PASS: EmergencyServedSnapshot = {
+    tags: new Map(),
+    reasoning: new Map(),
+};
 
 // Read-only tools whose parallel calls with identical arguments return identical output.
 // Hosts hand the transform bare tool names (OpenCode 1.18.30 stores `read`, `grep`,
@@ -76,10 +84,22 @@ export function applyHeuristicCleanup(
          */
         emergency?: {
             currentTotalInputTokens: number;
+            refusedInputTokens?: number;
             ceilingTokens: number;
             usagePercentage?: number;
             /** Another mutation already rewrites the cached prefix on this pass. */
             passAlreadyPriced?: boolean;
+            /**
+             * The active tags' served content measured before this pass removed
+             * anything. With it, the planner takes what the pass already removed
+             * off `currentTotalInputTokens`, the previous request's reading.
+             */
+            servedBeforePass?: EmergencyServedSnapshot;
+            /**
+             * Tags created after the provider reading (see `tagsSinceReading`):
+             * the reading never measured them, so they do not lower the floor.
+             */
+            sinceReading?: ReadonlySet<number>;
         };
         /**
          * Whether ordinary deduplication, injection stripping, and caveman
@@ -153,8 +173,8 @@ export function applyHeuristicCleanup(
         const calibration = sessionDecisionCalibration(db, sessionId);
         const activeTags = tags
             .filter((t) => t.status === "active")
-            .map((tag) =>
-                measureEmergencyTag(
+            .map((tag) => {
+                const measured = measureEmergencyTag(
                     tag,
                     targets.get(tag.tagNumber),
                     calibration,
@@ -162,9 +182,18 @@ export function applyHeuristicCleanup(
                         ((emergency.usagePercentage ?? 0) < 95 &&
                             recentTags.has(tag.tagNumber) &&
                             hasSmallToolInput(targets.get(tag.tagNumber))),
-                ),
-            );
+                );
+                return emergency.sinceReading?.has(tag.tagNumber)
+                    ? { ...measured, sinceReading: true }
+                    : measured;
+            });
         const measuredByTag = new Map(activeTags.map((tag) => [tag.tagNumber, tag]));
+        const removedThisPassTokens = emergencyServedMassRemovedSince(
+            emergency.servedBeforePass ?? NOTHING_SERVED_BEFORE_PASS,
+            targets,
+            calibration,
+            measuredByTag,
+        );
         const droppableTags = candidateTags
             .flatMap((tag) => {
                 const measured = measuredByTag.get(tag.tagNumber);
@@ -177,48 +206,43 @@ export function applyHeuristicCleanup(
             maxTag,
             protectedCutoff: config.protectedCutoff,
             currentTotalInputTokens: emergency.currentTotalInputTokens,
+            removedThisPassTokens,
             ceilingTokens: emergency.ceilingTokens,
             usagePercentage: emergency.usagePercentage,
             priorInputSample,
             hasPriorDrop: priorInputSample > 0,
             passAlreadyPriced: emergency.passAlreadyPriced === true,
             protectedToolTags: protectedTools,
+            ...(emergency.refusedInputTokens === undefined
+                ? {}
+                : { refusedInputTokens: emergency.refusedInputTokens }),
         });
         if (plan.shouldDrop) {
-            const toDrop = new Set(plan.tagNumbers);
             const newestEmergencyTags = recentTags;
-            db.transaction(() => {
-                for (const tag of tags) {
-                    if (!toDrop.has(tag.tagNumber)) continue;
-                    if (tag.status !== "active" || tag.type !== "tool") continue;
-                    const target = targets.get(tag.tagNumber);
-                    const recent =
-                        (emergency.usagePercentage ?? 0) < 95 &&
-                        newestEmergencyTags.has(tag.tagNumber);
-                    // Removing the result separator beside native reasoning lets Anthropic
-                    // merge signed assistant turns, so this safety case always keeps the
-                    // pair, with its real arguments.
-                    const { result, mode } = applyNewToolDrop(target, {
-                        inWindow: recent,
-                        keepSkeleton: target?.requiresToolArcSkeleton === true,
+            for (const tag of tagsInEmergencyDropOrder(tags, plan)) {
+                if (tag.status !== "active" || tag.type !== "tool") continue;
+                const target = targets.get(tag.tagNumber);
+                const recent =
+                    (emergency.usagePercentage ?? 0) < 95 && newestEmergencyTags.has(tag.tagNumber);
+                // Keep the tool call and its placeholder result beside native reasoning:
+                // removing the result can merge separately signed assistant turns.
+                // The retained call keeps its real arguments.
+                const { result } = applyPersistedToolDrop(db, sessionId, tag.tagNumber, target, {
+                    inWindow: recent,
+                    keepSkeleton: target?.requiresToolArcSkeleton === true,
+                });
+                if (result === "removed" || result === "truncated") {
+                    droppedTools++;
+                    emergencyDroppedTools++;
+                    droppedTokenReductions.push({
+                        tagNumber: tag.tagNumber,
+                        mode: result === "removed" ? "full" : "truncated",
                     });
-                    if (result === "removed" || result === "truncated") {
-                        updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
-                        // Persist the mode applied (including drop() keeping the
-                        // call whose result ends the request) so replays match.
-                        updateTagDropMode(db, sessionId, tag.tagNumber, mode);
-                        droppedTools++;
-                        emergencyDroppedTools++;
-                        droppedTokenReductions.push({
-                            tagNumber: tag.tagNumber,
-                            mode: result === "removed" ? "full" : "truncated",
-                        });
-                        emergencyReclaimedTokens += estimateEmergencyDropReclaimTokens(
-                            measuredByTag.get(tag.tagNumber) ?? tag,
-                        );
-                    }
+                    emergencyReclaimedTokens += estimateEmergencyDropReclaimTokens(
+                        measuredByTag.get(tag.tagNumber) ?? tag,
+                    );
                 }
-            }).immediate();
+            }
             sessionLog(sessionId, `emergency tiered drop: ${plan.reason}`);
         } else {
             sessionLog(sessionId, `emergency tiered drop skipped: ${plan.reason}`);
@@ -328,36 +352,32 @@ export function applyHeuristicCleanup(
             group.push(tag);
             fingerprintGroups.set(fingerprint, group);
         }
-
-        // For each group with duplicates, drop all but the newest
-        db.transaction(() => {
-            for (const [, group] of fingerprintGroups) {
-                if (group.length <= 1) continue;
-                group.sort((a, b) => a.tagNumber - b.tagNumber);
-                // Keep the newest (last), drop the rest
-                for (let i = 0; i < group.length - 1; i++) {
-                    const tag = group[i];
-                    if (config.protectedTagNumbers.has(tag.tagNumber)) continue;
-                    const target = targets.get(tag.tagNumber);
-                    if (protectedTools.has(tag.tagNumber)) continue;
-                    if (target?.canDrop?.() === false) continue;
-                    // Deduplication remains a full drop; only the emergency newest-window
-                    // arm preserves skeleton bytes. A call that cannot be removed keeps
-                    // its real arguments.
-                    const { result, mode } = applyNewToolDrop(target, { inWindow: false });
-                    if (result === "incomplete") continue;
-                    updateTagDropMode(db, sessionId, tag.tagNumber, mode);
-                    updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
-                    if (result === "removed" || result === "truncated") {
-                        deduplicatedTools++;
-                        droppedTokenReductions.push({
-                            tagNumber: tag.tagNumber,
-                            mode: result === "removed" ? "full" : "truncated",
-                        });
-                    }
+        for (const [, group] of fingerprintGroups) {
+            if (group.length <= 1) continue;
+            group.sort((a, b) => a.tagNumber - b.tagNumber);
+            // Keep the newest (last), drop the rest
+            for (let i = 0; i < group.length - 1; i++) {
+                const tag = group[i];
+                if (config.protectedTagNumbers.has(tag.tagNumber)) continue;
+                const target = targets.get(tag.tagNumber);
+                if (protectedTools.has(tag.tagNumber)) continue;
+                if (target?.canDrop?.() === false) continue;
+                // Deduplication remains a full drop; only the emergency newest-window
+                // arm preserves skeleton bytes. A call that cannot be removed keeps
+                // its real arguments.
+                const { result } = applyPersistedToolDrop(db, sessionId, tag.tagNumber, target, {
+                    inWindow: false,
+                });
+                if (result === "incomplete") continue;
+                if (result === "removed" || result === "truncated") {
+                    deduplicatedTools++;
+                    droppedTokenReductions.push({
+                        tagNumber: tag.tagNumber,
+                        mode: result === "removed" ? "full" : "truncated",
+                    });
                 }
             }
-        }).immediate();
+        }
     }
 
     if (droppedTools > 0 || deduplicatedTools > 0 || droppedInjections > 0) {

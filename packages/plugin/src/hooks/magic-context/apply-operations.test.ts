@@ -6,15 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
     closeDatabase,
+    getPendingOps,
     getTagById,
     insertTag,
     openDatabase,
     queuePendingOp,
 } from "../../features/magic-context/storage";
 import { createTagger } from "../../features/magic-context/tagger";
+import { getSqliteDatabasePath, withSqliteTransformPass } from "../../shared/sqlite";
+import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { applyPendingOperations } from "./apply-operations";
-import { type MessageLike, tagMessages } from "./tag-messages";
+import { type MessageLike, type TagTarget, tagMessages } from "./tag-messages";
 
 const tempDirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
@@ -179,5 +183,126 @@ describe("applyPendingOperations with protection window set form", () => {
         expect(getTagById(db!, SES, 1)?.status).toBe("dropped");
         // Non-tool (message) tag 2 never targeted by synthetic automatic reclaim
         expect(getTagById(db!, SES, 2)?.status).toBe("active");
+    });
+});
+
+describe("pending tool drop persistence", () => {
+    it("rolls back the whole drop batch before any wire mutation on a write failure", () => {
+        useTempDataHome("apply-write-failure-");
+        const db = openDatabase()!;
+        const applied: number[] = [];
+        const targets = new Map();
+        for (let n = 1; n <= 3; n++) {
+            insertTag(db, SES, `call-${n}`, "tool", 4000, n);
+            queuePendingOp(db, SES, n, "drop");
+            targets.set(n, {
+                canDrop: () => true,
+                cannotRemove: () => true,
+                skeletonReal: () => {
+                    expect(getTagById(db, SES, n)?.status).toBe("dropped");
+                    applied.push(n);
+                    return "truncated" as const;
+                },
+                setContent: () => false,
+            });
+        }
+        db.exec(`CREATE TEMP TRIGGER abort_second_drop BEFORE UPDATE OF status ON tags
+            WHEN NEW.tag_number = 2 AND NEW.status = 'dropped'
+            BEGIN SELECT RAISE(ABORT, 'abort second drop'); END`);
+        expect(() => applyPendingOperations(SES, db, targets, new Set())).toThrow(
+            "abort second drop",
+        );
+        expect(applied).toEqual([]);
+        expect([1, 2, 3].map((n) => getTagById(db, SES, n)?.status)).toEqual([
+            "active",
+            "active",
+            "active",
+        ]);
+        expect([1, 2, 3].map((n) => getTagById(db, SES, n)?.dropMode)).toEqual([
+            "full",
+            "full",
+            "full",
+        ]);
+        expect(db.prepare("SELECT tag_id FROM pending_ops ORDER BY tag_id").all()).toEqual([
+            { tag_id: 1 },
+            { tag_id: 2 },
+            { tag_id: 3 },
+        ]);
+    });
+});
+
+describe("pending drop writer admission", () => {
+    it("gives flush writer admission the foreground wait budget before draining queued drops", async () => {
+        useTempDataHome("apply-writer-lock-");
+        const admission = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+        );
+        try {
+            const db = openDatabase()!;
+            for (let tag = 1; tag <= 2; tag++) {
+                insertTag(db, SES, `call-${tag}`, "tool", 4_000, tag);
+                queuePendingOp(db, SES, tag, "drop");
+            }
+            const applied: number[] = [];
+            const targets = new Map<number, TagTarget>([
+                [
+                    1,
+                    {
+                        canDrop: () => true,
+                        inputStringBytes: () => 10_000,
+                        drop: () => {
+                            applied.push(1);
+                            return "removed";
+                        },
+                    },
+                ],
+                [
+                    2,
+                    {
+                        canDrop: () => true,
+                        inputStringBytes: () => 10_000,
+                        drop: () => {
+                            applied.push(2);
+                            return "removed";
+                        },
+                    },
+                ],
+            ]);
+            const databasePath = getSqliteDatabasePath(db);
+            if (!databasePath)
+                throw new Error("Flush writer admission requires a file-backed database");
+            admission.timeouts.length = 0;
+            admission.errors.length = 0;
+            const locker = await startGatedSqliteWriteLocker(databasePath);
+            try {
+                const flush = () =>
+                    withSqliteTransformPass(() =>
+                        applyPendingOperations(SES, db, targets, new Set()),
+                    );
+                // Observe the timeout the synchronous BEGIN would give SQLite, then make
+                // SQLite return BUSY immediately instead of racing a real lock release.
+                expect(flush).toThrow("SQLite writer acquisition remained busy");
+                expect(admission.timeouts).toEqual([2000]);
+                expect(admission.errors).toMatchObject([{ code: "SQLITE_BUSY" }]);
+                expect(applied).toEqual([]);
+                expect(getPendingOps(db, SES)).toHaveLength(2);
+
+                locker.release();
+                expect(await locker.exited).toBe(0);
+                expect(flush()).toBe(true);
+                expect(applied).toEqual([1, 2]);
+                expect([1, 2].map((tag) => getTagById(db, SES, tag)?.status)).toEqual([
+                    "dropped",
+                    "dropped",
+                ]);
+                expect(getPendingOps(db, SES)).toHaveLength(0);
+            } finally {
+                locker.release();
+                await locker.exited;
+            }
+        } finally {
+            closeDatabase();
+            admission.restore();
+        }
     });
 });

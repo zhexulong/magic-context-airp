@@ -3,11 +3,21 @@ import { getMeasuredToolDefinitionTokens } from "../../features/magic-context/to
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { providerResponseFailed } from "../../shared/provider-response-completion";
 import type { LkgSlot } from "./lkg-slot";
+import {
+    acknowledgeSystemPromptDelivery,
+    clearSystemPromptDelivery,
+} from "./system-prompt-delivery";
 import type { MessageLike } from "./transform-operations";
 
 export type LkgRequestIdentity =
     | { kind: "v1"; responseId: string; modelKey: string }
-    | { kind: "v2"; previousResponseId: string | undefined; startedAt: number; modelKey: string };
+    | {
+          kind: "v2";
+          previousResponseId: string | undefined;
+          startedAt: number;
+          modelKey: string;
+          responseAfterSequence?: number;
+      };
 
 const requests = new BoundedSessionMap<LkgRequestIdentity>(1000);
 const claimedRequests = new WeakSet<LkgRequestIdentity>();
@@ -46,7 +56,12 @@ function identity(slot: LkgSlot): string {
         .digest("hex");
 }
 
-function envelope(modelKey: string, systemPromptTokens: number, agentName?: string): string {
+function envelope(
+    modelKey: string,
+    systemPromptTokens: number,
+    agentName: string | undefined,
+    sessionId: string,
+): string {
     const slash = modelKey.indexOf("/");
     return JSON.stringify([
         modelKey,
@@ -56,6 +71,7 @@ function envelope(modelKey: string, systemPromptTokens: number, agentName?: stri
             modelKey.slice(0, slash),
             modelKey.slice(slash + 1),
             agentName,
+            sessionId,
         ),
     ]);
 }
@@ -68,8 +84,15 @@ export function beginV2LkgRequest(
     sessionId: string,
     modelKey: string,
     previousResponseId?: string,
+    responseAfterSequence?: number,
 ): void {
-    requests.set(sessionId, { kind: "v2", previousResponseId, startedAt: Date.now(), modelKey });
+    requests.set(sessionId, {
+        kind: "v2",
+        previousResponseId,
+        startedAt: Date.now(),
+        modelKey,
+        responseAfterSequence,
+    });
 }
 
 /** Take the request identity when the request is prepared, not when its saved
@@ -83,9 +106,14 @@ export function claimLkgRequestIdentity(sessionId: string): LkgRequestIdentity |
     return request;
 }
 
+export function currentLkgRequestIdentity(sessionId: string): LkgRequestIdentity | undefined {
+    return requests.get(sessionId);
+}
+
 export function noteCapturedLkgRequest(args: {
     sessionId: string;
     slot: LkgSlot;
+    prefixCount?: number;
     request?: LkgRequestIdentity;
     systemPromptTokens: number;
     agentName?: string;
@@ -98,8 +126,13 @@ export function noteCapturedLkgRequest(args: {
     captures.set(args.sessionId, {
         request,
         slot: identity(args.slot),
-        prefixCount: (JSON.parse(args.slot.jsonPrefix) as unknown[]).length,
-        envelope: envelope(request.modelKey, args.systemPromptTokens, args.agentName),
+        prefixCount: args.prefixCount ?? (JSON.parse(args.slot.jsonPrefix) as unknown[]).length,
+        envelope: envelope(
+            request.modelKey,
+            args.systemPromptTokens,
+            args.agentName,
+            args.sessionId,
+        ),
     });
 }
 
@@ -134,6 +167,7 @@ export function noteLkgProviderResponse(args: {
         });
         return;
     }
+    acknowledgeSystemPromptDelivery({ ...args, request: requests.get(args.sessionId) });
     const capture = captures.get(args.sessionId);
     if (
         !capture ||
@@ -173,7 +207,8 @@ export function measuredLkgPrefix(args: {
         !args.slot ||
         capture.slot !== identity(args.slot) ||
         capture.request.modelKey !== args.modelKey ||
-        capture.envelope !== envelope(args.modelKey, args.systemPromptTokens, args.agentName)
+        capture.envelope !==
+            envelope(args.modelKey, args.systemPromptTokens, args.agentName, args.sessionId)
     )
         return;
     const appendedMessages = args.messages.slice(capture.prefixCount);
@@ -191,6 +226,7 @@ export function measuredLkgPrefix(args: {
 export function clearLkgMeasuredRequest(sessionId: string): void {
     requests.delete(sessionId);
     captures.delete(sessionId);
+    clearSystemPromptDelivery(sessionId);
 }
 
 /** A pass that rebuilds the cached prefix discards the previously saved request

@@ -20,6 +20,7 @@ import {
 import * as formattingModule from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { PI_CTX_REDUCE_KEEP } from "./heuristic-cleanup-pi";
 import {
+	__test,
 	assertPiTailHygieneContentUnchanged,
 	clearPiTailHygieneContentMemo,
 	effectivePiTailHygiene,
@@ -99,6 +100,20 @@ function toolArc(
 	};
 }
 
+/** Reclaimable mass: prose leaves U (#954), so U fixtures use tool output. */
+function toolMass(
+	ownerId: string,
+	output: string,
+	tagNumber: number,
+): { messages: object[]; ids: string[]; tag: TagEntry } {
+	const arc = toolArc(ownerId, `call-${ownerId}`, "read", {}, output);
+	return {
+		messages: arc.messages,
+		ids: [ownerId, `${ownerId}-result`],
+		tag: { ...arc.tag, tagNumber },
+	};
+}
+
 function measuredBand(u: number, t: number): string {
 	const baseline = {
 		baselineU: u,
@@ -117,6 +132,164 @@ function measuredBand(u: number, t: number): string {
 	});
 	return channel1.fire ? channel1.level : "quiet";
 }
+
+describe("Pi tail hygiene work cutoff", () => {
+	function attributionFixture() {
+		const tools = Array.from({ length: 300 }, (_, index) =>
+			toolMass(`owner-${index}`, `output ${index}`, index + 1),
+		);
+		const messages = tools.flatMap((tool) => tool.messages);
+		const active = tools.map((tool) => tool.tag);
+		const dropped = active.map(
+			(row): TagEntry => ({ ...row, status: "dropped" }),
+		);
+		return {
+			input: {
+				messages,
+				stableId: withStableIds(
+					messages,
+					tools.flatMap((tool) => tool.ids),
+				),
+				protectedTagNumbers: new Set<number>(),
+			},
+			active,
+			dropped,
+		};
+	}
+
+	it("abandoning attribution updates cannot leave a partially updated cache entry", () => {
+		const { input, active, dropped } = attributionFixture();
+		const measure = (
+			tags: readonly TagEntry[],
+			tagCacheKey: object,
+			assertWork?: () => void,
+		) => measurePiTailHygiene({ ...input, tags, tagCacheKey, assertWork });
+		const cold = measure(active, {});
+		expect(cold.u).toBeGreaterThan(0);
+		// Warm both projections so counting checkpoints and the trials take the
+		// same route into the attribution delta.
+		measure(dropped, {});
+		let checkpoints = 0;
+		const completeKey = {};
+		measure(active, completeKey);
+		measure(dropped, completeKey, () => {
+			checkpoints++;
+		});
+		expect(checkpoints).toBeGreaterThan(10);
+
+		const abandoned = new Error("work budget exhausted");
+		// Sweep the interruptions so the fixture does not depend on which visit in
+		// the walk happens to hit the polling interval during an in-place update.
+		for (let stop = 1; stop <= checkpoints; stop++) {
+			const key = {};
+			measure(active, key);
+			let checks = 0;
+			expect(() => {
+				measure(dropped, key, () => {
+					if (++checks === stop) throw abandoned;
+				});
+			}).toThrow(abandoned);
+			const replay = measure(active, key);
+			expect(replay.u).toBe(cold.u);
+			expect(
+				replay.parts.every(
+					(part, index) => part.tagStatus === cold.parts[index]?.tagStatus,
+				),
+			).toBe(true);
+		}
+	});
+
+	it("a fast pass after successful attribution updates still hits the cache", () => {
+		const { input, active, dropped } = attributionFixture();
+		let reads = 0;
+		const watch = (row: TagEntry) =>
+			new Proxy(row, {
+				get(target, property, receiver) {
+					if (property === "tagNumber") reads++;
+					return Reflect.get(target, property, receiver);
+				},
+			});
+		const key = {};
+		const tags = dropped.map(watch);
+		const assertWork = () => {};
+		measurePiTailHygiene({
+			...input,
+			tags: active.map(watch),
+			tagCacheKey: key,
+			assertWork,
+		});
+		measurePiTailHygiene({ ...input, tags, tagCacheKey: key, assertWork });
+		reads = 0;
+		const warm = measurePiTailHygiene({
+			...input,
+			tags,
+			tagCacheKey: key,
+			assertWork,
+		});
+		const warmReads = reads;
+		reads = 0;
+		const cold = measurePiTailHygiene({
+			...input,
+			tags,
+			tagCacheKey: {},
+			assertWork,
+		});
+		expect(warmReads).toBeLessThan(reads);
+		expect(warm).toEqual(cold);
+	});
+
+	for (const phase of [
+		"scale measured parts",
+		"count the appended delta",
+	] as const) {
+		it(`can abandon refresh while it must ${phase}`, () => {
+			const input = {
+				messages: Array.from({ length: 600 }, (_, index) =>
+					textMessage("user", `user ${index}`),
+				),
+				tags: [],
+				protectedTagNumbers: new Set<number>(),
+			};
+			const previous = refreshPiTailHygieneBaseline({
+				...input,
+				messages: input.messages.slice(0, 3),
+				cacheBusting: true,
+			});
+			let expired = false;
+			const abandoned = new Error("work budget exhausted");
+			const assertWork = () => {
+				if (expired) throw abandoned;
+			};
+			// Advance only after the raw walk. Calibration is read just before the
+			// scaling loop; the saved parts are first read just before the delta loop.
+			const refresh =
+				phase === "scale measured parts"
+					? {
+							cacheBusting: true,
+							calibration: {
+								get toolsRatio() {
+									expired = true;
+									return 1;
+								},
+								proseRatio: 1,
+							},
+						}
+					: {
+							cacheBusting: false,
+							previous: {
+								...previous,
+								get baselineParts() {
+									expired = true;
+									return previous.baselineParts;
+								},
+							},
+						};
+			expect(() => {
+				refreshPiTailHygieneBaseline({ ...input, ...refresh, assertWork });
+			}).toThrow(abandoned);
+		});
+	}
+});
 
 describe("Pi rendered-tail hygiene walk", () => {
 	it("calibrates the Fable tool-only hygiene floors and reminder figures", () => {
@@ -342,20 +515,19 @@ describe("Pi rendered-tail hygiene walk", () => {
 	});
 
 	it("enforces MIN_T on measurements from Pi entries", () => {
-		const underMessages = [textMessage("user", "token ".repeat(59_000))];
-		const overMessages = [textMessage("user", "token ".repeat(61_000))];
-		const tags = [tag(1, "tail:p0", "message")];
+		const underArc = toolMass("tail", "token ".repeat(59_000), 1);
+		const overArc = toolMass("tail", "token ".repeat(61_000), 1);
 		const under = measurePiTailHygiene({
-			messages: underMessages,
-			tags,
+			messages: underArc.messages,
+			tags: [underArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds(underMessages, ["tail"]),
+			stableId: withStableIds(underArc.messages, underArc.ids),
 		});
 		const over = measurePiTailHygiene({
-			messages: overMessages,
-			tags,
+			messages: overArc.messages,
+			tags: [overArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds(overMessages, ["tail"]),
+			stableId: withStableIds(overArc.messages, overArc.ids),
 		});
 		expect(under.t).toBeLessThan(60_000);
 		expect(over.t).toBeGreaterThan(60_000);
@@ -386,18 +558,17 @@ describe("Pi rendered-tail hygiene walk", () => {
 
 describe("Pi baseline persistence and defer deltas", () => {
 	it("subtracts queued-drop mass through the defer delta without changing T or the frozen baseline", () => {
+		const queuedArc = toolMass("queued", "mass ".repeat(25_000), 1);
+		const remainingArc = toolMass("remaining", "mass ".repeat(45_000), 2);
 		const messages = [
-			textMessage("user", "mass ".repeat(25_000)),
-			textMessage("user", "mass ".repeat(45_000)),
+			...queuedArc.messages,
+			...remainingArc.messages,
 			textMessage("user", "mass ".repeat(30_000)),
 		];
-		const tags = [
-			tag(1, "queued:p0", "message"),
-			tag(2, "remaining:p0", "message"),
-		];
+		const tags = [queuedArc.tag, remainingArc.tag];
 		const stableId = withStableIds(messages, [
-			"queued",
-			"remaining",
+			...queuedArc.ids,
+			...remainingArc.ids,
 			"untagged",
 		]);
 		const initial = measurePiTailHygiene({
@@ -407,10 +578,10 @@ describe("Pi baseline persistence and defer deltas", () => {
 			stableId,
 		});
 		const queuedMass = measurePiTailHygiene({
-			messages: [messages[0]],
-			tags: [tags[0]],
+			messages: queuedArc.messages,
+			tags: [queuedArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds([messages[0]], ["queued"]),
+			stableId: withStableIds(queuedArc.messages, queuedArc.ids),
 		}).u;
 		const baseline = refreshPiTailHygieneBaseline({
 			messages,
@@ -600,34 +771,31 @@ describe("Pi baseline persistence and defer deltas", () => {
 	});
 
 	it("advances the protection boundary additively without changing generation", () => {
-		const before = [
-			textMessage("user", "old mass ".repeat(2_000)),
-			textMessage("assistant", "recent mass ".repeat(2_000)),
-		];
-		const beforeTags = [
-			tag(1, "old:p0", "message"),
-			tag(2, "recent:p0", "message"),
-		];
+		const oldArc = toolMass("old", "old mass ".repeat(2_000), 1);
+		const recentArc = toolMass("recent", "recent mass ".repeat(2_000), 2);
+		const newestArc = toolMass("newest", "newest mass ".repeat(2_000), 3);
+		const before = [...oldArc.messages, ...recentArc.messages];
+		const beforeIds = [...oldArc.ids, ...recentArc.ids];
+		const beforeTags = [oldArc.tag, recentArc.tag];
 		const baseline = refreshPiTailHygieneBaseline({
 			messages: before,
 			tags: beforeTags,
 			protectedTagNumbers: new Set([1, 2]),
-			stableId: withStableIds(before, ["old", "recent"]),
+			stableId: withStableIds(before, beforeIds),
 			cacheBusting: true,
 		});
 		const oldMass = measurePiTailHygiene({
-			messages: [before[0]],
-			tags: [beforeTags[0]],
+			messages: oldArc.messages,
+			tags: [oldArc.tag],
 			protectedTagNumbers: new Set(),
-			stableId: withStableIds([before[0]], ["old"]),
+			stableId: withStableIds(oldArc.messages, oldArc.ids),
 		}).t;
-		const newest = textMessage("user", "newest mass ".repeat(2_000));
-		const messages = [...before, newest];
+		const messages = [...before, ...newestArc.messages];
 		const defer = refreshPiTailHygieneBaseline({
 			messages,
-			tags: [...beforeTags, tag(3, "newest:p0", "message")],
+			tags: [...beforeTags, newestArc.tag],
 			protectedTagNumbers: new Set([2, 3]),
-			stableId: withStableIds(messages, ["old", "recent", "newest"]),
+			stableId: withStableIds(messages, [...beforeIds, ...newestArc.ids]),
 			cacheBusting: false,
 			previous: baseline,
 		});
@@ -1274,55 +1442,43 @@ describe("Pi image content memoization", () => {
 	});
 });
 
-describe("Pi hygiene walk performance", () => {
-	it("memoized 250k-token rendered tail walks are cheap relative to the cold walk", () => {
-		const messages = [textMessage("user", "token ".repeat(250_000))];
-		const tags = [tag(1, "perf:p0", "message")];
-		const stableId = withStableIds(messages, ["perf"]);
-		const walk = (content: string) => {
-			(messages[0] as { content: string }).content = content;
-			const start = performance.now();
-			measurePiTailHygiene({
-				messages,
-				tags,
-				protectedTagNumbers: new Set(),
-				stableId,
-			});
-			return performance.now() - start;
-		};
-		const medianOf = (samples: number[]) => {
-			const sorted = [...samples].sort((left, right) => left - right);
-			return sorted[Math.floor(sorted.length / 2)] ?? Number.POSITIVE_INFINITY;
-		};
-		// The content memo is keyed on the rendered text, so a walk over unchanged
-		// content must skip tokenization while a walk over fresh content pays it.
-		// A shared CI runner cannot promise an absolute millisecond budget (the
-		// memoized walk read 2.7ms locally and 19ms on a loaded runner), so the
-		// invariant is the ratio between the unmemoized and memoized walks measured
-		// in the same process, which load scales equally. The ratio compares
-		// medians: a p95 over a 2ms memoized walk is one scheduler stall away from
-		// any value (a release gate at load 46 read memoized p95 57ms against
-		// unmemoized 143ms), while the median of 25 samples is not. The absolute
-		// ceiling is kept behind MC_PERF_GATE for machines that opt into wall-clock
-		// budgets.
-		const base = "token ".repeat(250_000);
-		const unmemoized: number[] = [];
-		for (let iteration = 0; iteration < 8; iteration += 1) {
-			unmemoized.push(walk(`${base} fresh-${iteration}`));
-		}
-		walk(base);
-		const memoized: number[] = [];
-		for (let iteration = 0; iteration < 25; iteration += 1)
-			memoized.push(walk(base));
-		const unmemoizedMedian = medianOf(unmemoized);
-		const memoizedMedian = medianOf(memoized);
-		console.log(
-			`pi-tail-hygiene-walk 250k-token unmemoized p50=${unmemoizedMedian.toFixed(3)}ms memoized p50=${memoizedMedian.toFixed(3)}ms`,
-		);
-		expect(memoizedMedian).toBeLessThan(unmemoizedMedian / 5);
-		if (process.env.MC_PERF_GATE === "1")
-			expect(memoizedMedian).toBeLessThan(15);
-	});
+it("reuses the part hash and token count for unchanged 250k-token rendered text", () => {
+	const content = "token ".repeat(250_000);
+	const tags = [tag(1, "long-text:p0", "message")];
+	const walk = () =>
+		measurePiTailHygiene({
+			messages: [{ role: "user", content }],
+			tags,
+			protectedTagNumbers: new Set(),
+			stableId: () => "long-text",
+		});
+
+	clearPiTailHygieneContentMemo();
+	__test.resetContentMemoCounters();
+	try {
+		// A string-content user message makes one text part. Its first lookup
+		// computes one full-content part hash and estimates tokens once.
+		const cold = walk();
+		expect(__test.contentMemoStats()).toMatchObject({
+			hits: 0,
+			misses: 1,
+			tokenizations: 1,
+		});
+
+		// A new message object with equal text still computes the lookup digest,
+		// but reuses both the part hash and the token count from the memo entry.
+		__test.resetContentMemoCounters();
+		const warm = walk();
+		expect(__test.contentMemoStats()).toMatchObject({
+			hits: 1,
+			misses: 0,
+			tokenizations: 0,
+		});
+		expect(warm).toEqual(cold);
+	} finally {
+		clearPiTailHygieneContentMemo();
+		__test.resetContentMemoCounters();
+	}
 });
 it("Pi adopts map edits only on rebuilding and preserves the Channel 2 lease on SOFT+", () => {
 	const db = createTestDb();
@@ -1445,4 +1601,183 @@ it("Pi rotation inside the adopted policy keeps queued mass out of U on SOFT+", 
 	expect(effectivePiTailHygiene(deferred).u).toBe(
 		effectivePiTailHygiene(before).u,
 	);
+});
+
+it("the hygiene projection counts real user turns without a second message walk", () => {
+	const input = {
+		messages: [
+			{ role: "user", content: "synthetic leading history" },
+			{ role: "user", content: "first real prompt" },
+			{ role: "custom", content: "hidden nudge" },
+			{ role: "assistant", content: [{ type: "text", text: "reply" }] },
+			{ role: "user", content: "second real prompt" },
+		],
+		tags: [],
+		protectedTagNumbers: new Set<number>(),
+		syntheticLeadingCount: 1,
+	};
+	expect(measurePiTailHygiene(input).realUserTurnCount).toBe(2);
+	const first = refreshPiTailHygieneBaseline({ ...input, cacheBusting: true });
+	expect(first.realUserTurnCount).toBe(2);
+	const next = refreshPiTailHygieneBaseline({
+		...input,
+		messages: [
+			...input.messages,
+			{ role: "user", content: "third real prompt" },
+		],
+		cacheBusting: false,
+		previous: first,
+	});
+	expect(next.realUserTurnCount).toBe(3);
+});
+
+it("immutable hygiene tag attribution extends appends and rebuilds rewritten, deleted and reowned rows", () => {
+	const key = {};
+	const first = Object.freeze([
+		Object.freeze(tag(1, "user:p0", "message")),
+		Object.freeze(tag(2, "call", "tool", { toolOwnerMessageId: "assistant" })),
+	]);
+	const messages = [
+		{ role: "user", content: "§1§ prompt" },
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }],
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call",
+			content: [{ type: "text", text: "§2§ result" }],
+		},
+	];
+	const compare = (tags: readonly TagEntry[]) => {
+		const input = {
+			messages,
+			tags,
+			protectedTagNumbers: new Set<number>(),
+			stableId: (_message: unknown, index: number) =>
+				["user", "assistant", "result"][index],
+		};
+		expect(measurePiTailHygiene({ ...input, tagCacheKey: key })).toEqual(
+			measurePiTailHygiene(input),
+		);
+	};
+	compare(first);
+	const appended = Object.freeze([
+		...first,
+		Object.freeze(tag(3, "hidden:p0", "message")),
+	]);
+	compare(appended);
+	compare(
+		Object.freeze([
+			first[0] as TagEntry,
+			Object.freeze(
+				tag(2, "call", "tool", {
+					toolOwnerMessageId: "different",
+					status: "dropped",
+				}),
+			),
+			appended[2] as TagEntry,
+		]),
+	);
+	compare(Object.freeze([first[0] as TagEntry]));
+});
+
+describe("Pi tail-hygiene content memo across long histories", () => {
+	// Each body is about 128 Ki characters. Keyed by full content, 300 of them
+	// count as about 75 MiB against the memo's 64 MiB bound.
+	const longHistory = () =>
+		Array.from({ length: 300 }, (_, index) => ({
+			role: index % 2 ? "assistant" : "user",
+			content: [
+				{
+					type: "text",
+					text: `${index}:${"synthetic tool output line\n".repeat(5042)}`,
+				},
+			],
+		}));
+	const walk = (messages: readonly unknown[]) =>
+		measurePiTailHygiene({
+			messages,
+			tags: [],
+			protectedTagNumbers: new Set<number>(),
+			stableId: (_message: unknown, index: number) => `history-${index}`,
+		});
+
+	it("re-walks a history larger than the byte bound without re-measuring it", () => {
+		clearPiTailHygieneContentMemo();
+		const tokenizer = spyOn(
+			formattingModule,
+			"estimateTokens",
+		).mockImplementation((content) => Math.ceil(content.length / 4));
+		try {
+			const first = walk(longHistory());
+			expect(tokenizer).toHaveBeenCalledTimes(300);
+			// The host rebuilds every pass from its own store: same content, new objects.
+			tokenizer.mockClear();
+			__test.resetContentMemoCounters();
+			const second = walk(longHistory());
+			expect(__test.contentMemoStats()).toMatchObject({
+				hits: 300,
+				misses: 0,
+				evictions: 0,
+			});
+			expect(tokenizer).not.toHaveBeenCalled();
+			expect(second.contentSignature).toBe(first.contentSignature);
+			expect(second.t).toBe(first.t);
+		} finally {
+			tokenizer.mockRestore();
+			clearPiTailHygieneContentMemo();
+		}
+	});
+
+	it("re-measures an old message edited in place", () => {
+		clearPiTailHygieneContentMemo();
+		const tokenizer = spyOn(
+			formattingModule,
+			"estimateTokens",
+		).mockImplementation((content) => Math.ceil(content.length / 4));
+		try {
+			const messages = longHistory();
+			const before = walk(messages);
+			// Same length and same object, so only the content can tell them apart.
+			const part = messages[3]?.content[0] as { text: string };
+			const edited = `${part.text.slice(0, -2)}!\n`;
+			part.text = edited;
+			tokenizer.mockClear();
+			__test.resetContentMemoCounters();
+			const after = walk(messages);
+			expect(tokenizer.mock.calls).toEqual([[edited]]);
+			expect(__test.contentMemoStats()).toMatchObject({ hits: 299, misses: 1 });
+			expect(after.contentSignature).not.toBe(before.contentSignature);
+			expect(after.parts[3]?.contentHash).not.toBe(
+				before.parts[3]?.contentHash,
+			);
+		} finally {
+			tokenizer.mockRestore();
+			clearPiTailHygieneContentMemo();
+		}
+	});
+
+	it("keeps unpaired surrogates distinct in digest keys", () => {
+		clearPiTailHygieneContentMemo();
+		const tokenizer = spyOn(
+			formattingModule,
+			"estimateTokens",
+		).mockImplementation((content) => content.charCodeAt(content.length - 1));
+		try {
+			const body = "x".repeat(200);
+			// UTF-8 would encode both lone surrogates as the same replacement bytes.
+			const measured = walk([
+				{ role: "user", content: `${body}\ud800` },
+				{ role: "user", content: `${body}\udbff` },
+			]);
+			expect(measured.parts.map((part) => part.tokens)).toEqual([
+				0xd800, 0xdbff,
+			]);
+			expect(tokenizer).toHaveBeenCalledTimes(2);
+		} finally {
+			tokenizer.mockRestore();
+			clearPiTailHygieneContentMemo();
+		}
+	});
 });

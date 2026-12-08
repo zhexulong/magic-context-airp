@@ -15,7 +15,8 @@
  *   await h.dispose();
  */
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { openTestDb } from "./test-db";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { HostCapabilities, HostHarness } from "./host-harness";
@@ -51,6 +52,10 @@ export interface TestHarnessOptions {
      * prompts without worrying about scripting every one.
      */
     mockDefault?: MockResponse;
+    /** models.dev catalogue copied into the host cache (see SpawnOptions.modelsCatalog). */
+    modelsCatalog?: string;
+    /** Pin the historian to this provider/model, registered on the mock (see SpawnOptions). */
+    historianProviderModel?: { providerID: string; modelID: string };
 }
 
 export interface SdkClient {
@@ -158,6 +163,8 @@ export class TestHarness implements HostHarness {
             omitConfigDirCompaction: options.omitConfigDirCompaction,
             modelContextLimit: options.modelContextLimit,
             historianMockModel: options.historianMockModel,
+            modelsCatalog: options.modelsCatalog,
+            historianProviderModel: options.historianProviderModel,
             prepareContextDatabase: options.prepareContextDatabase ?? expectMagicContext,
             expectedMagicContextState,
         };
@@ -165,7 +172,7 @@ export class TestHarness implements HostHarness {
         try {
             opencode = await spawnOpencode(spawnOpts);
             const sdk = await import("@opencode-ai/sdk");
-            const client = sdk.createOpencodeClient({ baseUrl: opencode.url }) as unknown as SdkClient;
+            const client = sdk.createOpencodeClient({ baseUrl: opencode.url, fetch: opencode.fetch }) as unknown as SdkClient;
             return new TestHarness(mock, opencode, client, expectMagicContext, spawnOpts);
         } catch (error) {
             await Promise.allSettled([opencode?.kill() ?? Promise.resolve(), mock.stop()]);
@@ -192,6 +199,7 @@ export class TestHarness implements HostHarness {
         const sdk = await import("@opencode-ai/sdk");
         this.clientInstance = sdk.createOpencodeClient({
             baseUrl: this.opencodeInstance.url,
+            fetch: this.opencodeInstance.fetch,
         }) as unknown as SdkClient;
     }
 
@@ -218,7 +226,7 @@ export class TestHarness implements HostHarness {
             modelID: "mock-sonnet",
         },
     ): Promise<void> {
-        const response = await fetch(
+        const response = await this.opencodeInstance.fetch(
             `${this.opencode.url}/session/${encodeURIComponent(sessionId)}/summarize`,
             {
                 method: "POST",
@@ -234,7 +242,7 @@ export class TestHarness implements HostHarness {
     }
 
     async removeSession(sessionId: string): Promise<void> {
-        const response = await fetch(
+        const response = await this.opencodeInstance.fetch(
             `${this.opencode.url}/session/${encodeURIComponent(sessionId)}`,
             { method: "DELETE" },
         );
@@ -382,22 +390,26 @@ export class TestHarness implements HostHarness {
         // multi-step assistant turns while still catching genuinely stuck
         // prompts. Individual tests can still pass a smaller timeoutMs.
         const timeoutMs = options.timeoutMs ?? 180_000;
-        const promptPromise = this.client.session.prompt({
-            path: { id: sessionId },
-            body: {
-                model: {
-                    providerID: options.providerID ?? this.spawnOptions.mockProviderID ?? "mock-anthropic",
-                    modelID: options.modelID ?? this.spawnOptions.mockModelID ?? "mock-sonnet",
+        const result = await this.opencode.withPromptDiagnostics(() => {
+            const promptPromise = this.client.session.prompt({
+                path: { id: sessionId },
+                body: {
+                    model: {
+                        providerID: options.providerID ?? this.spawnOptions.mockProviderID ?? "mock-anthropic",
+                        modelID: options.modelID ?? this.spawnOptions.mockModelID ?? "mock-sonnet",
+                    },
+                    parts: [{ type: "text", text }],
+                    ...(options.agent ? { agent: options.agent } : {}),
                 },
-                parts: [{ type: "text", text }],
-                ...(options.agent ? { agent: options.agent } : {}),
-            },
-        });
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const timeout = new Promise<null>((resolve) => {
-            timer = setTimeout(() => resolve(null), timeoutMs);
-        });
-        const result = await Promise.race([promptPromise, timeout]).finally(() => clearTimeout(timer));
+            });
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), timeoutMs);
+            });
+            // Select the SDK result before collecting diagnostics, so the watchdog
+            // cannot replace a transport error while the failure probes run.
+            return Promise.race([promptPromise, timeout]).finally(() => clearTimeout(timer));
+        }, this.mock);
         if (result === null) {
             throw new Error(
                 `sendPrompt did not complete within ${timeoutMs}ms. stderr:\n${this.opencode.stderr().slice(-2000)}`,
@@ -484,7 +496,7 @@ export class TestHarness implements HostHarness {
         if (!existsSync(dbPath)) {
             throw new Error(`context.db not found at ${dbPath} — plugin may not have initialized yet.`);
         }
-        this.contextDbCached = new Database(dbPath, { readonly: true });
+        this.contextDbCached = openTestDb(dbPath, { readonly: true });
         return this.contextDbCached;
     }
 
@@ -558,10 +570,13 @@ export class TestHarness implements HostHarness {
             // The historian is pinned to the host's mock provider, on its own mock
             // model when a test names one and on the host model otherwise.
             const historianModel = this.spawnOptions.historianMockModel;
+            const pinned = this.spawnOptions.historianProviderModel;
             assertHistorianMockRouting(
                 this.contextDb(),
                 "opencode",
-                `${this.spawnOptions.mockProviderID ?? "mock-anthropic"}/${historianModel?.id ?? this.spawnOptions.mockModelID ?? "mock-sonnet"}`,
+                pinned
+                    ? `${pinned.providerID}/${pinned.modelID}`
+                    : `${this.spawnOptions.mockProviderID ?? "mock-anthropic"}/${historianModel?.id ?? this.spawnOptions.mockModelID ?? "mock-sonnet"}`,
             );
         }
     }

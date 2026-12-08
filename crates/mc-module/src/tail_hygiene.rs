@@ -149,63 +149,6 @@ fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
     crate::digest::hex(&Sha256::digest(bytes.as_ref()))
 }
 
-#[cfg(test)]
-pub(crate) fn profile_part_hash_variants(session: &str, projection: &FlatProjection) {
-    let mut samples = std::collections::BTreeMap::<&str, Vec<f64>>::new();
-    for sample in 0..23 {
-        let variants = if sample % 2 == 0 {
-            ["concat_formatter", "stream_formatter", "stream_table"]
-        } else {
-            ["stream_table", "stream_formatter", "concat_formatter"]
-        };
-        for variant in variants {
-            crate::per_pass_profile::begin_pass();
-            profile_start!(perf_operation, "hash_variant");
-            for block in &projection.blocks {
-                // Mirror the production child-clock overhead in every variant.
-                profile_start!(perf_hash, "variant_part");
-                let hash = if variant == "concat_formatter" {
-                    let mut input = String::with_capacity(9 + block.bytes.len());
-                    input.push_str("excluded");
-                    input.push('\0');
-                    input.push_str(&block.bytes);
-                    format!("{:x}", Sha256::digest(input.as_bytes()))
-                } else {
-                    let mut hash = Sha256::new();
-                    hash.update(b"excluded");
-                    hash.update([0]);
-                    hash.update(block.bytes.as_bytes());
-                    let digest = hash.finalize();
-                    if variant == "stream_formatter" {
-                        format!("{digest:x}")
-                    } else {
-                        crate::digest::hex(&digest)
-                    }
-                };
-                std::hint::black_box(hash);
-                profile_end!(perf_hash);
-            }
-            profile_end!(perf_operation);
-            let costs = crate::per_pass_profile::end_pass();
-            if sample >= 3 {
-                samples
-                    .entry(variant)
-                    .or_default()
-                    .push(costs["hash_variant"].thread_cpu_ms);
-            }
-        }
-    }
-    for (variant, mut samples) in samples {
-        samples.sort_by(f64::total_cmp);
-        println!(
-            "COST_MICRO {}",
-            serde_json::json!({"session":session,"finding":"RT-3",
-            "shape":variant,"n":samples.len(),"parts":projection.blocks.len(),
-            "thread_cpu_p50_ms":(samples[9]+samples[10])/2.0})
-        );
-    }
-}
-
 fn strip_channel1_reminder_spans(output: &str) -> &str {
     let mut stripped = output;
     while stripped.ends_with(CHANNEL1_REMINDER_CLOSE) {
@@ -294,12 +237,26 @@ fn part_measurement(
     let content_hash = crate::digest::hex(&hash.finalize());
     profile_end!(perf_hash);
     let active = tag_number.is_some() && !queued_for_drop;
+    // The reminder that asks the agent to call its `ctx_reduce` tool (which
+    // queues tagged parts for removal) names spent tool output and files, and
+    // the tool's guidance tells the agent to keep conversation text, so only
+    // those kinds count as reclaimable.
+    let reclaimable = matches!(
+        kind,
+        TailHygienePartKind::ToolInput
+            | TailHygienePartKind::ToolOutput
+            | TailHygienePartKind::File
+    );
     TailHygienePartMeasurement {
         key,
         content_hash,
         kind,
         tokens,
-        u_tokens: if active && !protected { tokens } else { 0 },
+        u_tokens: if reclaimable && active && !protected {
+            tokens
+        } else {
+            0
+        },
         tag_number,
         tag_status: tag_number.map(|_| "active".to_string()),
         protected,
@@ -1095,12 +1052,12 @@ mod tests {
 
     #[test]
     fn streamed_part_hash_matches_concatenated_reference_for_every_kind() {
-        for (kind, name) in [
-            (TailHygienePartKind::Text, "text"),
-            (TailHygienePartKind::ToolInput, "toolInput"),
-            (TailHygienePartKind::ToolOutput, "toolOutput"),
-            (TailHygienePartKind::File, "file"),
-            (TailHygienePartKind::Excluded, "excluded"),
+        for (kind, name, expected_u) in [
+            (TailHygienePartKind::Text, "text", 0),
+            (TailHygienePartKind::ToolInput, "toolInput", 3),
+            (TailHygienePartKind::ToolOutput, "toolOutput", 3),
+            (TailHygienePartKind::File, "file", 3),
+            (TailHygienePartKind::Excluded, "excluded", 0),
         ] {
             for content in ["", "\0", "\"\\\n\r", "é漢字🙂§17§", "[dropped §1§]"] {
                 let reference = format!("{name}\0{content}");
@@ -1109,7 +1066,7 @@ mod tests {
                     part_measurement("key".into(), kind, content, 3, Some(1), false, false);
                 assert_eq!(actual.content_hash, expected);
                 assert_eq!(actual.tokens, 3);
-                assert_eq!(actual.u_tokens, 3);
+                assert_eq!(actual.u_tokens, expected_u, "{name}");
             }
         }
     }
@@ -1199,6 +1156,20 @@ mod tests {
             vec![CkKind::Text {
                 text: value.to_string(),
             }],
+        )
+    }
+
+    fn file(mid: &str, ordinal: u64, value: &str) -> CkIngressMessage {
+        message(
+            mid,
+            ordinal,
+            "user",
+            vec![CkKind::Media(MediaBlock {
+                kind: MediaKind::File,
+                media_type: "text/plain".to_string(),
+                filename: None,
+                source: Value::String(value.to_string()),
+            })],
         )
     }
 
@@ -1586,7 +1557,7 @@ mod tests {
     #[test]
     fn defer_delta_and_boundary_advance_are_additive() {
         let base = vec![
-            text("old", 1, &"old mass ".repeat(2_000)),
+            file("old", 1, &"old mass ".repeat(2_000)),
             text("recent", 2, "recent"),
         ];
         let tags = vec![tag(1, "old#0"), tag(2, "recent#0")];
@@ -1724,8 +1695,8 @@ mod tests {
     #[test]
     fn queued_drop_mass_uses_a_defer_delta_without_changing_t_or_the_frozen_baseline() {
         let messages = vec![
-            text("queued", 1, &"mass ".repeat(25_000)),
-            text("remaining", 2, &"mass ".repeat(45_000)),
+            file("queued", 1, &"mass ".repeat(25_000)),
+            file("remaining", 2, &"mass ".repeat(45_000)),
             text("untagged", 3, &"mass ".repeat(30_000)),
         ];
         let tags = vec![tag(1, "queued#0"), tag(2, "remaining#0")];
@@ -2304,7 +2275,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_mutant_changes_neither_term_but_tagged_text_mutant_reddens() {
+    fn reasoning_changes_neither_term_and_tagged_prose_only_changes_t() {
         let tags = vec![tag(1, "visible#0")];
         let base = vec![
             text("visible", 1, "kept text"),
@@ -2353,7 +2324,8 @@ mod tests {
             0,
             &HashSet::new(),
         );
-        assert_ne!((text_measured.u, text_measured.t), (measured.u, measured.t));
+        assert_eq!((text_measured.u, measured.u), (0, 0));
+        assert!(text_measured.t > measured.t);
     }
 
     #[test]
@@ -2462,8 +2434,7 @@ mod tests {
             0,
             &HashSet::new(),
         );
-        let tagged_text_tokens = estimated_tokens("before") + estimated_tokens("after");
-        assert_eq!(measured.u, tagged_text_tokens);
-        assert!(measured.t > measured.u);
+        assert_eq!(measured.u, 0);
+        assert!(measured.t > estimated_tokens("before") + estimated_tokens("after"));
     }
 }

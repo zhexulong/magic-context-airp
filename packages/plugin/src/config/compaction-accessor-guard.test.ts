@@ -32,6 +32,9 @@ const ALLOWED_READERS = new Set<string>([
     "packages/cli/src/lib/omp-helpers.ts",
     "packages/cli/src/commands/setup-omp.ts",
     "packages/cli/src/commands/doctor-omp.ts",
+    // The privacy projection recognizes the setting's name in diagnostic text;
+    // it never reads the parsed configuration value.
+    "packages/cli/src/lib/issue-privacy.ts",
 ]);
 
 function sourceFiles(directory: string): string[] {
@@ -69,11 +72,6 @@ describe("compaction.enabled accessor exclusivity (issue #266)", () => {
             }
         }
         expect(offenders).toEqual([]);
-    });
-
-    it("isCompactionEnabled is exported from the accessor module", async () => {
-        const mod = await import("../config/agent-disable");
-        expect(typeof mod.isCompactionEnabled).toBe("function");
     });
 
     it("isCompactionEnabled resolves default-on for absent block and explicit true, off for false", async () => {

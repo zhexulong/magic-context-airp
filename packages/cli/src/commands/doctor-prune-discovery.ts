@@ -6,8 +6,8 @@
  *
  * Inspection already deletes records proven stale (dead PID, a process that
  * started after the record was written, or an image no host can run). This
- * module reports what is left and lets the user remove it explicitly. Empty
- * project directories are pruned only here, never during storage opens.
+ * module reports what is left and lets the user remove it explicitly. RPC
+ * startup and shutdown also prune empty project directories; storage opens do not.
  */
 import {
     inspectRpcServerDiscovery,
@@ -19,6 +19,8 @@ import {
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import { inspectWindowsProcessesSync } from "@magic-context/core/shared/rpc-utils";
 
+import { helpHint } from "../lib/cli-help";
+import { commandTokens, findOption } from "../lib/cli-options";
 import { confirm } from "../lib/prompts";
 
 export const PRUNE_DISCOVERY_COMMAND = "magic-context doctor --prune-discovery";
@@ -132,12 +134,15 @@ export async function runPruneDiscoveryCli(
     args: string[],
     overrides: Partial<PruneDiscoveryDeps> = {},
 ): Promise<number> {
-    for (const arg of args) {
-        if (!["--prune-discovery", "--yes", "-y"].includes(arg)) {
-            throw new Error(`Unknown doctor --prune-discovery option: ${arg}`);
+    const options = commandTokens("doctor --prune-discovery", args);
+    for (const token of options) {
+        if (token.kind !== "option" || token.name === "--help" || token.name === "-h") {
+            throw new Error(
+                `Unknown doctor --prune-discovery option: ${token.raw}\n${helpHint("doctor --prune-discovery")}`,
+            );
         }
     }
-    const yes = args.includes("--yes") || args.includes("-y");
+    const yes = Boolean(findOption(options, "--yes") ?? findOption(options, "-y"));
     const deps: PruneDiscoveryDeps = {
         storageDir: getMagicContextStorageDir(),
         inspect: inspectDiscoveryRecords,

@@ -9,7 +9,7 @@
 
 import { createE2ETempDir, cleanupE2ETempDir } from "../temp-dir";
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
     existsSync,
     mkdirSync,
@@ -19,11 +19,16 @@ import {
     statSync,
     writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
+import { HostExitedError, observeHostExit } from "../host-exit";
+import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
+import type { MockProvider } from "../mock-provider/server";
 import { assertMockEndpoint, assertMockProviders, pinMockAgents } from "../mock-routing";
+import { withOpenCode1PromptDiagnostics } from "../opencode2-runner/opencode1-prompt-diagnostics";
 import {
     buildHermeticBinaries,
     detectRustModePrereqs,
@@ -76,6 +81,8 @@ export interface SpawnedOpencode {
     kill: (options?: { root?: "keep" | "remove" }) => Promise<void>;
     stdout: () => string;
     stderr: () => string;
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+    withPromptDiagnostics: <T>(prompt: () => Promise<T>, mock: MockProvider) => Promise<T>;
     /** The hermetic Rust stack is provisioned only when MC_E2E_MODE is set to "rust"; this property exposes it when available. */
     rustStack?: HermeticSubcStack;
 }
@@ -155,6 +162,17 @@ export interface SpawnOptions {
      * per-suite file). Merged last, overriding inherited values.
      */
     extraEnv?: Record<string, string>;
+    /**
+     * models.dev catalogue copied into the host cache before boot. Hosts never fetch
+     * the live catalogue, so a test that needs models.dev metadata seeds it here.
+     */
+    modelsCatalog?: string;
+    /**
+     * Register this provider/model on the mock (Anthropic wire) next to the session
+     * model and pin the historian to it, so the historian can use a real provider id
+     * while the session keeps the default mock model.
+     */
+    historianProviderModel?: { providerID: string; modelID: string };
 }
 
 /**
@@ -345,6 +363,14 @@ export function writeConfigs(
         compaction: { auto: false, prune: false },
         provider: {
             [mockProviderID]: providerConfig(mockProviderAPI, mockModelID, true),
+            ...(opts.historianProviderModel
+                ? {
+                      [opts.historianProviderModel.providerID]: providerConfig(
+                          "@ai-sdk/anthropic",
+                          opts.historianProviderModel.modelID,
+                      ),
+                  }
+                : {}),
             ...(mockProviderAPI === "@ai-sdk/openai"
                 ? {
                       "mock-anthropic-setup": providerConfig(
@@ -385,7 +411,13 @@ export function writeConfigs(
             opts.magicContextConfig,
             `${mockProviderID}/${mockModelID}`,
             "opencode",
-            historianModel ? { historian: `${mockProviderID}/${historianModel.id}` } : {},
+            opts.historianProviderModel
+                ? {
+                      historian: `${opts.historianProviderModel.providerID}/${opts.historianProviderModel.modelID}`,
+                  }
+                : historianModel
+                  ? { historian: `${mockProviderID}/${historianModel.id}` }
+                  : {},
         ),
     };
     if (opts.userSubcConnectionFile) {
@@ -456,6 +488,74 @@ export interface ReadinessOptions {
     pluginLogStartOffset?: number;
     mockProviderID?: string;
     mockModelID?: string;
+    host?: ReadinessHost;
+}
+
+interface ReadinessHost {
+    child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">;
+    stdout: () => string;
+    stderr: () => string;
+    failure?: ReturnType<typeof observeHostExit>["failure"];
+}
+
+export function configureOfflineOpenCode1Boot(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    // The local plugin resolves its dependencies from this checkout. OpenCode
+    // still waits for its own plugin dependency install on the first instance
+    // request, so don't let registry retries hold up readiness.
+    for (const key of Object.keys(env)) {
+        if (key.toLowerCase() === "npm_config_offline") delete env[key];
+    }
+    env.npm_config_offline = "true";
+    // Mock provider metadata is in the host config (and some suites seed a catalogue).
+    env.OPENCODE_DISABLE_MODELS_FETCH = "1";
+    return env;
+}
+
+function readinessErrorKind(error: unknown): string {
+    const { name, code, cause } = (error ?? {}) as {
+        name?: string; code?: string; cause?: NodeJS.ErrnoException;
+    };
+    switch (cause?.code ?? code) {
+        case "ECONNREFUSED": return "refused";
+        case "ECONNRESET": return "reset";
+        case "ETIMEDOUT": return "timed out";
+    }
+    return name === "TimeoutError" ? "timed out" : "other";
+}
+
+function probeReadinessPort(url: URL): Promise<string> {
+    return new Promise((resolve) => {
+        const socket = createConnection({ host: url.hostname, port: Number(url.port || 80) });
+        const finish = (result: string) => {
+            clearTimeout(timer);
+            socket.destroy();
+            resolve(result);
+        };
+        const timer = setTimeout(() => finish("timed out"), 500);
+        socket.once("connect", () => finish("accepts connections"));
+        socket.once("error", (error: NodeJS.ErrnoException) => finish(error.code ?? error.message));
+    });
+}
+
+export async function startupDiagnostics(host?: ReadinessHost, url?: URL): Promise<string> {
+    const child = host?.child;
+    const pid = child?.pid ?? "none";
+    const exitCode = child?.exitCode ?? null;
+    const signalCode = child?.signalCode ?? null;
+    const processState = child
+        ? !child.pid ? "not spawned" : exitCode !== null || signalCode !== null ? "exited" : "alive"
+        : "not observed";
+    const portState = url ? await probeReadinessPort(url) : "no port reported";
+    const tail = (output: string) => output.slice(-8_000).trimEnd().split("\n").slice(-20).join("\n") || "(empty)";
+    return [
+        `  process=${processState} pid=${pid} exitCode=${exitCode} signalCode=${signalCode}`,
+        `  portProbe=${portState}`,
+        ...(host ? [`  stdout tail:\n${tail(host.stdout())}`, `  stderr tail:\n${tail(host.stderr())}`] : []),
+    ].join("\n");
+}
+
+function childExited(child: ReadinessHost["child"]): boolean {
+    return child.exitCode !== null || child.signalCode !== null;
 }
 
 const CONFLICT_DISABLE_VERDICT = "[magic-context] disabled due to conflicts:";
@@ -517,31 +617,45 @@ export async function waitForReady(
     }
 
     const attempts = { session: 0, magicContext: 0, provider: 0 };
+    const readinessErrors: Record<string, number> = {};
     let lastReadinessError: unknown = null;
+    const child = options.host?.child;
+    const exited = () => child !== undefined && childExited(child);
     const fetchJson = async (readinessUrl: URL, label: string): Promise<unknown> => {
-        const res = await fetch(readinessUrl, {
-            method: "GET",
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (!res.ok) throw new Error(`${label} readiness returned HTTP ${res.status}`);
-        return res.json().catch(() => null);
+        const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+        try {
+            const res = await fetch(readinessUrl, { method: "GET", signal });
+            if (!res.ok) throw new Error(`${label} readiness returned HTTP ${res.status}`);
+            return await res.json();
+        } catch (error) {
+            if (signal.aborted) throw signal.reason;
+            if (error instanceof SyntaxError) return null;
+            throw error;
+        }
     };
     const waitForStage = async (
         stage: keyof typeof attempts,
         probe: () => Promise<void> | void,
     ): Promise<void> => {
-        while (Date.now() < deadline) {
+        while (!exited() && Date.now() < deadline) {
             attempts[stage] += 1;
             try {
                 await probe();
-                return;
+                if (!exited()) return;
             } catch (error) {
                 lastReadinessError = error;
+                const kind = readinessErrorKind(error);
+                readinessErrors[kind] = (readinessErrors[kind] ?? 0) + 1;
             }
+            if (exited()) break;
             await Bun.sleep(200);
         }
-        throw new Error(
-            `opencode serve did not become ready in ${timeoutMs}ms.\n` +
+        const hostEnded = exited();
+        const reason = hostEnded
+            ? "opencode serve exited before becoming ready."
+            : `opencode serve did not become ready in ${timeoutMs}ms.`;
+        const error = new Error(
+            `${reason}\n` +
                 `  expectedMagicContextState=${expectedMagicContextState}\n` +
                 `  failedStage=${stage}\n` +
                 `  sessionUrl=${sessionUrl.toString()}\n` +
@@ -549,8 +663,11 @@ export async function waitForReady(
                 `  providersUrl=${providersUrl.toString()}\n` +
                 `  pluginLogPath=${options.pluginLogPath ?? "unused"}\n` +
                 `  attempts=${JSON.stringify(attempts)}\n` +
-                `  readinessLastErr=${String(lastReadinessError)}`,
+                `  readinessLastErr=${String(lastReadinessError)}\n` +
+                `  readinessErrors=${JSON.stringify(readinessErrors)}\n` +
+                await startupDiagnostics(options.host, sessionUrl),
         );
+        throw (hostEnded && await options.host?.failure?.(error)) || error;
     };
 
     await waitForStage("session", async () => {
@@ -672,6 +789,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
 
         if (resolvedOpts.prepareContextDatabase !== false) prepareContextDatabase(env.dataDir);
         writeConfigs(env, resolvedOpts.mockProviderURL, resolvedOpts);
+        if (resolvedOpts.modelsCatalog) seedModelsCatalog(env.cacheDir, resolvedOpts.modelsCatalog);
 
         // Explicitly strip any inherited OPENCODE_SERVER_PASSWORD from the parent shell —
         // our tests run unsecured on a random localhost port, and inherited auth would
@@ -726,6 +844,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         for (const [key, value] of Object.entries(resolvedOpts.extraEnv ?? {})) {
             childEnv[key] = value;
         }
+        childEnv.MAGIC_CONTEXT_LOG_SYNC = "1";
         childEnv.TMPDIR = hostExtractCache();
         const pluginLogPath =
             childEnv.MAGIC_CONTEXT_LOG_PATH?.trim() ||
@@ -747,6 +866,12 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         // loopback bind so a leaked process never listens on external interfaces.
         // Clients always connect to `127.0.0.1:${port}` either way.
         const listenHost = process.env.CI ? "0.0.0.0" : "127.0.0.1";
+        const probe = spawnSync("opencode", ["--version"], {
+            cwd: env.workdir,
+            env: configureOfflineOpenCode1Boot(childEnv),
+            encoding: "utf8",
+        });
+        const version = probe.stdout?.trim().split("\n").at(-1) || "(unknown version)";
         // `detached: true` gives the child its own process group so kill()/reapers
         // can signal the entire tree (serve + anything it forks) as one unit.
         const child: ChildProcess = spawn(
@@ -754,13 +879,13 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             ["serve", "--port", String(port), "--hostname", listenHost],
             {
                 cwd: env.workdir,
-                env: childEnv,
+                env: configureOfflineOpenCode1Boot(childEnv),
                 stdio: ["ignore", "pipe", "pipe"],
                 detached: true,
                 windowsHide: true,
             },
         );
-        const exited = new Promise<void>((resolveExit) => child.once("close", resolveExit));
+        const exit = observeHostExit(child, "OpenCode 1", version);
         if (child.pid) {
             liveChildGroups.add(child.pid);
             child.once("exit", () => {
@@ -769,16 +894,16 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         }
 
         let stdoutBuf = "";
-        let stderrBuf = "";
-        child.once("error", (error) => { stderrBuf += String(error); });
+        let spawnError: Error | undefined;
+        child.once("error", (error) => {
+            spawnError = error;
+        });
         child.stdout?.on("data", (chunk: Buffer) => {
             stdoutBuf += chunk.toString();
         });
-        child.stderr?.on("data", (chunk: Buffer) => {
-            stderrBuf += chunk.toString();
-        });
-
+        const host = { child, stdout: () => stdoutBuf, stderr: () => spawnError ? String(spawnError) : exit.stderr(), failure: exit.failure };
         let url = "";
+        let ready = false;
         try {
             if (port === 0) {
                 const portDeadline = Date.now() + 30_000;
@@ -788,13 +913,14 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                         port = Number(match[1]);
                         break;
                     }
-                    if (child.exitCode !== null || child.signalCode !== null) {
-                        throw new Error(`opencode serve exited before reporting its bound port`);
+                    if (spawnError || childExited(child)) {
+                        const error = new Error(`opencode serve exited before reporting its bound port\n${await startupDiagnostics(host)}`);
+                        throw (await exit.failure(error)) ?? error;
                     }
                     await Bun.sleep(20);
                 }
                 if (port === 0) {
-                    throw new Error(`opencode serve did not report its bound port within 30000ms`);
+                    throw new Error(`opencode serve did not report its bound port within 30000ms\n${await startupDiagnostics(host)}`);
                 }
             }
             url = `http://127.0.0.1:${port}`;
@@ -804,8 +930,10 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 pluginLogStartOffset,
                 mockProviderID: resolvedOpts.mockProviderID,
                 mockModelID: resolvedOpts.mockModelID,
+                host,
             });
-            const providers = await fetch(`${url}/config/providers`).then((response) => response.json());
+            ready = true;
+            const providers = await exit.fetch(`${url}/config/providers`).then((response) => response.json());
             assertMockProviders(providers, resolvedOpts.mockProviderURL);
             if (process.env.MC_E2E_TRACE_PROVIDER === "1") {
                 const endpoints = (providers as { providers: Array<{ id: string; options?: { baseURL?: string } }> }).providers
@@ -813,13 +941,17 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 console.error(`[mock-effective-providers] ${JSON.stringify({ url, endpoints })}`);
             }
         } catch (err) {
-            // Surface captured output on boot failure to help debugging.
-            if (child.pid) killGroup(child.pid, "SIGKILL");
-            await exited;
+            const diagnostics = ready ? await startupDiagnostics(host, new URL(url)) : undefined;
+            if (child.pid && !childExited(child)) {
+                exit.beginTeardown();
+                exit.markSignalled();
+                killGroup(child.pid, "SIGKILL");
+            }
+            await exit.closed;
             await resources?.stack.stop();
-            throw new Error(
-                `opencode serve failed to start.\n--- stdout ---\n${stdoutBuf}\n--- stderr ---\n${stderrBuf}\n\n${String(err)}`,
-            );
+            if (err instanceof HostExitedError) throw err;
+            if (diagnostics) throw new Error(`opencode serve failed its provider safety check.\n${diagnostics}`, { cause: err });
+            throw err;
         }
 
         let rustStackStopped = false;
@@ -835,11 +967,19 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             pid: child.pid!,
             env,
             stdout: () => stdoutBuf,
-            stderr: () => stderrBuf,
+            stderr: exit.stderr,
+            fetch: exit.fetch,
+            withPromptDiagnostics: (prompt, mock) => withOpenCode1PromptDiagnostics(prompt, {
+                child, url, stdout: () => stdoutBuf, stderr: exit.stderr,
+                hostLogDirectory: join(env.dataDir, "opencode", "log"),
+                pluginLogPath,
+            }, mock),
             rustStack: resources?.stack,
             kill: async (options?: { root?: "keep" | "remove" }) => {
                 try {
                     if (child.exitCode === null && child.signalCode === null && child.pid) {
+                        exit.beginTeardown();
+                        exit.markSignalled();
                         killGroup(child.pid, "SIGTERM");
                         await new Promise<void>((resolveKill) => {
                             const timer = setTimeout(() => {
@@ -851,6 +991,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                             });
                         });
                     }
+                    await exit.closed;
                 } finally {
                     if (child.pid) liveChildGroups.delete(child.pid);
                     try { await stopProvisionedRustStack(); } finally {

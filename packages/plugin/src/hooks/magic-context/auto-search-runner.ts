@@ -19,6 +19,7 @@
  *     message is a fresh turn anyway, no provider cache to preserve yet.
  */
 
+import { getLastCompartmentEndMessage } from "../../features/magic-context/compartment-storage";
 import {
     embedTextForProject,
     getProjectEmbeddingSnapshot,
@@ -31,21 +32,27 @@ import {
     type AutoSearchHintNoHintReason,
     getAutoSearchHintDecisions,
 } from "../../features/magic-context/storage-meta-persisted";
-import { log, sessionLog } from "../../shared/logger";
+import {
+    clearUnpublishedAutoSearchNoHints,
+    getUnpublishedAutoSearchNoHint,
+} from "../../shared/auto-search-lifecycle";
 import type { Database } from "../../shared/sqlite";
 import {
-    AUTO_SEARCH_TIMEOUT_MS,
     clearAutoSearchTimeoutForSession,
     persistAutoSearchSkip,
     wasAutoSearchSkipped,
     withAutoSearchDeadline,
 } from "./auto-search-deadline";
-import { buildAutoSearchHint } from "./auto-search-hint";
+import { buildAutoSearchHint, selectAutoSearchResults } from "./auto-search-hint";
+import { logDisabledAutoSearch, observeAutoSearch } from "./auto-search-observation";
 import {
+    AutoSearchBusyError,
     coalesceAutoSearchTurn,
+    disposeIdleAutoSearchWorkers,
     persistAutoSearchDecision,
     queueAutoSearchBackfill,
     queueAutoSearchRegistration,
+    retryUnpublishedAutoSearchNoHint,
     searchAutoHint,
 } from "./auto-search-worker-client";
 import type { CavemanWordRules } from "./caveman";
@@ -55,7 +62,7 @@ import type { MessageLike } from "./transform-operations";
 
 export type AutoSearchOutcome =
     | { ok: true }
-    | { ok: false; kind: "timeout" | "search-failure" | "cas-exhaustion" };
+    | { ok: false; kind: "timeout" | "search-failure" | "cas-exhaustion" | "storage-busy" };
 
 const AUTO_SEARCH_OK: AutoSearchOutcome = { ok: true };
 
@@ -221,7 +228,12 @@ export async function runAutoSearchHint(args: {
 }): Promise<AutoSearchOutcome> {
     const startedAt = performance.now();
     const { sessionId, db, messages, options } = args;
-    if (!options.enabled) return AUTO_SEARCH_OK;
+    if (!options.enabled) {
+        const tail = findLatestMeaningfulUserMessage(messages);
+        if (tail && typeof tail.info.id === "string" && messages.at(-1) === tail)
+            logDisabledAutoSearch(db, sessionId, tail.info.id, options.scoreThreshold, startedAt);
+        return AUTO_SEARCH_OK;
+    }
 
     const userMsg = findLatestMeaningfulUserMessage(messages);
     if (!userMsg || typeof userMsg.info.id !== "string") return AUTO_SEARCH_OK;
@@ -233,6 +245,9 @@ export async function runAutoSearchHint(args: {
         userMsgId,
         async (lifecycleSignal): Promise<AutoSearchOutcome> => {
             if (lifecycleSignal.aborted) return AUTO_SEARCH_OK;
+            if (retryUnpublishedAutoSearchNoHint(db, sessionId, userMsgId, startedAt)) {
+                return AUTO_SEARCH_OK;
+            }
             if (wasAutoSearchSkipped(db, sessionId, userMsgId)) return AUTO_SEARCH_OK;
 
             const existing = getAutoSearchHintDecisions(db, sessionId);
@@ -260,6 +275,7 @@ export async function runAutoSearchHint(args: {
                 return AUTO_SEARCH_OK;
             }
 
+            const observation = observeAutoSearch(sessionId, options.scoreThreshold, startedAt);
             const embeddingSnapshot = getProjectEmbeddingSnapshot(options.projectPath);
             if (!embeddingSnapshot) {
                 queueAutoSearchRegistration(
@@ -272,6 +288,7 @@ export async function runAutoSearchHint(args: {
                         : undefined,
                 );
                 void persistAutoSearchSkip(db, sessionId, userMsgId, "empty");
+                observation.finish("no-candidates", "unregistered");
                 return AUTO_SEARCH_OK;
             }
 
@@ -290,12 +307,29 @@ export async function runAutoSearchHint(args: {
                 );
                 if (outcome === null) {
                     void persistAutoSearchSkip(db, sessionId, userMsgId);
+                    observation.finish("timeout");
                     return { ok: false, kind: "timeout" };
                 }
-                if (!outcome.ok) return { ok: false, kind: "cas-exhaustion" };
+                if (!outcome.ok) {
+                    observation.finish("error", outcome.kind);
+                    return {
+                        ok: false,
+                        kind: outcome.kind === "storage-busy" ? "storage-busy" : "cas-exhaustion",
+                    };
+                }
                 if (outcome.kind === "already-present" && outcome.decision.decision === "hint") {
                     appendReminderToUserMessageById(messages, userMsgId, outcome.decision.text);
                 }
+                observation.finish(
+                    outcome.decision.decision === "hint"
+                        ? "attached"
+                        : reason === "below-threshold"
+                          ? "below-threshold"
+                          : reason === "error"
+                            ? "error"
+                            : "no-candidates",
+                    reason,
+                );
                 return AUTO_SEARCH_OK;
             };
 
@@ -303,10 +337,6 @@ export async function runAutoSearchHint(args: {
             // because the stripper removes the exact tags that signal "already augmented".
             const rawPartsText = collectUserPromptParts(userMsg);
             if (hasStackedAugmentation(rawPartsText)) {
-                sessionLog(
-                    sessionId,
-                    "auto-search: skipping — user message already carries augmentation/hint",
-                );
                 return writeNoHintAndReconcile("stacked");
             }
             const rawPrompt = extractUserPromptText(userMsg);
@@ -328,7 +358,10 @@ export async function runAutoSearchHint(args: {
                     const gitCommitsEnabled =
                         embeddingSnapshot?.gitCommitEnabled ?? options.gitCommitsEnabled ?? false;
                     const searchOptions: UnifiedSearchOptions = {
+                        autoSearchDiagnostics: observation.diagnostics,
                         limit: 10,
+                        maxMessageOrdinal: Math.max(0, getLastCompartmentEndMessage(db, sessionId)),
+                        excludeMessageId: userMsgId,
                         memoryEnabled,
                         embeddingEnabled,
                         gitCommitsEnabled,
@@ -350,6 +383,9 @@ export async function runAutoSearchHint(args: {
                         // Leave primers out of automatic hints so primer updates cannot rewrite
                         // cached request prefixes. Explicit ctx_search and the dashboard expose them.
                         sources: ["memory", "message", "git_commit"],
+                        // Never wait for the history-chunk pool to be built: a
+                        // cold pool is warmed in the background for later turns.
+                        chunkPoolWarmOnly: true,
                     };
                     return searchAutoHint(db, sessionId, options.projectPath, rawPrompt, {
                         ...searchOptions,
@@ -358,13 +394,18 @@ export async function runAutoSearchHint(args: {
                     });
                 }, startedAt);
             } catch (error) {
-                // Retryable failure — do NOT persist a permanent no-hint decision, or the
-                // hint would be suppressed forever for this message even though the next
-                // pass might succeed. Just skip this pass; a later pass re-evaluates.
-                log(
-                    `[auto-search] unified search failed for session ${sessionId} (will retry next pass): ${error instanceof Error ? error.message : String(error)}`,
-                );
-                return { ok: false, kind: "search-failure" };
+                if (lifecycleSignal.aborted) return AUTO_SEARCH_OK;
+                if (error instanceof AutoSearchBusyError) {
+                    // An earlier search of this session is still running. Serve this
+                    // turn without a hint and freeze that decision, as a timeout does.
+                    observation.finish("timeout", "worker-busy");
+                    void persistAutoSearchSkip(db, sessionId, userMsgId);
+                    return { ok: false, kind: "timeout" };
+                }
+                // This pass serves the user message without a hint. Freeze that decision
+                // before returning so a recovered search cannot rewrite cached bytes.
+                const outcome = await writeNoHintAndReconcile("error");
+                return outcome.ok ? { ok: false, kind: "search-failure" } : outcome;
             }
 
             if (lifecycleSignal.aborted) return AUTO_SEARCH_OK;
@@ -372,30 +413,23 @@ export async function runAutoSearchHint(args: {
                 if (results === null) {
                     // Freeze the served skip for this turn. Retrying could add a hint to a
                     // user message already sent to the provider, rewriting its cached bytes.
-                    sessionLog(
-                        sessionId,
-                        `auto-search: timed out after ${AUTO_SEARCH_TIMEOUT_MS}ms, skipping hint for this turn`,
-                    );
+                    observation.finish("timeout");
                     void persistAutoSearchSkip(db, sessionId, userMsgId);
-                    sessionLog(
-                        sessionId,
-                        "auto-search: skip frozen; retries for this turn are replay-only",
-                    );
                     return { ok: false, kind: "timeout" };
                 }
 
                 if (results.length === 0) {
                     return writeNoHintAndReconcile("empty");
                 }
-                if (results[0].score < options.scoreThreshold) {
-                    sessionLog(
-                        sessionId,
-                        `auto-search: top score ${results[0].score.toFixed(3)} below threshold ${options.scoreThreshold}`,
-                    );
+                results = selectAutoSearchResults(results, options.scoreThreshold);
+                if (results.length === 0) {
                     return writeNoHintAndReconcile("below-threshold");
                 }
 
-                const hintText = buildAutoSearchHint(results, { wordRules: options.wordRules });
+                const hintText = buildAutoSearchHint(results, {
+                    wordRules: options.wordRules,
+                    query: rawPrompt,
+                });
                 if (!hintText) {
                     return writeNoHintAndReconcile("empty");
                 }
@@ -415,21 +449,19 @@ export async function runAutoSearchHint(args: {
                 );
                 if (outcome === null) {
                     void persistAutoSearchSkip(db, sessionId, userMsgId);
+                    observation.finish("timeout");
                     return { ok: false, kind: "timeout" };
                 }
                 if (!outcome.ok) {
-                    sessionLog(
-                        sessionId,
-                        `auto-search: CAS exhausted for ${userMsgId}; skipping wire append`,
-                    );
+                    observation.finish("error", outcome.kind);
+                    if (outcome.kind === "storage-busy") return { ok: false, kind: "storage-busy" };
                     return { ok: false, kind: "cas-exhaustion" };
                 }
                 if (outcome.decision.decision === "hint") {
                     appendReminderToUserMessageById(messages, userMsgId, outcome.decision.text);
                 }
-                sessionLog(
-                    sessionId,
-                    `auto-search: attached hint to ${userMsgId} (${results.length} fragments, top score ${results[0].score.toFixed(3)})`,
+                observation.finish(
+                    outcome.decision.decision === "hint" ? "attached" : "no-candidates",
                 );
                 return AUTO_SEARCH_OK;
             } finally {
@@ -438,6 +470,7 @@ export async function runAutoSearchHint(args: {
             }
         },
         () => {
+            if (getUnpublishedAutoSearchNoHint(sessionId, userMsgId) !== undefined) return;
             if (wasAutoSearchSkipped(db, sessionId, userMsgId)) return;
             const decision = getAutoSearchHintDecisions(db, sessionId).find(
                 (entry) => entry.messageId === userMsgId,
@@ -451,6 +484,8 @@ export async function runAutoSearchHint(args: {
 /** Test hook — wipe the per-turn cache. */
 export function _resetAutoSearchCache(): void {
     clearAutoSearchTimeoutForSession();
+    clearUnpublishedAutoSearchNoHints();
+    disposeIdleAutoSearchWorkers();
 }
 
 /** Session cleanup hook — call on session.deleted. */

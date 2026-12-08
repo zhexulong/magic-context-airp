@@ -1,7 +1,17 @@
-import type { Database } from "../../shared/sqlite";
+import { clearLkgRecoveryFence } from "../../hooks/magic-context/lkg-recovery-fence";
+import { getHarness } from "../../shared/harness";
+import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
 import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding";
 import { deleteUnmappedMessageFtsRows } from "./message-fts-rowid-map";
+import { piIdentityFoldGuardKey } from "./pi-identity-fold-guards";
+import { deletePiRichTextRowsSettledAt } from "./pi-rich-text-settled-at";
 import { deleteSessionActivity } from "./session-activity";
+import {
+    tagIdentityRevisionKey,
+    tagRevisionKey,
+    tagTombstoneOwnerKey,
+    tagTombstoneOwnerRange,
+} from "./storage-tag-identity-revision";
 
 export interface SessionScopedTableDefinition {
     readonly table: string;
@@ -10,8 +20,8 @@ export interface SessionScopedTableDefinition {
 }
 
 /**
- * Tables whose rows are owned by a session. Keep this list in dependency-safe
- * deletion order so event cleanup and orphan cleanup cannot drift apart.
+ * Tables whose rows are owned by a session, in dependency-safe deletion order.
+ * Every explicit session deletion must cover the complete list.
  */
 export const SESSION_SCOPED_TABLES: readonly SessionScopedTableDefinition[] = [
     { table: "pending_ops", harnessScoped: true },
@@ -76,18 +86,40 @@ export const SESSION_SCOPED_TABLES: readonly SessionScopedTableDefinition[] = [
 ];
 
 export interface DeleteSessionScopedRowsOptions {
+    /** The caller clears durable recovery files after COMMIT, outside the SQLite writer lock. */
+    readonly deferRecoveryFenceCleanup?: boolean;
     /** Set only after the Rust module has acknowledged its idempotent session deletion. */
     readonly rustModuleCleanupAcknowledged?: boolean;
+    /** Keep tag-change counters when a session may resume; remove them only after host deletion is confirmed. */
+    readonly preserveTagRevisionTombstones?: boolean;
+}
+
+const cleanupStatements = new WeakMap<Database, Map<string, Statement>>();
+function cleanupStatement(db: Database, sql: string): Statement {
+    let cache = cleanupStatements.get(db);
+    if (!cache) {
+        cache = new Map();
+        cleanupStatements.set(db, cache);
+    }
+    let statement = cache.get(sql);
+    if (!statement) {
+        // Per-session orphan transactions repeat these queries thousands of times.
+        // Reuse their statements instead of forcing native finalization/GC while
+        // holding the writer. Cap the cache because batch sizes produce distinct SQL.
+        if (cache.size >= 256) cache.clear();
+        statement = prepareCachedStatement(db, sql);
+        cache.set(sql, statement);
+    }
+    return statement;
 }
 
 /**
  * Delete one bounded session-id batch. A supplied harness scopes every table
- * that stores harness provenance; tables without that column rely on the
- * caller's harness-scoped candidate source.
+ * that stores harness provenance; tables without that column are session-wide.
  *
  * A Rust cleanup marker protects the entire host-side session until module
- * acknowledgement. Otherwise an orphan sweep could retain the marker while
- * deleting its session→project coordinate, making the durable retry unreachable.
+ * acknowledgement. Deleting the session's project mapping in session_projects
+ * sooner would make the durable retry unreachable.
  */
 export function deleteSessionScopedRows(
     db: Database,
@@ -100,14 +132,13 @@ export function deleteSessionScopedRows(
     if (options.rustModuleCleanupAcknowledged !== true) {
         const placeholders = sessionIds.map(() => "?").join(", ");
         const harnessPredicate = harness === undefined ? "" : " AND harness = ?";
-        const protectedRows = db
-            .prepare(
-                `SELECT session_id
+        const protectedRows = cleanupStatement(
+            db,
+            `SELECT session_id
                  FROM pending_session_cleanup
                  WHERE session_id IN (${placeholders})
                    AND harness LIKE '%:rust'${harnessPredicate}`,
-            )
-            .all(...sessionIds, ...(harness === undefined ? [] : [`${harness}:rust`])) as Array<{
+        ).all(...sessionIds, ...(harness === undefined ? [] : [`${harness}:rust`])) as Array<{
             session_id: string;
         }>;
         const protectedSessionIds = new Set(protectedRows.map((row) => row.session_id));
@@ -115,6 +146,41 @@ export function deleteSessionScopedRows(
     }
     if (deletableSessionIds.length === 0) return 0;
     const placeholders = deletableSessionIds.map(() => "?").join(", ");
+
+    const harnessTables = SESSION_SCOPED_TABLES.filter((definition) => definition.harnessScoped);
+    if (options.preserveTagRevisionTombstones) {
+        // Context resets retain the producing harness next to the tag-change
+        // counters so a later explicit deletion can retire only its own markers.
+        const owners = cleanupStatement(
+            db,
+            harnessTables
+                .map(
+                    (definition) =>
+                        `SELECT session_id, harness FROM ${definition.table} WHERE session_id IN (${placeholders})${definition.extraPredicate ? ` AND ${definition.extraPredicate}` : ""}`,
+                )
+                .join(" UNION "),
+        ).all(...harnessTables.flatMap(() => deletableSessionIds)) as {
+            session_id: string;
+            harness: string;
+        }[];
+        const record = cleanupStatement(
+            db,
+            "INSERT OR IGNORE INTO schema_migrations_meta (key, value) VALUES (?, ?)",
+        );
+        for (const owner of owners)
+            record.run(tagTombstoneOwnerKey(owner.session_id, owner.harness), owner.harness);
+        const fallback = cleanupStatement(
+            db,
+            `INSERT INTO schema_migrations_meta (key, value)
+            SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations_meta WHERE key >= ? AND key < ?)`,
+        );
+        for (const id of deletableSessionIds)
+            fallback.run(
+                tagTombstoneOwnerKey(id, getHarness()),
+                getHarness(),
+                ...tagTombstoneOwnerRange(id),
+            );
+    }
 
     for (const sessionId of deletableSessionIds) deleteChunkEmbedBackoffForSession(db, sessionId);
     for (const definition of SESSION_SCOPED_TABLES) {
@@ -136,7 +202,8 @@ export function deleteSessionScopedRows(
             continue;
         }
         if (definition.table === "message_history_fts") {
-            db.prepare(
+            cleanupStatement(
+                db,
                 `DELETE FROM message_history_fts
                  WHERE rowid IN (
                      SELECT fts_rowid
@@ -152,7 +219,8 @@ export function deleteSessionScopedRows(
         if (definition.extraPredicate) predicates.push(definition.extraPredicate);
         const bindHarness = harness !== undefined && definition.harnessScoped === true;
         if (bindHarness) predicates.push("harness = ?");
-        const statement = db.prepare(
+        const statement = cleanupStatement(
+            db,
             `DELETE FROM ${definition.table} WHERE ${predicates.join(" AND ")}`,
         );
         if (bindHarness) statement.run(...deletableSessionIds, harness);
@@ -161,5 +229,47 @@ export function deleteSessionScopedRows(
     // Activity is session-owned but stored as keys in the existing KV table,
     // so it cannot appear in the schema-derived SESSION_SCOPED_TABLES list.
     deleteSessionActivity(db, deletableSessionIds);
+    // The moment Pi first settled the session's rich-text rows is a key in the
+    // same table (pi-rich-text-settled-at.ts).
+    deletePiRichTextRowsSettledAt(db, deletableSessionIds);
+    // Pi's identity fold guards live in their own schema_migrations_meta row,
+    // apart from the session's session_meta row; remove them once that row is gone.
+    const deleteFoldGuards = cleanupStatement(
+        db,
+        "DELETE FROM schema_migrations_meta WHERE key = ? AND NOT EXISTS (SELECT 1 FROM session_meta WHERE session_id = ?)",
+    );
+    for (const id of deletableSessionIds) deleteFoldGuards.run(piIdentityFoldGuardKey(id), id);
+    if (!options.preserveTagRevisionTombstones) {
+        const retireOwner = cleanupStatement(
+            db,
+            harness === undefined
+                ? "DELETE FROM schema_migrations_meta WHERE key >= ? AND key < ?"
+                : "DELETE FROM schema_migrations_meta WHERE key = ?",
+        );
+        const survivingRows = harnessTables
+            .map(
+                (definition) =>
+                    `EXISTS (SELECT 1 FROM ${definition.table} WHERE session_id = ?${definition.extraPredicate ? ` AND ${definition.extraPredicate}` : ""})`,
+            )
+            .join(" OR ");
+        const retire = cleanupStatement(
+            db,
+            `DELETE FROM schema_migrations_meta WHERE key IN (?, ?)
+            AND NOT (${survivingRows})
+            AND NOT EXISTS (SELECT 1 FROM schema_migrations_meta AS owners WHERE owners.key >= ? AND owners.key < ?)`,
+        );
+        for (const id of deletableSessionIds) {
+            if (harness === undefined) retireOwner.run(...tagTombstoneOwnerRange(id));
+            else retireOwner.run(tagTombstoneOwnerKey(id, harness));
+            retire.run(
+                tagIdentityRevisionKey(id),
+                tagRevisionKey(id),
+                ...harnessTables.map(() => id),
+                ...tagTombstoneOwnerRange(id),
+            );
+        }
+    }
+    if (!options.deferRecoveryFenceCleanup)
+        for (const sessionId of deletableSessionIds) clearLkgRecoveryFence(sessionId);
     return deletableSessionIds.length;
 }

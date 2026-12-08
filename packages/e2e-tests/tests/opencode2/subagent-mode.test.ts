@@ -1,5 +1,6 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
+import { expectedOpenCode2Version } from "../../src/opencode2-runner/cli-resolution";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -86,10 +87,10 @@ async function fixture() {
     });
     await waitForPluginActive(client, host.cwd);
     await waitForPluginActive(client, host.cwd, "issue-612-agents");
-    const contextDb = new Database(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
+    const contextDb = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
         readonly: true,
     });
-    const store = new Database(join(host.env.XDG_DATA_HOME!, "opencode", "opencode2.db"), {
+    const store = openTestDb(join(host.env.XDG_DATA_HOME!, "opencode", "opencode2.db"), {
         readonly: true,
     });
     const mode = (id: string) =>
@@ -110,7 +111,7 @@ async function fixture() {
     const version = JSON.parse(
         readFileSync(join(realpathSync(CLI), "..", "..", "package.json"), "utf8"),
     ).version;
-    expect(version).toBe("2.0.22");
+    expect(version).toBe(expectedOpenCode2Version());
     const databases = inspectOpenFiles(host.pid!, host.root, host.env).filter((path) =>
         /\.(?:db|sqlite)(?:-(?:wal|shm))?$/.test(path),
     );
@@ -208,8 +209,11 @@ for (const allowed of [true, false]) {
             });
             await f.turn(f.parent.id, "ISSUE-612-LAUNCH");
             expect(taskSent).toBe(true);
-            expect(childRequests).toHaveLength(2);
+            // OpenCode 2.3+ can idle the parent while the child is on its read step.
+            await eventually(() => childRequests.length >= 2, "both child requests");
             const childID = firstPassModes[0]!.id;
+            await f.client.session.wait({ sessionID: childID }, { signal: AbortSignal.timeout(30_000) });
+            expect(childRequests).toHaveLength(2);
             expect(firstPassModes).toEqual([
                 { id: childID, mode: 1 },
                 { id: childID, mode: 1 },

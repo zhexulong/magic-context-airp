@@ -5,6 +5,7 @@ import { sanitizeConfigValue, sanitizeDiagnosticText } from "./redaction";
 import { stalePluginBuildDiagnostic } from "./stale-plugin-build";
 
 const isTestEnv = process.env.NODE_ENV === "test";
+const syncLogWrites = process.env.MAGIC_CONTEXT_LOG_SYNC === "1";
 
 let buffer: string[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -163,8 +164,16 @@ function flush(): void {
         let currentSize = getCurrentLogSize(logFile);
         const dataSize = Buffer.byteLength(data);
         if (currentSize > 0 && currentSize + dataSize > MAX_LOG_FILE_BYTES) {
-            rotateLogFile(logFile, currentSize);
-            currentSize = 0;
+            // Several processes share this file and each caches its size. A stale
+            // cache must not rotate a file another process already rotated: that
+            // second rotation would overwrite the full predecessor with the few
+            // lines written since. Decide on the file's real size instead.
+            flushesSinceSizeCheck = SIZE_CHECK_INTERVAL_FLUSHES;
+            currentSize = getCurrentLogSize(logFile);
+            if (currentSize > 0 && currentSize + dataSize > MAX_LOG_FILE_BYTES) {
+                rotateLogFile(logFile, currentSize);
+                currentSize = 0;
+            }
         }
         fs.appendFileSync(logFile, data, { encoding: "utf8", mode: 0o600 });
         buffer = [];
@@ -190,6 +199,14 @@ function scheduleFlush(): void {
     }, FLUSH_INTERVAL_MS);
 }
 
+function appendLine(line: string): void {
+    buffer.push(line);
+    bufferedBytes += Buffer.byteLength(line);
+    boundBuffer();
+    if (syncLogWrites || buffer.length >= BUFFER_SIZE_LIMIT) flush();
+    else scheduleFlush();
+}
+
 // Set inside a worker thread so its lines reach the main thread's log file. The
 // log path depends on which host (OpenCode or Pi) the main thread registered,
 // and only the main thread's buffer and flush timer write that file.
@@ -207,11 +224,7 @@ export function setLogLineForwarder(forward: ((line: string) => void) | null): v
 export function writeForwardedLogLine(line: string): void {
     if (isTestEnv) return;
     try {
-        buffer.push(line);
-        bufferedBytes += Buffer.byteLength(line);
-        boundBuffer();
-        if (buffer.length >= BUFFER_SIZE_LIMIT) flush();
-        else scheduleFlush();
+        appendLine(line);
     } catch {
         // Intentional: logging must never throw
     }
@@ -241,14 +254,7 @@ export function log(message: string, data?: unknown): void {
             lineForwarder(line);
             return;
         }
-        buffer.push(line);
-        bufferedBytes += Buffer.byteLength(line);
-        boundBuffer();
-        if (buffer.length >= BUFFER_SIZE_LIMIT) {
-            flush();
-        } else {
-            scheduleFlush();
-        }
+        appendLine(line);
     } catch {
         // Intentional: logging must never throw
     }

@@ -15,8 +15,8 @@ export type PassDegradationKind = "degraded" | "fatal";
  *   different in anything already served. The pass is served as a healthy one
  *   would be, over the limit or not.
  *
- * Every site a pass records is listed here, with its verdict from
- * docs/reports/degraded-pass-fail-open.md. Recording a site that is not listed
+ * Every site a pass records is listed here with its effect on served bytes.
+ * Recording a site that is not listed
  * does not type-check, so a new site cannot join or skip the size guard
  * without a verdict.
  */
@@ -40,6 +40,8 @@ export const PASS_DEGRADATION_EFFECTS = {
     "image-strip-exception": "changes-request",
     "m0-m1-injection-degradation": "changes-request",
     "m0-m1-fallback-failure": "changes-request",
+    // Recorded only when the host marker may have moved. A marker that provably
+    // stayed where it was is served and its move retried on a later rebuild.
     "compaction-marker-drain-failure": "changes-request",
     // An uncommitted reminder is not appended to the newest user turn.
     "note-nudge-cas-failure": "served",
@@ -49,6 +51,7 @@ export const PASS_DEGRADATION_EFFECTS = {
     "auto-search-timeout": "served",
     "auto-search-search-failure": "served",
     "auto-search-cas-exhaustion": "served",
+    "auto-search-storage-busy": "served",
     // Persisted hints already replayed from the snapshot before the runner.
     // Failure to append an optional fresh-tail hint leaves managed history intact.
     "auto-search-internal-failure": "served",
@@ -65,6 +68,10 @@ export const PASS_DEGRADATION_EFFECTS = {
     // This pass's new removals were not saved: replay or refuse rather than
     // serving a partially prepared request.
     "reasoning-removal-persistence-failure": "changes-request",
+    // The covered instruction-row switch is unreadable, or this rewriting pass
+    // could not save it: which instruction rows are served is unknown.
+    "host-instruction-retention-read-failure": "changes-request",
+    "host-instruction-retention-persistence-failure": "changes-request",
 } as const satisfies Record<string, "changes-request" | "served">;
 
 export type PassDegradationSite = keyof typeof PASS_DEGRADATION_EFFECTS;

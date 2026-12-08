@@ -1,13 +1,15 @@
 import type { Hooks, Plugin, PluginModule } from "@opencode-ai/plugin";
-
+import packageMetadata from "../package.json";
 import {
     buildHiddenAgentConfig,
     buildHiddenAgentRegistrations,
+    buildZenReadAgentRegistrations,
 } from "./agents/hidden-agent-registrations";
 import { withContentLanguageDirective } from "./agents/language-directive";
-import { denyTaskRoutingToCallerAgents } from "./agents/permissions";
+import { denyCurateToolToOtherAgents, denyTaskRoutingToCallerAgents } from "./agents/permissions";
 import { loadPluginConfigDetailed } from "./config";
 import { isCompactionEnabled, isDreamerRunnable } from "./config/agent-disable";
+import { logConfigDependencyNotesOnce } from "./config/dependency-notes";
 import { createDreamerOutputCapSampler } from "./config/live-child-output-cap";
 import { dreamerRunConfig, historianRunConfig, pluginConfigReader } from "./config/live-run-config";
 import { migrateMagicContextConfigLocations } from "./config/migrate-config-location";
@@ -36,7 +38,10 @@ import {
 } from "./features/magic-context/storage-db";
 import { recordToolDefinition } from "./features/magic-context/tool-definition-tokens";
 import { runDeferredV22Backfill } from "./features/magic-context/v22-deferred-backfill";
-import { createAutoUpdateCheckerHook } from "./hooks/auto-update-checker";
+import {
+    autoUpdateCheckerOptionsFromConfig,
+    createAutoUpdateCheckerHook,
+} from "./hooks/auto-update-checker";
 import {
     COMPARTMENT_AGENT_SYSTEM_PROMPT,
     COMPARTMENT_STRUCTURAL_SYSTEM_PROMPT,
@@ -69,6 +74,8 @@ import { startHostStallProfilerSwitch } from "./plugin/host-stall-profiler";
 import { isDisposedInstanceDirectory } from "./plugin/instance-disposal";
 import { createMessagesTransformHandler } from "./plugin/messages-transform";
 import { disableNativeAutoCompaction } from "./plugin/native-compaction-guard";
+import { OpenCode1RefusalCounts } from "./plugin/provider-refusal-v1";
+import { sendOpenCodeRefusal } from "./plugin/refusal-notice";
 import { isDebugRpcEnabled, registerRpcHandlers } from "./plugin/rpc-handlers";
 import { bindStaleBuildNotice } from "./plugin/stale-build-notice";
 import { primaryOnlyToolIds } from "./plugin/subagent-tool-policy";
@@ -81,9 +88,14 @@ import {
     detectConflicts,
     resolveCompactionForBoot,
 } from "./shared/conflict-detector";
-import { getMagicContextStorageDir } from "./shared/data-path";
+import {
+    claimStorageBackupWarningCheck,
+    getMagicContextStorageDir,
+    isMagicContextStorageOutsideEngram,
+} from "./shared/data-path";
 import { registerExitAbort, unregisterExitAbort } from "./shared/exit-abort-registry";
 import { setHarness } from "./shared/harness";
+import { shapeV1HiddenMessage } from "./shared/hidden-zen-read";
 import { setKeepSubagents } from "./shared/keep-subagents";
 import { flushLogger, log } from "./shared/logger";
 import {
@@ -103,12 +115,25 @@ import { MagicContextRpcServer } from "./shared/rpc-server";
 import { closeQuietly } from "./shared/sqlite-helpers";
 import { importPluginModule } from "./shared/stale-plugin-build";
 import { setStoragePrivatePermissionEnforcement } from "./shared/storage-permissions";
-import { reloadWindowOverlay } from "./shared/window-geometry";
-import { CTX_MEMORY_LIST_TOOL_NAME } from "./tools/ctx-memory";
+import { applyHiddenSubagentTemperature } from "./shared/subagent-temperature";
+import { registerStandalonePluginMarker } from "./standalone-plugin-marker";
+import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "./tools/ctx-memory/constants";
 import { setup } from "./v2/server";
 
 const BOOT_SERVER_DEADLINE_MS = 15_000;
 const RESOLVED_CONFIG_TIMEOUT_MS = 2_000;
+
+function warnStorageBackupOnce(storageDir: string): void {
+    if (!claimStorageBackupWarningCheck()) return;
+    if (isMagicContextStorageOutsideEngram(storageDir)) {
+        log(
+            `[magic-context] Magic Context storage is at ${storageDir}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
+        );
+        flushLogger();
+    }
+}
+
+registerStandalonePluginMarker(packageMetadata.version);
 
 const server: Plugin = async (ctx) => {
     bindStaleBuildNotice(ctx.client, import.meta.url);
@@ -133,8 +158,7 @@ const server: Plugin = async (ctx) => {
     // session-scoped row under the wrong harness.
     setHarness("opencode");
     // Off-by-default diagnostic for multi-second host main-thread stalls. Without
-    // its enable file this is one existsSync every 30 s; see
-    // docs/reports/host-stall-profiler.md. Process-wide and idempotent.
+    // its enable file this is one existsSync every 30 s. Process-wide and idempotent.
     startHostStallProfilerSwitch();
 
     const configStartedAt = performance.now();
@@ -155,7 +179,6 @@ const server: Plugin = async (ctx) => {
         pluginConfig,
         () => liveConfigReader.poll().effective,
     );
-    reloadWindowOverlay(pluginConfig.models?.window_overlay_path);
     const promptSurfaceRuntime = createPromptSurfaceRuntime({
         harness: "opencode",
         directory: ctx.directory,
@@ -233,6 +256,10 @@ const server: Plugin = async (ctx) => {
                 }
             }, 3000);
     }
+
+    // Settings that are on but inert because another section turns off what
+    // they rely on (for example smart notes with the dreamer disabled).
+    logConfigDependencyNotesOnce(pluginConfig, log);
 
     const openCodeDbResolution = resolveOpenCodeDbPath();
     if (
@@ -526,6 +553,7 @@ const server: Plugin = async (ctx) => {
     // `enabled` block lets the auto-update checker still coordinate even
     // when the rest of the runtime is disabled by config or conflicts.
     const storageDir = getMagicContextStorageDir();
+    warnStorageBackupOnce(storageDir);
 
     // Per-instance process-resident handles, hoisted to function scope so the
     // server.instance.disposed cleanup (wired into the event handler below, which
@@ -590,11 +618,7 @@ const server: Plugin = async (ctx) => {
                 retinaHandoff: pluginConfig.smart_notes.retina_handoff,
                 smartNotesEnabled: pluginConfig.smart_notes.enabled,
                 gitCommitIndexing: pluginConfig.memory.git_commit_indexing?.enabled
-                    ? {
-                          enabled: true,
-                          since_days: pluginConfig.memory.git_commit_indexing.since_days,
-                          max_commits: pluginConfig.memory.git_commit_indexing.max_commits,
-                      }
+                    ? pluginConfig.memory.git_commit_indexing
                     : undefined,
                 ensureRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
                 onDreamerProgress: (
@@ -815,7 +839,12 @@ const server: Plugin = async (ctx) => {
     // to a key. The hook input only carries `toolID`, and `registry.tools()`
     // runs right after `chat.message` in OpenCode's prompt flow, so this
     // captures the correct owner for each flight.
-    let lastChatContext: { providerID: string; modelID: string; agentName: string } | null = null;
+    let lastChatContext: {
+        providerID: string;
+        modelID: string;
+        agentName: string;
+        sessionID: string;
+    } | null = null;
 
     // Directory of the project THIS plugin instance serves. Desktop can run two
     // instances whose directories resolve to the same project identity (for
@@ -844,6 +873,9 @@ const server: Plugin = async (ctx) => {
         }),
     );
 
+    const refusalCounts = isCompactionEnabled(pluginConfig)
+        ? new OpenCode1RefusalCounts()
+        : undefined;
     return {
         tool: tools,
         event: createEventHandler({
@@ -851,13 +883,18 @@ const server: Plugin = async (ctx) => {
                 event: async (input) => {
                     if (input.event.type === "session.deleted") {
                         const properties = input.event.properties as { info?: { id?: string } };
-                        if (properties.info?.id) dreamerCap.delete(properties.info.id);
+                        if (properties.info?.id) {
+                            dreamerCap.delete(properties.info.id);
+                            refusalCounts?.removeSession(properties.info.id);
+                        }
                     }
+                    refusalCounts?.observeEvent(input.event.type, input.event.properties);
                     await magicContextRuntime.magicContext?.event?.(input);
                 },
             },
             autoUpdateChecker: createAutoUpdateCheckerHook(ctx, {
-                autoUpdate: pluginConfig.auto_update !== false,
+                // auto_update: false skips the checker entirely: no npm request.
+                ...autoUpdateCheckerOptionsFromConfig(pluginConfig.auto_update),
                 signal: autoUpdateAbort.signal,
                 // Multi-project plugin reloads coordinate via this on-disk
                 // timestamp so npm gets hit at most once per check window
@@ -912,6 +949,7 @@ const server: Plugin = async (ctx) => {
         }),
         "chat.params": async (input, output) => {
             dreamerCap.apply(input, output);
+            applyHiddenSubagentTemperature(input, output, log);
         },
         "experimental.chat.messages.transform": createMessagesTransformHandler({
             magicContext: magicContextRuntime.magicContext,
@@ -924,6 +962,7 @@ const server: Plugin = async (ctx) => {
             compactionOff: !isCompactionEnabled(pluginConfig),
             internalChildSessions: liveSessionState.internalChildSessions,
             tryReopenStorage,
+            providerRefusalCounts: refusalCounts,
             // This instance's own Rust adapter (null in TypeScript mode), so a replay
             // this wrapper serves is admitted and frozen by the adapter that runs it.
             rustReplayParticipant: () =>
@@ -932,24 +971,26 @@ const server: Plugin = async (ctx) => {
                         getRustReplayParticipant?: () => RustLkgReplayParticipant | null;
                     } | null
                 )?.getRustReplayParticipant?.() ?? null,
-            onStorageBusyRefusal: async (sessionId, message) => {
-                const { sendStatusNotification } = await importPluginModule(
-                    () => import("./hooks/magic-context/send-session-notification"),
-                );
-                const { abortSessionFailClosed } = await importPluginModule(
-                    () => import("./hooks/magic-context/transform-postprocess-phase"),
-                );
-                await sendStatusNotification(ctx.client, sessionId, message, {
-                    toastDurationMs: 15000,
-                });
-                await abortSessionFailClosed(ctx.client, sessionId);
-            },
+            onRefusal: (sessionId, message, refusal) =>
+                sendOpenCodeRefusal(ctx.client, sessionId, message, refusal),
         }) as unknown as NonNullable<Hooks["experimental.chat.messages.transform"]>,
         "experimental.chat.system.transform": async (input, output) => {
             await magicContextRuntime.magicContext?.["experimental.chat.system.transform"]?.(
                 input,
                 output,
             );
+            if (input.sessionID && refusalCounts) {
+                try {
+                    refusalCounts.captureSessionEnvelope(
+                        input.sessionID,
+                        input.model.providerID,
+                        input.model.id,
+                        output.system,
+                    );
+                } catch {
+                    // Measurement only; the system prompt is already prepared.
+                }
+            }
         },
         "command.execute.before": async (input, output) => {
             await magicContextRuntime.magicContext?.["command.execute.before"]?.(input, output);
@@ -974,8 +1015,21 @@ const server: Plugin = async (ctx) => {
             const agent = typed.agent;
             lastChatContext =
                 provId && modId
-                    ? { providerID: provId, modelID: modId, agentName: agent || "default" }
+                    ? {
+                          providerID: provId,
+                          modelID: modId,
+                          agentName: agent || "default",
+                          sessionID: input.sessionID,
+                      }
                     : null;
+            if (lastChatContext)
+                refusalCounts?.recordChatRoute(
+                    input.sessionID,
+                    lastChatContext.providerID,
+                    lastChatContext.modelID,
+                    lastChatContext.agentName,
+                );
+            shapeV1HiddenMessage(input.sessionID, output.message);
             await magicContextRuntime.magicContext?.["chat.message"]?.(input, output);
         },
         "tool.definition": async (input, output) => {
@@ -999,6 +1053,7 @@ const server: Plugin = async (ctx) => {
                 typedInput.toolID,
                 typeof typedOutput.description === "string" ? typedOutput.description : "",
                 typedOutput.parameters,
+                lastChatContext.sessionID,
             );
         },
         "tool.execute.before": async (input, output) => {
@@ -1037,7 +1092,7 @@ const server: Plugin = async (ctx) => {
                 }
                 config.permission = {
                     ...(config.permission ?? {}),
-                    [CTX_MEMORY_LIST_TOOL_NAME]: "deny",
+                    ...Object.fromEntries(DREAMER_ONLY_MEMORY_TOOL_NAMES.map((id) => [id, "deny"])),
                 } as typeof config.permission;
                 // See buildHiddenAgentConfig (agents/hidden-agent-registrations.ts)
                 // for permission precedence and hard `steps`/`maxSteps` cap semantics.
@@ -1110,6 +1165,7 @@ const server: Plugin = async (ctx) => {
                     historianOverrides: historianAgentOverrides,
                     historianDisallowed: pluginConfig.historian?.disallowed_tools ?? [],
                 });
+                registrations.push(...buildZenReadAgentRegistrations(registrations));
 
                 const agentConfig = { ...(config.agent ?? {}) } as NonNullable<typeof config.agent>;
                 const agentConfigRecord = agentConfig as Record<string, Record<string, unknown>>;
@@ -1135,7 +1191,9 @@ const server: Plugin = async (ctx) => {
                     agentConfigRecord,
                     internalAgentIds,
                 );
-                config.agent = callerAgentConfig as NonNullable<typeof config.agent>;
+                config.agent = denyCurateToolToOtherAgents(callerAgentConfig) as NonNullable<
+                    typeof config.agent
+                >;
             } catch (error) {
                 // A failure registering commands/agents must NEVER fail the whole
                 // plugin load — that would also disable the transform/compaction

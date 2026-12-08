@@ -64,6 +64,8 @@ export interface SubagentRunOptions {
     agent: string;
     systemPrompt: string;
     userMessage: string;
+    /** Hidden historian only: use `write` to retain cache markers for retries or later turns. */
+    cacheTail?: import("./historian-cache").HistorianCacheTail;
     model?: string | undefined;
     fallbackModels?: readonly ModelInput[];
     timeoutMs?: number | undefined;
@@ -101,6 +103,8 @@ export interface SubagentRunOptions {
 
     /** Optional token accounting metadata. When present, harness runners persist subagent_invocations. */
     accountingSessionId?: string | undefined;
+    /** Config key supplying the selected model, for host refusal diagnostics. */
+    accountingModelConfigKey?: string | undefined;
     accountingSubagent?:
         | "historian"
         | "historian_editor"
@@ -188,6 +192,14 @@ export interface CompletedSubagentToolCall {
     arguments: Record<string, unknown>;
 }
 
+export interface CurateMemoryToolCall {
+    id: string;
+    name: "ctx_memory";
+    arguments: Record<string, unknown>;
+    status: "pending" | "completed" | "error";
+    output?: string;
+}
+
 export type SubagentRunResult =
     | {
           ok: true;
@@ -205,6 +217,8 @@ export type SubagentRunResult =
           /** Completed, non-error tool results preserved by runners that can
            *  reconstruct invocation/result pairs from their transcript. */
           completedToolCalls?: CompletedSubagentToolCall[];
+          /** Real ctx_memory call outcomes, including refusals and unresolved calls, for curate. */
+          curateMemoryToolCalls?: CurateMemoryToolCall[];
           meta?: Record<string, unknown>;
       }
     | {

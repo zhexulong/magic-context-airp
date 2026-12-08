@@ -303,6 +303,17 @@ export function checkStatusViewSource(candidate: unknown):
         compressionUsage: optional.read("compressionUsage", isNullableString) ?? null,
         executeThresholdClamped: optional.read("executeThresholdClamped", isBoolean),
         windowGeometry: optional.read("windowGeometry", isWindowGeometry),
+        checkpointInstructions: optional.read(
+            "checkpointInstructions",
+            (value): value is NonNullable<StatusViewSource["checkpointInstructions"]> =>
+                isRecord(value) &&
+                isFiniteNumber(value.rows) &&
+                Number.isSafeInteger(value.rows) &&
+                value.rows > 0 &&
+                isFiniteNumber(value.tokens) &&
+                Number.isSafeInteger(value.tokens) &&
+                value.tokens > 0,
+        ),
         tailHygiene: optional.read("tailHygiene", isTailHygiene),
         tagCountsAuthoritative: optional.read("tagCountsAuthoritative", isBoolean),
         compactionMarker: optional.read("compactionMarker", isCompactionMarker),
@@ -312,6 +323,7 @@ export function checkStatusViewSource(candidate: unknown):
         lastDreamerRunAt: optional.read("lastDreamerRunAt", isNullableNumber),
         dreamerUnsupportedTasks: optional.readArray("dreamerUnsupportedTasks", isString),
         dreamerSkipped: optional.readArray("dreamerSkipped", isString),
+        hiddenModelSkips: optional.readArray("hiddenModelSkips", isString),
         dreamerFailures: optional.readArray(
             "dreamerFailures",
             (value): value is { task: string; error: string } =>
@@ -335,6 +347,7 @@ export function checkStatusViewSource(candidate: unknown):
         // dropped rather than rendered as a crash.
         warnings: optional.readArray("warnings", isUserFacingFailureKey),
         hiddenVariantWarnings: optional.readArray("hiddenVariantWarnings", isString),
+        projectBindingWarning: optional.read("projectBindingWarning", isString),
         unconfirmedMigrationHolders: optional.read(
             "unconfirmedMigrationHolders",
             isUnconfirmedMigrationHolders,
@@ -393,6 +406,7 @@ function warningInputFrom(raw: Fields, optional: OptionalFields): StatusWarningI
     return {
         lastTransformError: optional.read("lastTransformError", isNullableString) ?? null,
         historianFailureCount: optional.read("historianFailureCount", isNumber),
+        forkHistoryGap: raw.forkHistoryGap === true,
         configParseFailures: optional.readArray("configParseFailures", isConfigParseFailure),
         embedding:
             isRecord(raw.embedding) && isString(raw.embedding.state)

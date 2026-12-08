@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, realpathSync, statfsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
     closeDatabase,
     getPersistedSchemaVersion,
@@ -9,7 +9,10 @@ import {
     openDatabase,
     resolveDatabasePath,
 } from "@magic-context/core/features/magic-context/storage-db";
-import { Database } from "@magic-context/core/shared/sqlite";
+import { helpHint } from "../lib/cli-help";
+import { commandTokens } from "../lib/cli-options";
+import { openExistingDatabase } from "../lib/database-access";
+import { availableDiskBytes, checkDiskSpace, existingDirectoryAncestor } from "../lib/disk-space";
 import { probeHostProcessesUsing } from "./doctor-opencode2-cache";
 import { defaultInspectHolders } from "./doctor-repair-db";
 import { parseRepairHistoryArgs, runDoctorSingleStoreRepair } from "./doctor-single-store-repair";
@@ -50,12 +53,6 @@ function engineContextPath(): string {
         : (value("MAGIC_CONTEXT_STORAGE_DIR") ??
           join(xdg ?? join(value("HOME") ?? ".", ".local", "share"), "cortexkit", "magic-context"));
     return join(dir, "context.db");
-}
-
-function existingAncestor(path: string): string {
-    let current = resolve(path);
-    while (!existsSync(current)) current = dirname(current);
-    return current;
 }
 
 function undo(backup: string, data: string, print: (line: string) => void): void {
@@ -123,10 +120,7 @@ export function runDoctorSingleStore(
         now: () => new Date(),
         inspectHolders: defaultInspectHolders,
         lsofSpawn: spawnSync,
-        freeBytes: (path) => {
-            const fs = statfsSync(path);
-            return fs.bavail * fs.bsize;
-        },
+        freeBytes: availableDiskBytes,
         print: console.log,
         ...overrides,
     };
@@ -164,13 +158,18 @@ export function runDoctorSingleStore(
                 `CLI ${context}; engine ${engineContextPath()}`,
             );
         const backupRoot = resolve(options.backupRoot ?? join(data, "backups"));
-        const contextDb = new Database(context, { readonly: true });
-        const storeDb = new Database(store, { readonly: true });
+        const contextDb = openExistingDatabase(context, { readonly: true });
+        if (!contextDb)
+            return refuse("single_store_missing_database", `Database disappeared: ${context}`);
+        let storeDb: ReturnType<typeof openExistingDatabase> = null;
         let contextVersion: number;
         let storeVersion: number;
         let state: MigrationState | null = null;
         let marker: { single_store: number; single_store_set_at_ms: number | null } | null;
         try {
+            storeDb = openExistingDatabase(store, { readonly: true });
+            if (!storeDb)
+                return refuse("single_store_missing_database", `Database disappeared: ${store}`);
             contextVersion = getPersistedSchemaVersion(contextDb);
             storeVersion =
                 (
@@ -198,7 +197,7 @@ export function runDoctorSingleStore(
                     : null;
         } finally {
             contextDb.close();
-            storeDb.close();
+            storeDb?.close();
         }
         if (state?.state === "migrated" || marker?.single_store) {
             if (
@@ -227,19 +226,25 @@ export function runDoctorSingleStore(
             );
         const backupBytes = statSync(context).size + statSync(store).size;
         const workingBytes = 2 * statSync(store).size;
-        const backupVolume = existingAncestor(backupRoot);
+        const backupVolume = existingDirectoryAncestor(backupRoot);
         const sameVolume = statSync(data).dev === statSync(backupVolume).dev;
-        const need = Math.ceil((workingBytes + (sameVolume ? backupBytes : 0)) * 1.1);
-        const have = deps.freeBytes(data);
-        if (have < need)
+        const dataSpace = checkDiskSpace(
+            data,
+            workingBytes + (sameVolume ? backupBytes : 0),
+            deps.freeBytes,
+        );
+        if (!dataSpace.sufficient)
             return refuse(
                 "single_store_disk_space",
-                `need ${need} bytes; have ${have} bytes on ${data}`,
+                `need ${dataSpace.requiredBytes} bytes; have ${dataSpace.availableBytes} bytes on ${data}`,
             );
-        if (!sameVolume && deps.freeBytes(backupVolume) < Math.ceil(backupBytes * 1.1))
+        const backupSpace = sameVolume
+            ? undefined
+            : checkDiskSpace(backupVolume, backupBytes, deps.freeBytes);
+        if (backupSpace && !backupSpace.sufficient)
             return refuse(
                 "single_store_disk_space",
-                `backup needs ${Math.ceil(backupBytes * 1.1)} bytes; have ${deps.freeBytes(backupVolume)} bytes on ${backupVolume}`,
+                `backup needs ${backupSpace.requiredBytes} bytes; have ${backupSpace.availableBytes} bytes on ${backupVolume}`,
             );
         const backupDir = join(
             backupRoot,
@@ -344,6 +349,8 @@ export function runDoctorSingleStore(
 }
 
 export function runDoctorSingleStoreCli(args: string[]): number {
+    // Register new subcommands in the CLI dispatch registry and help table.
+    // The help census walks the registry, not the branches inside this runner.
     const prefer: string[] = [];
     const preferHistory: string[] = [];
     const options: SingleStoreOptions = { prefer, preferHistory };
@@ -352,21 +359,29 @@ export function runDoctorSingleStoreCli(args: string[]): number {
         const parsed = parseRepairHistoryArgs(args);
         if (typeof parsed === "string") {
             console.error(parsed);
-            console.error(
-                "Usage: magic-context doctor single-store repair-history --from-backup <dir> [--session <id>]... [--apply [--live]]",
-            );
+            console.error(helpHint("doctor single-store repair-history"));
             return 1;
         }
         return runDoctorSingleStoreRepair(parsed);
     }
     if (command !== "migrate") {
-        console.error(
-            "Usage: magic-context doctor single-store migrate [options] | repair-history --from-backup <dir> [options]",
-        );
+        if (command?.startsWith("-")) {
+            console.error(`Unknown option: ${command}`);
+            console.error(helpHint("doctor single-store"));
+        } else {
+            console.error(
+                "Usage: magic-context doctor single-store migrate [options] | repair-history --from-backup <dir> [options]",
+            );
+        }
         return 1;
     }
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
+    for (const token of commandTokens("doctor single-store migrate", args)) {
+        const arg = token.kind === "option" ? token.name : token.raw;
+        if (token.kind !== "option") {
+            console.error(`Unknown option: ${arg}`);
+            console.error(helpHint("doctor single-store migrate"));
+            return 1;
+        }
         if (arg === "--dry-run") options.dryRun = true;
         else if (arg === "--skip-foreign") options.skipForeign = true;
         else if (arg === "--accept-id-change") options.acceptIdChange = true;
@@ -376,9 +391,10 @@ export function runDoctorSingleStoreCli(args: string[]): number {
             arg === "--prefer" ||
             arg === "--prefer-history"
         ) {
-            const value = args[++i];
-            if (!value || value.startsWith("--")) {
+            const { value } = token;
+            if (!value) {
                 console.error(`Missing value for ${arg}`);
+                console.error(helpHint("doctor single-store migrate"));
                 return 1;
             }
             if (arg === "--ck-mc") options.ckMc = value;
@@ -389,11 +405,13 @@ export function runDoctorSingleStoreCli(args: string[]): number {
                         ? "--prefer requires <project>=store|context"
                         : "--prefer-history requires <session>=store|context",
                 );
+                console.error(helpHint("doctor single-store migrate"));
                 return 1;
             } else if (arg === "--prefer") prefer.push(value);
             else preferHistory.push(value);
         } else {
             console.error(`Unknown option: ${arg}`);
+            console.error(helpHint("doctor single-store migrate"));
             return 1;
         }
     }

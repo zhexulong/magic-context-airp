@@ -8,7 +8,8 @@
  * installation and native context/memory conflict handling.
  */
 import type { HarnessAdapter } from "../adapters/types";
-import { ensureDocsProposalGitignore } from "../lib/docs-proposal-gitignore";
+import { commandTokens, findOption } from "../lib/cli-options";
+import { offerDashboardInstall } from "../lib/dashboard-install";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
 import { intro, log, note, outro } from "../lib/prompts";
 import { runDoctorStoreInit } from "./doctor-store";
@@ -17,7 +18,8 @@ import { runSetup as runOpenCodeSetup } from "./setup-opencode";
 import { runSetup as runPiSetup } from "./setup-pi";
 
 export async function runSetup(argv: string[]): Promise<number> {
-    const dryRun = argv.includes("--dry-run");
+    const options = commandTokens("setup", argv);
+    const dryRun = Boolean(findOption(options, "--dry-run"));
     intro(dryRun ? "Magic Context setup (dry run)" : "Magic Context setup");
 
     let adapters: HarnessAdapter[];
@@ -57,12 +59,6 @@ export async function runSetup(argv: string[]): Promise<number> {
             continue;
         }
         if (!dryRun) {
-            const ignore = ensureDocsProposalGitignore(process.cwd());
-            if (ignore.status === "added") {
-                log.info(`Added .cortexkit/magic-context/ to ${ignore.path}`);
-            } else if (ignore.status === "failed") {
-                log.warn(`Could not update ${ignore.path}: ${ignore.error}`);
-            }
             printNextSteps(adapter);
         }
     }
@@ -71,6 +67,9 @@ export async function runSetup(argv: string[]): Promise<number> {
         outro("Setup finished with warnings — see above.");
         return 1;
     }
+    // Offered only after every harness was set up. The offer handles its own
+    // failures, so it cannot change the exit code below.
+    if (!dryRun) await offerDashboardInstall(argv);
     outro(dryRun ? "Dry run done — no changes were made." : "Done.");
     return 0;
 }

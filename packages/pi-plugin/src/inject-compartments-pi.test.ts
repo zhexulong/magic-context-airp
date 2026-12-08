@@ -4,7 +4,10 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { sealChaptersForCompartments } from "@magic-context/core/features/magic-context/chapter-storage";
-import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import {
+	appendCompartments,
+	replaceAllCompartmentState,
+} from "@magic-context/core/features/magic-context/compartment-storage";
 import { MemoryCommandFacade } from "@magic-context/core/features/magic-context/memory/command-facade";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
@@ -13,6 +16,9 @@ import {
 	insertMemory,
 } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import {
+	appendAutoSearchHintDecision,
+	flushAutoSearchHintDecisionRetirement,
+	getAutoSearchHintDecisions,
 	getCompartments,
 	getOrCreateSessionMeta,
 	queueMemoryMutation,
@@ -29,6 +35,7 @@ import {
 	MEMORY_RENDER_FORMAT_EPOCH,
 } from "@magic-context/core/hooks/magic-context/compartment-render-epoch";
 import { renderMemoryBlockV2 } from "@magic-context/core/hooks/magic-context/inject-compartments";
+import { withRawMessageProvider } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
@@ -41,8 +48,10 @@ import {
 	materializeM0Pi,
 	materializeM0PiWithRetry,
 	mustMaterializePi,
+	prepareCachedM0M1PiReplay,
 	renderM0Pi,
 	renderM1Pi,
+	trimPiMessagesToCachedBoundary,
 } from "./inject-compartments-pi";
 import { createTestDb, textOf, userMessage } from "./test-utils.test";
 
@@ -222,6 +231,239 @@ describe("GameBuddy stable source m[0] lifecycle", () => {
 		}
 	});
 });
+
+it("Pi reanchors an invisible cached boundary by active-branch order on repeated passes", () => {
+	const db = createTestDb();
+	const sessionId = "pi-out-of-order-boundary";
+	try {
+		appendCompartments(db, sessionId, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 2,
+				startMessageId: "old",
+				endMessageId: "boundary",
+				title: "Summary",
+				content: "Old history.",
+			},
+		]);
+		materializeM0Pi({ sessionId, injectDocs: false }, db);
+		withRawMessageProvider(
+			sessionId,
+			{
+				readMessages: () =>
+					["old", "boundary", "tail"].map((id, index) => ({
+						id,
+						role: "user" as const,
+						ordinal: index + 1,
+						parts: [{ type: "text", text: id }],
+					})),
+			},
+			() => {
+				for (let pass = 0; pass < 3; pass++) {
+					const live = [userMessage("old"), userMessage("tail")];
+					const ids = ["old", "tail"];
+					expect(trimPiMessagesToCachedBoundary(db, sessionId, live, ids)).toBe(
+						1,
+					);
+					expect(live).toEqual([userMessage("tail")]);
+					expect(ids).toEqual(["tail"]);
+				}
+			},
+		);
+	} finally {
+		closeQuietly(db);
+	}
+});
+
+it("pi applied compaction bounds auto-search blob across 200 windows", () => {
+	const db = createTestDb();
+	const sessionId = "pi-auto-search-bounded";
+	const state = { sessionId, injectDocs: false };
+	// Keep 200 windows but use fewer appends: 10 and 100 have the same mod-3
+	// hint cycle. Scaled IDs still cross 100, 1000 and 10000 at the same windows.
+	const window = 10;
+	const total = window * 200;
+	const id = (number: number) => `user-${number * 10}`;
+	let live: Parameters<typeof injectM0M1Pi>[2] = [];
+	let maxEntries = 0;
+	let maxBytes = 0;
+	const readBlob = db.prepare(
+		"SELECT auto_search_hint_decisions AS blob FROM session_meta WHERE session_id = ?",
+	);
+	try {
+		for (let number = 1; number <= total; number++) {
+			live.push(userMessage(`Question ${number}`, number));
+			expect(
+				appendAutoSearchHintDecision(
+					db,
+					sessionId,
+					number % 3 === 0
+						? { messageId: id(number), decision: "hint", text: "h".repeat(512) }
+						: {
+								messageId: id(number),
+								decision: "no-hint",
+								reason: number % 2 ? "error" : "timeout",
+							},
+				),
+			).toMatchObject({ ok: true, kind: "appended" });
+			if (number % window !== 0) continue;
+			const before = (readBlob.get(sessionId) as { blob: string }).blob;
+			const count = JSON.parse(before).length;
+			expect(count).toBe(live.length);
+			expect(count).toBeLessThanOrEqual(window * 2);
+			maxEntries = Math.max(maxEntries, count);
+			maxBytes = Math.max(maxBytes, Buffer.byteLength(before));
+			if (number === window) continue;
+			const cutoff = number - window;
+			appendCompartments(db, sessionId, [
+				{
+					sequence: number / window - 2,
+					startMessage: cutoff - window,
+					endMessage: cutoff - 1,
+					startMessageId: id(cutoff - window + 1),
+					endMessageId: id(cutoff),
+					title: "Compacted questions",
+					content: "Earlier questions were answered.",
+				},
+			]);
+			materializeM0Pi(state, db);
+			const entryIds = Array.from({ length: live.length }, (_, index) =>
+				id(number - live.length + index + 1),
+			);
+			const result = injectM0M1Pi(state, db, live, entryIds);
+			expect(result.skippedVisibleMessages).toBe(window);
+			live = live.slice(-window);
+			// Match postprocessing when the host permits rebuilding the request prefix.
+			flushAutoSearchHintDecisionRetirement(
+				db,
+				sessionId,
+				new Set(
+					Array.from({ length: window }, (_, index) => id(cutoff + index + 1)),
+				),
+			);
+			const after = (readBlob.get(sessionId) as { blob: string }).blob;
+			expect(
+				JSON.parse(after).map(
+					(decision: { messageId: string }) => decision.messageId,
+				),
+			).toEqual(
+				Array.from({ length: window }, (_, index) => id(cutoff + index + 1)),
+			);
+			expect(Buffer.byteLength(after.trimEnd())).toBeLessThanOrEqual(
+				window * 800,
+			);
+			expect(Buffer.byteLength(after)).toBe(8 * 1024);
+		}
+		expect(getAutoSearchHintDecisions(db, sessionId)).toHaveLength(window);
+		console.log(
+			`AUTO_SEARCH_BOUNDED pi users=${total} live=${window} maxEntries=${maxEntries} maxBytes=${maxBytes}`,
+		);
+	} finally {
+		closeQuietly(db);
+	}
+}, 30000);
+
+it("pi cached boundary prunes decisions only after a complete prefix trim", () => {
+	const db = createTestDb();
+	const sessionId = "pi-auto-search-cut";
+	const state = { sessionId, injectDocs: false };
+	try {
+		for (const messageId of ["covered", "live", "hidden-branch"]) {
+			appendAutoSearchHintDecision(db, sessionId, {
+				messageId,
+				decision: "no-hint",
+				reason: "error",
+			});
+		}
+		appendCompartments(db, sessionId, [
+			{
+				sequence: 0,
+				startMessage: 0,
+				endMessage: 0,
+				startMessageId: "covered",
+				endMessageId: "covered",
+				endBlockIndex: 0,
+				title: "Partial turn",
+				content: "Only the first block was summarized.",
+			},
+		]);
+		materializeM0Pi(state, db);
+		const before = getAutoSearchHintDecisions(db, sessionId);
+		const live = [userMessage("covered"), userMessage("live")];
+		expect(
+			trimPiMessagesToCachedBoundary(db, sessionId, live, ["covered", "live"]),
+		).toBe(0);
+		expect(getAutoSearchHintDecisions(db, sessionId)).toEqual(before);
+		db.prepare(
+			"UPDATE compartments SET end_block_index = NULL WHERE session_id = ?",
+		).run(sessionId);
+		const absent = [userMessage("live")];
+		expect(
+			trimPiMessagesToCachedBoundary(db, sessionId, absent, ["live"]),
+		).toBe(0);
+		expect(getAutoSearchHintDecisions(db, sessionId)).toEqual(before);
+		expect(
+			trimPiMessagesToCachedBoundary(db, sessionId, live, ["covered", "live"]),
+		).toBe(1);
+		expect(getAutoSearchHintDecisions(db, sessionId)).toEqual(before);
+		flushAutoSearchHintDecisionRetirement(db, sessionId, new Set(["live"]));
+		expect(
+			getAutoSearchHintDecisions(db, sessionId).map((entry) => entry.messageId),
+		).toEqual(["live", "hidden-branch"]);
+	} finally {
+		closeQuietly(db);
+	}
+});
+
+for (const prepared of [false, true]) {
+	it(`pi ${prepared ? "prepared" : "cached"} prefix defer writes nothing and defers decision retirement`, () => {
+		const db = createTestDb();
+		const sessionId = `pi-defer-read-only-${prepared}`;
+		const state = { sessionId, injectDocs: false };
+		const hint = {
+			messageId: "covered",
+			decision: "hint" as const,
+			text: "cached hint",
+		};
+		try {
+			appendAutoSearchHintDecision(db, sessionId, hint);
+			appendCompartments(db, sessionId, [
+				{
+					sequence: 0,
+					startMessage: 0,
+					endMessage: 0,
+					startMessageId: "covered",
+					endMessageId: "covered",
+					title: "Covered",
+					content: "Earlier question was answered.",
+				},
+			]);
+			const cached = materializeM0Pi(state, db);
+			const input = prepared
+				? { ...state, preparedPrefix: prepareCachedM0M1PiReplay(state, db) }
+				: state;
+			const live = [userMessage("covered", 1), userMessage("live", 2)];
+			db.exec("PRAGMA query_only=ON");
+			const before = db.prepare("SELECT total_changes() AS count").get();
+			const result = injectM0M1Pi(input, db, live, ["covered", "live"], false);
+			expect(result.skippedVisibleMessages).toBe(1);
+			expect(textOf(live[0])).toBe(cached.m0);
+			expect(textOf(live[1])).toBe(cached.m1);
+			expect(db.prepare("SELECT total_changes() AS count").get()).toEqual(
+				before,
+			);
+			expect(getAutoSearchHintDecisions(db, sessionId)).toEqual([hint]);
+			db.exec("PRAGMA query_only=OFF");
+			expect(
+				flushAutoSearchHintDecisionRetirement(db, sessionId, new Set(["live"])),
+			).toBe(1);
+			expect(getAutoSearchHintDecisions(db, sessionId)).toEqual([]);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+}
 
 describe("Pi render-to-commit concurrency", () => {
 	for (const change of ["memory", "compartment"] as const) {
@@ -4001,4 +4243,151 @@ describe("chapter rollup m[0] rendering (AIRP fork v1)", () => {
 			closeQuietly(db);
 		}
 	});
+});
+
+it("prepared Pi replay keeps an uncovered block after recomp", () => {
+	const dir = createTestTempDirFromPath(
+		join(tmpdir(), "mc-pi-prepared-partial-"),
+	);
+	const path = join(dir, "context.db");
+	const db = createTestDb(path);
+	const sibling = createTestDb(path);
+	const sessionId = "pi-prepared-partial";
+	const state = { sessionId, injectDocs: false };
+	try {
+		appendCompartments(db, sessionId, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 2,
+				startMessageId: "old",
+				endMessageId: "cut",
+				endBlockIndex: 0,
+				title: "Partial",
+				content: "Only the first block was summarized.",
+			},
+		]);
+		materializeM0Pi(state, db);
+		const preparedPrefix = prepareCachedM0M1PiReplay(state, db);
+		expect(preparedPrefix?.trimBoundaryId).toBe("cut");
+		const replay = () => {
+			const messages = [
+				userMessage("old", 1),
+				assistant([], "UNCOVERED_SUFFIX"),
+				userMessage("tail", 3),
+			];
+			injectM0M1Pi({ ...state, preparedPrefix }, db, messages, [
+				"old",
+				"cut",
+				"tail",
+			]);
+			return JSON.stringify(messages);
+		};
+		const original = replay();
+		expect(original).toBe(
+			JSON.stringify([
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "<session-history>\n## 1-2 · Partial\n</session-history>",
+						},
+					],
+					timestamp: -1,
+				},
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "<session-history-since>(no new content since last materialization)</session-history-since>",
+						},
+					],
+					timestamp: 0,
+				},
+				userMessage("old", 1),
+				assistant([], "UNCOVERED_SUFFIX"),
+				userMessage("tail", 3),
+			]),
+		);
+		sibling
+			.prepare(
+				"UPDATE compartments SET end_block_index = NULL WHERE session_id = ?",
+			)
+			.run(sessionId);
+		expect(replay()).toBe(original);
+	} finally {
+		closeQuietly(sibling);
+		closeQuietly(db);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("ordinary Pi head replay preserves a partial boundary after recomp", () => {
+	const dir = createTestTempDirFromPath(
+		join(tmpdir(), "mc-pi-ordinary-partial-"),
+	);
+	const path = join(dir, "context.db");
+	const db = createTestDb(path);
+	const sibling = createTestDb(path);
+	const sessionId = "pi-ordinary-partial";
+	const state = { sessionId, injectDocs: false };
+	const compartment = {
+		sequence: 0,
+		startMessage: 1,
+		endMessage: 2,
+		startMessageId: "old",
+		endMessageId: "cut",
+		title: "Partial",
+		content: "Only the first block was summarized.",
+	};
+	try {
+		appendCompartments(db, sessionId, [{ ...compartment, endBlockIndex: 0 }]);
+		materializeM0Pi(state, db);
+		const snapshot = createPiM0M1PassSnapshot({
+			db,
+			sessionId,
+			compactionOff: false,
+		});
+		const replay = () => {
+			const messages = [
+				userMessage("old", 1),
+				assistant([], "UNCOVERED_SUFFIX"),
+				userMessage("tail", 3),
+			];
+			const result = injectM0M1Pi(
+				{ ...state },
+				db,
+				messages,
+				["old", "cut", "tail"],
+				false,
+				snapshot,
+			);
+			expect(result.m0Materialized).toBe(false);
+			return JSON.stringify(messages);
+		};
+		const expected = replay();
+		expect(expected).toContain("UNCOVERED_SUFFIX");
+		const cached = snapshot.cachedRow;
+		if (!cached) throw new Error("the fixture must have a cached head");
+		const m1 = cached.cached_m1_bytes;
+		let replaced = false;
+		Object.defineProperty(cached, "cached_m1_bytes", {
+			get() {
+				// Reading the cached delta comes after the ordinary fold decision.
+				if (!replaced) {
+					replaceAllCompartmentState(sibling, sessionId, [compartment], []);
+					replaced = true;
+				}
+				return m1;
+			},
+		});
+		expect(replay()).toBe(expected);
+		expect(replaced).toBe(true);
+	} finally {
+		closeQuietly(sibling);
+		closeQuietly(db);
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

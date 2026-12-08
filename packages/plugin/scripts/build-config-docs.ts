@@ -116,7 +116,9 @@ function collectLeaves(schema: JsonSchema, prefix: string, rows: LeafRow[]): voi
     }
 }
 
-const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string }> = [
+// `outro` is prose rendered after the section's table, for guidance that
+// belongs to the section as a whole rather than to one key.
+const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string; outro?: string }> = [
     {
         keys: [
             "enabled",
@@ -149,6 +151,7 @@ const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string }> = [
         ],
         title: "Context management",
         intro: "When and how aggressively Magic Context manages the session's context window. Per-model keys accept `provider/model` map form where noted.",
+        outro: "If `cache_ttl` is shorter than the provider's real cache lifetime (for example, a locally hosted model whose prefix cache doesn't expire), idle expiry rebuilds the prompt onto a cache that is still warm and pays for the rewrite for nothing. Set `cache_ttl` to match the provider, or to `\"never\"` for a cache that doesn't expire.",
     },
     {
         keys: ["profile", "profiles"],
@@ -166,9 +169,34 @@ const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string }> = [
         intro: "Durable project memory, semantic search, and recall features. OpenAI-compatible instruction-tuned embedding families receive their documented query instruction automatically because those models were trained to distinguish retrieval queries from passages; plain local encoders remain unchanged. Query instructions affect only live search vectors, not stored vectors, so changing `embedding.query_instruction` does not re-embed the corpus. A non-empty `embedding.document_prefix` does affect stored vectors and therefore changes the embedding identity.",
     },
     {
+        keys: ["rerank"],
+        title: "Explicit search reranking",
+        intro: `Reranking reuses the existing prose-query gate, candidate preparation and stable score sorting for explicit \`ctx_search\` on OpenCode and Pi. Automatic per-turn search hints never call a reranker. With no block configured, local Synapse remains the default.
+
+Hosted reranking sends retrieved text to a user-chosen service. Put this block in user config beside \`embedding\` (it is independent of the embedding provider):
+
+\`\`\`jsonc
+"rerank": {
+  "provider": "remote",
+  "endpoint": "https://api.cohere.com/v2",
+  "model": "rerank-v3.5",
+  "api_key": "{env:RERANK_API_KEY}",
+  "timeout_ms": 1500,
+  "top_n": 20
+}
+\`\`\`
+
+The client posts to \`<endpoint>/rerank\` with \`{model, query, documents}\` and reads \`[{index, relevance_score}]\` rows from \`results\` (Cohere, OpenRouter and Jina) or \`data\` (Voyage). Prefix the base URL with \`tei+\` for Hugging Face TEI: \`{query, texts}\` in and \`[{index, score}]\` out. API keys are sent as Bearer tokens; user-level \`{env:NAME}\` and \`{file:path}\` expansion follows the embedding configuration rules.
+
+Each document uses the existing location/title/body recipe, truncated at a UTF-8 character boundary to 1024 bytes. At most 20 documents are allowed per request; larger batches are refused, never split. \`top_n\` caps the fused candidate pool, and the wire request asks for all submitted scores. Scores must cover each document index exactly once and be finite; ties retain candidate order. Any failure preserves the original unreranked order, adds one short skip reason to the tool result, and never falls back to Synapse while remote is configured.
+
+Project config may only set \`"rerank": {"provider": "off"}\`. Project routing, credentials and limits are stripped with a warning, and project \`{env:}\` / \`{file:}\` tokens never expand. Changes require a host restart. The dashboard currently requires its raw JSONC editor for this block.`,
+    },
+    {
         keys: ["dreamer"],
         title: "Background agents",
-        intro: "Off-hours maintenance through Dreamer.",
+        intro: "Off-hours maintenance through Dreamer. Unknown task names under `dreamer.tasks` are ignored with a warning; valid schedules in the same file still apply.",
+        outro: "On Pi and Oh My Pi, historian and dreamer models, including `fallback_models` and per-task model overrides, must use provider names that host serves. `opencode/*` models are served only by OpenCode's own provider, so Pi and Oh My Pi drop them at startup and log `dropping Pi model not found: <model>`. If every fallback is an `opencode/*` model, only the primary model is left. To see valid names, run `omp models` on Oh My Pi or `pi --list-models` on Pi. `/ctx-status` warns when a dreamer task or the historian has no usable model left.\n\nWhen the historian or the dreamer has `fallback_models` and a provider refuses a model with a time to retry after (a used-up quota window, for example), later background runs skip that model until then and start on the next one in the list. A restart clears this. It works on OpenCode 1 and on OpenCode 2.2 or newer; Pi and older OpenCode 2 versions don't pass that time to plugins, so runs there fall back as before.",
     },
     {
         keys: [
@@ -180,15 +208,29 @@ const SECTION_ORDER: Array<{ keys: string[]; title: string; intro: string }> = [
         ],
         title: "Advanced",
         intro: "Behavior tuning most installs never need to touch.",
+        outro: "On Unix, Magic Context makes its data folder owner-only by default. If the data folder is a symbolic link, Magic Context follows it and makes the whole target folder private (`0700` for directories and `0600` for files, which removes file execute bits), leaving links inside it alone. It does this only if the target is not a filesystem root, your home folder, or a mount point, and every top-level entry belongs to Magic Context (`.DS_Store` is ignored). Otherwise the startup check leaves the target as it is. Give the store a folder of its own so Magic Context can protect it. Turning off `storage.enforce_private_permissions` skips startup permission tightening even for a linked folder.",
     },
 ];
+
+function describeForReference(row: LeafRow): string {
+    if (row.path !== "execute_threshold_percentage") return row.description;
+    const formatDetails = row.description.indexOf(" Number or per-model object");
+    if (formatDetails === -1) {
+        throw new Error(
+            "Expected execute_threshold_percentage format details after its behavior description",
+        );
+    }
+    const note =
+        "A primary session rewrites the prompt by itself on an execute pass only when no summary can come and the queued drops are worth at least 2% of the usable window, or on the third execute pass in a row that held them.";
+    return `${row.description.slice(0, formatDetails)} ${note}${row.description.slice(formatDetails)}`;
+}
 
 function renderTable(rows: LeafRow[]): string {
     const header = "| Key | Type | Default | Description |\n|---|---|---|---|";
     const body = rows
         .map(
             (r) =>
-                 `| \`${r.path}\`${r.live ? " **Live**" : ""} | ${escapeCell(r.type)} | ${escapeCell(r.def)} | ${escapeCell(r.description)} |`,
+                 `| \`${r.path}\`${r.live ? " **Live**" : ""} | ${escapeCell(r.type)} | ${escapeCell(r.def)} | ${escapeCell(describeForReference(r))} |`,
         )
         .join("\n");
     return `${header}\n${body}`;
@@ -240,7 +282,10 @@ export function buildConfigDocs(): string {
             }
         }
         if (rows.length > 0) {
-            sections.push(`## ${section.title}\n\n${section.intro}\n\n${renderTable(rows)}`);
+            const outro = section.outro ? `\n\n${section.outro}` : "";
+            sections.push(
+                `## ${section.title}\n\n${section.intro}\n\n${renderTable(rows)}${outro}`,
+            );
         }
     }
 

@@ -1,6 +1,11 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
-import FloatingLayer from "./FloatingLayer";
-import { commitTypedModelValue, getTypedModelSelection } from "./model-selection";
+import FloatingLayer from "../shared/FloatingLayer";
+import { pickerAccessibleName } from "./a11y-state";
+import {
+  commitTypedModelValue,
+  getTypedModelSelection,
+  groupModelsByProvider,
+} from "./model-selection";
 
 export { commitTypedModelValue, getTypedModelSelection } from "./model-selection";
 
@@ -18,20 +23,7 @@ export default function ModelSelect(props: ModelSelectProps) {
   let triggerRef!: HTMLButtonElement;
   let inputRef: HTMLInputElement | undefined;
 
-  // Group models by provider
-  const grouped = createMemo(() => {
-    const q = search().toLowerCase();
-    const filtered = q ? props.models.filter((m) => m.toLowerCase().includes(q)) : props.models;
-
-    const groups: Record<string, string[]> = {};
-    for (const m of filtered) {
-      const slash = m.indexOf("/");
-      const provider = slash >= 0 ? m.substring(0, slash) : "other";
-      if (!groups[provider]) groups[provider] = [];
-      groups[provider].push(m);
-    }
-    return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
-  });
+  const grouped = createMemo(() => groupModelsByProvider(props.models, search()));
 
   const typedSelection = createMemo(() => getTypedModelSelection(search(), props.models));
   const typedModel = () => typedSelection().model;
@@ -88,7 +80,11 @@ export default function ModelSelect(props: ModelSelectProps) {
         class="model-select-trigger"
         onClick={openDropdown}
         type="button"
-        aria-label={props.label}
+        aria-label={
+          props.label === undefined
+            ? undefined
+            : pickerAccessibleName(props.label, valueStr(), displayValue())
+        }
         aria-expanded={open()}
         aria-haspopup="dialog"
         title={displayValue()}

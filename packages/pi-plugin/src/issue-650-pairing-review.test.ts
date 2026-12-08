@@ -8,8 +8,11 @@ import {
 } from "@magic-context/core/features/magic-context/storage-replay-document";
 import * as persistence from "@magic-context/core/hooks/magic-context/lkg-persist";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import { withSqliteTransformPass } from "@magic-context/core/shared/sqlite";
+import { startGatedSqliteWriteLocker } from "@magic-context/core/shared/sqlite-write-locker-test-support";
 import * as storagePermissions from "@magic-context/core/shared/storage-permissions";
 import { createTestTempDir } from "../../plugin/src/shared/test-temp-dir";
+import { assertPiRefusedDispatch } from "./__tests__/dispatch-probe";
 import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
@@ -69,6 +72,7 @@ function setup(root: string) {
 	});
 	registerPiContextHandler(fake.pi as never, { db });
 	let aborts = 0;
+	let blocked = 0;
 	let dispatches = 0;
 	const raw = [userMessage("review served bytes", 1)];
 	const ctx = Object.assign(fakeContext(sessionId, root, ["entry-1"], raw), {
@@ -93,9 +97,12 @@ function setup(root: string) {
 			messages: unknown[];
 		}>;
 	const dispatch = () => {
-		const before = aborts;
-		event("before_provider_request");
-		if (aborts === before) dispatches++;
+		const result = event("before_provider_request");
+		if (result === undefined) dispatches++;
+		else {
+			assertPiRefusedDispatch(result, "Magic Context could not safely prepare");
+			blocked++;
+		}
 	};
 	return {
 		root,
@@ -107,7 +114,7 @@ function setup(root: string) {
 		event,
 		serve,
 		dispatch,
-		aborts: () => aborts,
+		stops: () => aborts + blocked,
 		dispatches: () => dispatches,
 	};
 }
@@ -160,7 +167,7 @@ describe.skipIf(!enabled)("issue 650 publication review", () => {
 					await f.serve();
 					f.dispatch();
 					expect(reached).toBe(1);
-					expect(f.aborts()).toBeGreaterThan(0);
+					expect(f.stops()).toBeGreaterThan(0);
 					expect(f.dispatches()).toBe(0);
 					expect(
 						persistence.loadPersistedLkgSlot(f.db, f.sessionId)?.jsonPrefix,
@@ -208,7 +215,7 @@ describe.skipIf(!enabled)("issue 650 publication review", () => {
 			await f.serve();
 			f.event("agent_end");
 			f.dispatch();
-			expect(f.aborts()).toBe(1);
+			expect(f.stops()).toBe(1);
 			expect(f.dispatches()).toBe(0);
 			expect(readPiCommittedServedNumbers(f.db, f.sessionId)).toEqual([1]);
 			expect(
@@ -222,7 +229,7 @@ describe.skipIf(!enabled)("issue 650 publication review", () => {
 			const served = await f.serve();
 			f.dispatch();
 			expect(f.dispatches()).toBe(1);
-			expect(f.aborts()).toBe(0);
+			expect(f.stops()).toBe(0);
 			expect(
 				persistence.loadPersistedLkgSlot(f.db, f.sessionId)?.jsonPrefix,
 			).toBe(JSON.stringify(served.messages));
@@ -501,33 +508,18 @@ describe.skipIf(!enabled)("issue 650 concurrent and growth controls", () => {
 		await fixture(async (f) => {
 			const first = await f.serve();
 			f.dispatch();
-			const child = peer(
-				f,
-				`${writerImports}
-				const db = new Database(${JSON.stringify(f.dbPath)}); db.exec('BEGIN IMMEDIATE');
-				console.log('LOCKED');
-				for await (const chunk of Bun.stdin.stream()) break;
-				db.exec('ROLLBACK'); db.close();
-			`,
+			const locker = await withSqliteTransformPass(() =>
+				startGatedSqliteWriteLocker(f.dbPath),
 			);
-			const reader = child.stdout.getReader();
 			try {
-				const ready = await reader.read();
-				expect(new TextDecoder().decode(ready.value)).toContain("LOCKED");
 				const replayed = await f.serve();
 				f.dispatch();
 				expect(replayed.messages).toEqual(first.messages);
 				expect(f.dispatches()).toBe(2);
 				expect(readPiCommittedServedNumbers(f.db, f.sessionId)).toEqual([1]);
 			} finally {
-				child.stdin.write("release\n");
-				child.stdin.end();
-				while (!(await reader.read()).done) {
-					/* Drain the already-acquired pipe. */
-				}
-				reader.releaseLock();
-				const error = await new Response(child.stderr).text();
-				expect(await child.exited, error).toBe(0);
+				locker.release();
+				expect(await locker.exited).toBe(0);
 			}
 		});
 	}, 30_000);

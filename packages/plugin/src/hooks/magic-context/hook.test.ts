@@ -1,3 +1,4 @@
+import { startMessageFtsRowidMapBackfill } from "../../features/magic-context/message-fts-rowid-map";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 
 /// <reference types="bun-types" />
@@ -5,11 +6,12 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 // to prevent the TUI toast path from intercepting sendIgnoredMessage calls.
 process.env.OPENCODE_CLIENT = "desktop";
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import type { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { inspect } from "node:util";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
 import { writeTaskScheduleState } from "../../features/magic-context/dreamer/storage-task-schedule";
 import { ensureContextStoreUuid } from "../../features/magic-context/legacy-authority-fixture.test-support";
@@ -23,7 +25,12 @@ import {
     __setProjectIdentityTestHooks,
     resolveProjectIdentity,
 } from "../../features/magic-context/memory/project-identity";
-import { __resetMessageIndexAsyncForTests } from "../../features/magic-context/message-index-async";
+import {
+    __resetMessageIndexAsyncForTests,
+    getMessageIndexQueueHeapStats,
+    isSessionReconciled,
+    scheduleReconciliation,
+} from "../../features/magic-context/message-index-async";
 import {
     _resetProjectEmbeddingRegistryForTests,
     _setTestProviderFactoryForProject,
@@ -39,10 +46,17 @@ import {
     updateSessionMeta,
 } from "../../features/magic-context/storage";
 import type { Tagger } from "../../features/magic-context/tagger";
+import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
-import { autoEmbedAttemptedBySession, clearEmbedSessionState } from "./embed-session-state";
+import {
+    autoEmbedAttemptedBySession,
+    autoEmbedRetryAfterBySession,
+    clearEmbedSessionState,
+    embedRunStateBySession,
+} from "./embed-session-state";
 import { createMagicContextHook, type MagicContextDeps } from "./hook";
 import { createLiveSessionState } from "./live-session-state";
+import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
 import { closeReadOnlySessionDb } from "./read-session-db";
 import { __ignoredNotificationTest } from "./send-session-notification";
 
@@ -255,6 +269,89 @@ function countIndexedHookMessage(sessionId: string, messageId: string): number {
     return typeof row?.count === "number" ? row.count : 0;
 }
 
+/**
+ * Waits until no incremental index job is scheduled or running. A job is
+ * tracked first as a debounce timer and then as a pending key until its
+ * session-locked write settles. An empty queue does not prove a message was
+ * indexed: a database-locked write retries after 1 second, and a failed ordinal
+ * preparation retries after 60 seconds, and this queue tracks neither timer.
+ * Positive checks therefore wait for the rows themselves; this wait is for
+ * proving no incremental job is left to run.
+ */
+async function waitForIncrementalIndexDrain(timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const stats = getMessageIndexQueueHeapStats();
+        if (
+            stats.incrementalTimers === 0 &&
+            stats.pendingIncremental === 0 &&
+            stats.activeSessionLocks === 0
+        )
+            return;
+        if (Date.now() >= deadline)
+            throw new Error(
+                `incremental message indexing did not finish within ${timeoutMs} ms: ${JSON.stringify(stats)}`,
+            );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+}
+
+/**
+ * Polls background state until `predicate` holds. The bound only stops a hung
+ * background job from stalling the suite; on timeout the error names what was
+ * being waited for and the last observed state.
+ */
+async function waitFor(
+    description: string,
+    predicate: () => boolean,
+    describeState: () => unknown = () => undefined,
+    timeoutMs = 10_000,
+): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    while (!predicate()) {
+        if (performance.now() >= deadline)
+            throw new Error(
+                `timed out after ${timeoutMs} ms waiting for ${description}: ${JSON.stringify(describeState())}`,
+            );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+}
+
+async function waitForAutoEmbedDrain(sessionId: string): Promise<void> {
+    const state = () => ({
+        active: embedRunStateBySession.has(sessionId),
+        complete: autoEmbedAttemptedBySession.has(sessionId),
+        retryAt: autoEmbedRetryAfterBySession.get(sessionId),
+    });
+    await waitFor(
+        `auto-embed drain to settle for ${sessionId}`,
+        () => {
+            const { active, complete, retryAt } = state();
+            return !active && (complete || retryAt !== undefined);
+        },
+        state,
+    );
+}
+
+/**
+ * Incremental indexing first checks that the session's canonical ordinals are
+ * prepared. That check starts a worker and gives it only 250 ms; when it
+ * misses, the indexer defers the message by a full minute. On a loaded machine
+ * the first worker start can miss that window, so prepare the session up front
+ * the way a context pass would, letting the worker finish however long it
+ * takes. The indexing itself still runs through the real asynchronous path.
+ */
+async function prepareOpenCodeSession(sessionId: string, timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!(await prepareRawSessionOrdinals(sessionId))) {
+        if (Date.now() >= deadline)
+            throw new Error(
+                `canonical ordinals for ${sessionId} were not prepared within ${timeoutMs} ms`,
+            );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+}
+
 describe("magic-context hook", () => {
     it("passes the selected OpenCode 1 model to per-model scheduling before any usage event", async () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-model-threshold-");
@@ -379,11 +476,21 @@ describe("magic-context hook", () => {
 
     it("indexes terminal message.updated events asynchronously", async () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-message-index-");
+        createOpenCodeDbForHook("ses-index", []);
+        const hook = requireHook(createMagicContextHook(createMockDeps()));
+        await prepareOpenCodeSession("ses-index");
+        // Every session event also schedules a one-time catch-up pass that
+        // indexes the whole stored session. Finish that pass while the session
+        // is still empty, so the rows checked below can only come from the
+        // incremental indexer that message.updated schedules.
+        scheduleReconciliation(openDatabase(), "ses-index", readRawSessionMessages);
+        await waitFor("the empty session's catch-up pass to finish", () =>
+            isSessionReconciled("ses-index"),
+        );
         createOpenCodeDbForHook("ses-index", [
             { id: "u-1", role: "user", text: "index user text" },
             { id: "a-1", role: "assistant", text: "index assistant text" },
         ]);
-        const hook = requireHook(createMagicContextHook(createMockDeps()));
 
         await hook.event!({
             event: {
@@ -391,6 +498,9 @@ describe("magic-context hook", () => {
                 properties: { info: { id: "u-1", role: "user", sessionID: "ses-index" } },
             },
         });
+        // The handler only schedules the work: nothing is indexed when it returns.
+        expect(countIndexedHookMessage("ses-index", "u-1")).toBe(0);
+        expect(getMessageIndexQueueHeapStats().incrementalTimers).toBe(1);
         await hook.event!({
             event: {
                 type: "message.updated",
@@ -404,7 +514,19 @@ describe("magic-context hook", () => {
                 },
             },
         });
-        await new Promise((resolve) => setTimeout(resolve, 140));
+        expect(countIndexedHookMessage("ses-index", "a-1")).toBe(0);
+        await waitFor(
+            "u-1 and a-1 to be indexed",
+            () =>
+                countIndexedHookMessage("ses-index", "u-1") === 1 &&
+                countIndexedHookMessage("ses-index", "a-1") === 1,
+            () => ({
+                "u-1": countIndexedHookMessage("ses-index", "u-1"),
+                "a-1": countIndexedHookMessage("ses-index", "a-1"),
+                queue: getMessageIndexQueueHeapStats(),
+            }),
+        );
+        await waitForIncrementalIndexDrain();
 
         expect(countIndexedHookMessage("ses-index", "u-1")).toBe(1);
         expect(countIndexedHookMessage("ses-index", "a-1")).toBe(1);
@@ -420,8 +542,9 @@ describe("magic-context hook", () => {
                 },
             },
         });
-
-        await new Promise((resolve) => setTimeout(resolve, 140));
+        // A non-terminal assistant update schedules no incremental index timer.
+        expect(getMessageIndexQueueHeapStats().incrementalTimers).toBe(0);
+        await waitForIncrementalIndexDrain();
 
         expect(countIndexedHookMessage("ses-index", "a-streaming")).toBe(0);
     });
@@ -550,17 +673,54 @@ describe("magic-context hook", () => {
             ];
             await hook["experimental.chat.messages.transform"]!({}, { messages });
         };
-        const waitUntil = async (predicate: () => boolean): Promise<void> => {
-            const deadline = Date.now() + 3_000;
-            while (!predicate() && Date.now() < deadline) {
-                await new Promise((resolve) => setTimeout(resolve, 10));
+        // Each transform starts a background drain (registration, a database
+        // worker, the provider batches) that outlives the transform. Its finally
+        // block releases the session's run claim and, unless the drain was
+        // aborted or the embedding identity changed, records the completion
+        // latch or a retry. Wait for that outcome instead of a fixed deadline,
+        // which a loaded CI runner can overrun while the drain is still working;
+        // a drain that never settles fails on the test timeout.
+        //
+        // A drain can also stop short and record a short retry (lease
+        // contention or a busy interruption sets it one second ahead). In
+        // production the session's next context pass after that delay starts
+        // the drain again, so the test drives the same extra idle pass, a
+        // bounded number of times. A long retry delay is a real failure (an
+        // error or deferred work) and is not waited out.
+        const maxRetryPasses = 3;
+        const maxShortRetryDelayMs = 2_000;
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        // The logger is silent under bun test. Capture its calls so a failed
+        // drain reports the original error or deferral, not just its retry time.
+        const drainLogs: string[] = [];
+        const logSpy = spyOn(logger, "log").mockImplementation((message, data) => {
+            if (/^\[magic-context\] (?:auto-embed|session backfill)/.test(message)) {
+                drainLogs.push(data === undefined ? message : `${message} ${inspect(data)}`);
             }
-            expect(predicate()).toBe(true);
+        });
+        const waitForDrainOutcome = async (): Promise<void> => {
+            let retryPasses = 0;
+            let retryDelayMs = 0;
+            for (;;) {
+                await waitForAutoEmbedDrain(sessionId);
+                if (autoEmbedAttemptedBySession.has(sessionId)) break;
+                const retryAt = autoEmbedRetryAfterBySession.get(sessionId) ?? 0;
+                retryDelayMs = retryAt - now;
+                if (retryPasses >= maxRetryPasses || retryDelayMs > maxShortRetryDelayMs) break;
+                retryPasses++;
+                now = Math.max(now, retryAt);
+                await runTransform();
+            }
+            // A retry instead of the latch means the drain stopped short.
+            const failure = `auto-embed drain never latched: ${retryPasses} retry pass(es), next retry in ${retryDelayMs} ms\n${drainLogs.join("\n")}`;
+            if (!autoEmbedAttemptedBySession.has(sessionId)) console.error(failure);
+            expect(autoEmbedAttemptedBySession.has(sessionId), failure).toBe(true);
         };
 
         try {
             await runTransform();
-            await waitUntil(() => autoEmbedAttemptedBySession.has(sessionId));
+            await waitForDrainOutcome();
 
             for (let i = 1; i <= 7; i++) {
                 appendCompartments(db, sessionId, [
@@ -580,16 +740,16 @@ describe("magic-context hook", () => {
                 ).run(sessionId, i, `u${i}`, "user", `Source text ${i}`);
             }
 
+            // These direct FTS inserts bypass the indexer's source and rowid-map
+            // entries. Canonical chunk text defers such legacy-shaped spans until
+            // the startup rowid-map backfill completes, so join it before draining.
+            await startMessageFtsRowidMapBackfill(db);
             await runTransform();
-            await waitUntil(() => {
-                const coverage = getEmbeddingCoverageStatus(db, projectIdentity, sessionId);
-                return (
-                    coverage.session.total === 7 &&
-                    coverage.session.embedded === 7 &&
-                    autoEmbedAttemptedBySession.has(sessionId)
-                );
+            await waitForDrainOutcome();
+            expect(getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session).toEqual({
+                total: 7,
+                embedded: 7,
             });
-            await new Promise((resolve) => setTimeout(resolve, 30));
             expect(userRows()).toEqual([]);
             expect(prompts.prompt).not.toHaveBeenCalled();
             expect(prompts.promptAsync).not.toHaveBeenCalled();
@@ -613,11 +773,10 @@ describe("magic-context hook", () => {
                 "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
             ).run(sessionId, 8, "u8", "user", "Later source text");
             await runTransform();
-            await waitUntil(
-                () =>
-                    getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session.embedded ===
-                    8,
-            );
+            await waitForDrainOutcome();
+            expect(
+                getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session.embedded,
+            ).toBe(8);
             expect(embedBatch.mock.calls.length).toBeGreaterThan(calls);
             expect(getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session).toEqual({
                 total: 8,
@@ -625,6 +784,8 @@ describe("magic-context hook", () => {
             });
             expect(userRows()).toEqual([]);
         } finally {
+            logSpy.mockRestore();
+            clock.mockRestore();
             clearEmbedSessionState(sessionId);
             hostDb.close();
         }
@@ -681,6 +842,12 @@ describe("magic-context hook", () => {
             category: "CONSTRAINTS",
             content: "A memory that must stay unembedded while memory is off.",
         });
+        // History chunk text is read from message_history_fts only for ordinals
+        // the FTS rowid map covers, or after the one-time rowid-map backfill has
+        // finished. The rows above are inserted directly, without map entries,
+        // so until that backfill (started on a worker by the default-path open)
+        // completes, the drain finds nothing to embed and defers its retry.
+        await startMessageFtsRowidMapBackfill(db);
 
         try {
             await hook["experimental.chat.messages.transform"]!(
@@ -694,14 +861,14 @@ describe("magic-context hook", () => {
                     ] as never,
                 },
             );
-            const deadline = Date.now() + 3_000;
-            const embedded = () =>
-                getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session.embedded;
-            while (embedded() < 3 && Date.now() < deadline) {
-                await new Promise((resolve) => setTimeout(resolve, 10));
-            }
-            await new Promise((resolve) => setTimeout(resolve, 30));
-
+            // The drain runs in the background after the transform returns. Its
+            // finally block removes the session's in-flight marker and, unless
+            // the drain was aborted or the embedding identity changed, records
+            // completion or a retry. Wait for that outcome rather than a fixed
+            // deadline, which a loaded machine can overrun.
+            await waitForAutoEmbedDrain(sessionId);
+            // A retry instead of a latch means the drain stopped short.
+            expect(autoEmbedAttemptedBySession.has(sessionId)).toBe(true);
             expect(getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session).toEqual({
                 total: 3,
                 embedded: 3,
@@ -714,6 +881,42 @@ describe("magic-context hook", () => {
             expect(prompts.showToast).not.toHaveBeenCalled();
         } finally {
             clearEmbedSessionState(sessionId);
+        }
+    });
+
+    it("passes the configured language to an automatic historian start on OpenCode 1", async () => {
+        process.env.XDG_DATA_HOME = makeTempDir("hook-historian-language-data-");
+        const projectDir = makeTempDir("hook-historian-language-project-");
+        const sessionId = "ses-hook-historian-language";
+        createOpenCodeDbForHook(sessionId, [{ id: "u1", role: "user", text: "hello" }]);
+
+        const deps = createMockDeps();
+        deps.directory = projectDir;
+        deps.config = { ...deps.config, language: "zh" } as MagicContextDeps["config"];
+        const hook = requireHook(createMagicContextHook(deps));
+        const db = openDatabase();
+        recordSessionProjectIdentity(db, sessionId, resolveProjectIdentity(projectDir));
+        updateSessionMeta(db, sessionId, { compartmentInProgress: true });
+
+        const runner = await import("./compartment-runner");
+        const start = spyOn(runner, "startCompartmentAgent").mockImplementation(() => {});
+        try {
+            await hook["experimental.chat.messages.transform"]!(
+                {},
+                {
+                    messages: [
+                        {
+                            info: { id: "u1", role: "user", sessionID: sessionId },
+                            parts: [{ type: "text", text: "hello" }],
+                        },
+                    ] as never,
+                },
+            );
+
+            expect(start).toHaveBeenCalledTimes(1);
+            expect(start.mock.calls[0]?.[0]?.language).toBe("zh");
+        } finally {
+            start.mockRestore();
         }
     });
 
@@ -994,6 +1197,44 @@ describe("magic-context hook", () => {
         );
     });
 
+    it("refuses ctx-dream when the dreamer was disabled after startup", async () => {
+        process.env.XDG_DATA_HOME = makeTempDir("hook-dream-live-disable-");
+        const promptMocks = createPromptMocks();
+        const deps = createMockDeps(promptMocks);
+        // The dreamer is on in the configuration the plugin started with.
+        deps.config = {
+            ...deps.config,
+            dreamer: {
+                inject_docs: true,
+                tasks: { curate: { schedule: "0 3 * * *", timeout_minutes: 10 } },
+            },
+        } as never;
+        // The configuration file now sets `dreamer.disable`, a live key.
+        deps.sampleDreamConfig = () =>
+            ({ ...deps.config, dreamer: { ...deps.config.dreamer, disable: true } }) as never;
+        const hook = requireHook(createMagicContextHook(deps));
+        // A memory to curate, so a run that wrongly starts opens a child session.
+        insertMemory(openDatabase(), {
+            projectPath: resolveProjectIdentity("/tmp"),
+            category: "CONFIG_VALUES",
+            content: "Dream me while disabled",
+        });
+
+        await expectSentinel(
+            hook["command.execute.before"]!(
+                { command: "ctx-dream", sessionID: "ses-dream-off-live", arguments: "curate" },
+                { parts: [{ type: "text", text: "" }] },
+            ),
+            "__CONTEXT_MANAGEMENT_CTX-DREAM_HANDLED__",
+        );
+
+        expect(promptMocks.createSession).not.toHaveBeenCalled();
+        expect(promptMocks.prompt).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(promptMocks.prompt?.mock.calls[0]?.[0])).toContain(
+            "Dreaming is not configured for this project.",
+        );
+    });
+
     it("routes manual classify through MODULE before any transform has run", async () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-classify-module-manual-");
         const promptMocks = createPromptMocks();
@@ -1089,6 +1330,11 @@ describe("magic-context hook", () => {
     it("checks the dream schedule in the background after message updates", async () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-dream-schedule-");
         const promptMocks = createPromptMocks();
+        const retired = Promise.withResolvers<void>();
+        promptMocks.deleteSession.mockImplementation(async () => {
+            retired.resolve();
+            return { data: undefined };
+        });
         const deps = createMockDeps(promptMocks);
         deps.directory = "/repo/project";
         deps.config = {
@@ -1174,7 +1420,7 @@ describe("magic-context hook", () => {
                 },
             });
 
-            await new Promise((resolve) => setTimeout(resolve, 0));
+            await retired.promise;
 
             expect(promptMocks.createSession).toHaveBeenCalledTimes(1);
             expect(promptMocks.deleteSession).toHaveBeenCalledTimes(1); // resolved prompt is safe to retire inline

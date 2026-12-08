@@ -125,35 +125,27 @@ function memoryCategoriesForTool(
 
 function buildParamsShape(categories: readonly string[]) {
 	return {
-		action: Type.Optional(
-			Type.Union(
-				PRIMARY_ACTIONS.map((a) => Type.Literal(a)),
-				{
-					description: "write | update | archive | merge | get",
-				},
-			),
+		action: Type.Union(
+			PRIMARY_ACTIONS.map((a) => Type.Literal(a)),
+			{
+				description: "write | update | archive | merge | get",
+			},
 		),
-		content: Type.Optional(
-			Type.String({
+		content: Type.String({
+			description:
+				"Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
+		}),
+		category: Type.Union(
+			categories.map((c) => Type.Literal(c)),
+			{
 				description:
-					"The memory text — one standalone fact (write, update, merge).",
-			}),
+					"Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
+			},
 		),
-		category: Type.Optional(
-			Type.Union(
-				categories.map((c) => Type.Literal(c)),
-				{
-					description:
-						"Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
-				},
-			),
-		),
-		ids: Type.Optional(
-			Type.Array(Type.Number(), {
-				description:
-					"Memory ids from <project-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get.",
-			}),
-		),
+		ids: Type.Array(Type.Number(), {
+			description:
+				"Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
+		}),
 		reason: Type.Optional(
 			Type.String({
 				description: "Why it is being archived (optional).",
@@ -167,10 +159,9 @@ function buildListParamsSchema(categories: readonly string[]) {
 		{
 			category: Type.Optional(
 				Type.Union(
-					categories.map((category) => Type.Literal(category)),
+					categories.map((c) => Type.Literal(c)),
 					{
-						description:
-							"Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
+						description: "Filter listed memories to this category (optional).",
 					},
 				),
 			),
@@ -216,6 +207,27 @@ const DreamerParamsSchema = buildDreamerParamsSchema(ParamsShape);
 
 type CtxMemoryParams = Static<typeof DreamerParamsSchema>;
 
+/** Reject invalid raw arguments before host coercion. */
+function rejectInvalidMemoryArguments(args: unknown): void {
+	if (args === null || typeof args !== "object") return;
+	const record = args as Record<string, unknown>;
+	if (record.content !== undefined && typeof record.content !== "string") {
+		throw new Error("Error: 'content' must be a string.");
+	}
+	if (record.reason !== undefined && typeof record.reason !== "string") {
+		throw new Error("Error: 'reason' must be a string.");
+	}
+	if (
+		record.ids !== undefined &&
+		(!Array.isArray(record.ids) ||
+			record.ids.some(
+				(id) => typeof id !== "number" || !Number.isSafeInteger(id) || id < 1,
+			))
+	) {
+		throw new Error("Error: 'ids' must be an array of positive memory IDs.");
+	}
+}
+
 function ok(text: string) {
 	return { content: [{ type: "text" as const, text }], details: undefined };
 }
@@ -234,7 +246,10 @@ function normalizeLimit(limit?: number): number {
 	return Math.max(1, Math.floor(limit));
 }
 
-function formatMemoryList(memories: Memory[]): string {
+function formatMemoryList(
+	memories: Memory[],
+	dateField: "createdAt" | "updatedAt" = "updatedAt",
+): string {
 	if (memories.length === 0) return "No active memories found.";
 
 	const rows = memories.map((m) => ({
@@ -242,7 +257,7 @@ function formatMemoryList(memories: Memory[]): string {
 		category: m.category,
 		status: m.status,
 		verification: m.verificationStatus,
-		updated: new Date(m.updatedAt).toISOString(),
+		timestamp: new Date(m[dateField]).toISOString(),
 		content: m.content.replace(/\s+/g, " ").trim(),
 	}));
 	const headers = {
@@ -250,7 +265,7 @@ function formatMemoryList(memories: Memory[]): string {
 		category: "CATEGORY",
 		status: "STATUS",
 		verification: "VERIFY",
-		updated: "UPDATED",
+		timestamp: dateField === "createdAt" ? "CREATED" : "UPDATED",
 		content: "CONTENT",
 	};
 	const widths = {
@@ -267,9 +282,9 @@ function formatMemoryList(memories: Memory[]): string {
 			headers.verification.length,
 			...rows.map((r) => r.verification.length),
 		),
-		updated: Math.max(
-			headers.updated.length,
-			...rows.map((r) => r.updated.length),
+		timestamp: Math.max(
+			headers.timestamp.length,
+			...rows.map((r) => r.timestamp.length),
 		),
 	};
 	const fmt = (r: (typeof rows)[number] | typeof headers) =>
@@ -278,7 +293,7 @@ function formatMemoryList(memories: Memory[]): string {
 			r.category.padEnd(widths.category),
 			r.status.padEnd(widths.status),
 			r.verification.padEnd(widths.verification),
-			r.updated.padEnd(widths.updated),
+			r.timestamp.padEnd(widths.timestamp),
 			r.content,
 		].join(" | ");
 	// `get` returns rows of any status; claim "active" only when every row is.
@@ -292,7 +307,7 @@ function formatMemoryList(memories: Memory[]): string {
 			"-".repeat(widths.category),
 			"-".repeat(widths.status),
 			"-".repeat(widths.verification),
-			"-".repeat(widths.updated),
+			"-".repeat(widths.timestamp),
 			"-------",
 		].join("-+-"),
 		...rows.map(fmt),
@@ -325,15 +340,19 @@ function formatGetOutput(args: {
 	requestedIds: number[];
 	memoriesById: Map<number, Memory>;
 }): string {
-	const parts: string[] = [];
+	// One table for every memory found, in the order asked, so the count line
+	// and the header appear once and not once per id. Ids that gave nothing
+	// follow the table, one per line.
+	const found: Memory[] = [];
+	const missing: string[] = [];
 	for (const id of args.requestedIds) {
 		const memory = args.memoriesById.get(id);
-		if (!memory) {
-			parts.push(getNotVisibleMessage(id));
-		} else {
-			parts.push(formatMemoryList([memory]));
-		}
+		if (memory) found.push(memory);
+		else missing.push(getNotVisibleMessage(id));
 	}
+	const parts: string[] = [];
+	if (found.length > 0) parts.push(formatMemoryList(found, "createdAt"));
+	if (missing.length > 0) parts.push(missing.join("\n"));
 	return parts.join("\n\n");
 }
 
@@ -430,6 +449,12 @@ export function createCtxMemoryTool(
 		label: "Magic Context: Memory",
 		description: CTX_MEMORY_DESCRIPTION,
 		parameters,
+		prepareArguments(args) {
+			rejectInvalidMemoryArguments(args);
+			return args as Static<
+				typeof PrimaryParamsSchema | typeof DreamerParamsSchema
+			>;
+		},
 		async execute(
 			_toolCallId,
 			params: CtxMemoryParams,
@@ -568,7 +593,10 @@ export function createCtxMemoryTool(
 					? !snapshot.features.memoryEnabled
 					: deps.memoryEnabled === false
 			) {
-				return err("Cross-session memory is disabled for this project.");
+				return err(
+					snapshot?.memoryDisabledReason ??
+						"Cross-session memory is disabled for this project.",
+				);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
 			let curateSuccessor: Memory | null = null;

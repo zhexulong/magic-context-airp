@@ -14,7 +14,6 @@ import {
     reacquireOwnedLease,
     releaseLease,
 } from "./lease";
-import { withDreamerModelCooldown } from "./provider-output-failure";
 import { getDreamState } from "./storage-dream-state";
 import {
     getTaskScheduleState,
@@ -29,6 +28,7 @@ import {
     type DreamTaskBacklog,
     type DreamTaskBacklogMap,
     type DreamTaskName,
+    dreamTaskAllowedBySettings,
     leaseKeyFor,
     leaseKindFor,
 } from "./task-registry";
@@ -45,6 +45,8 @@ export interface DreamTaskRuntimeConfig {
     schedule: string;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
+    /** Source of the selected task model, retained for host refusal diagnostics. */
+    modelConfigKey?: string;
     /** Configured Pi chain contained no models in Pi's registry. */
     modelChainUnavailable?: boolean;
     thinkingLevel?: PiThinkingLevel;
@@ -89,6 +91,16 @@ export interface TaskExecutorContext {
     holderId: string;
     leaseKey: string;
     leaseAcquisition?: LeaseAcquisition;
+    /** Capture the latest timestamp reached by the scan, before the schedule update. */
+    onRetrospectiveScan?: (scan: RetrospectiveScanDiagnostic) => void;
+}
+
+interface RetrospectiveScanDiagnostic {
+    watermarkMs: number;
+    maxScannedTs: number;
+    usableInputTokens: number;
+    recencyCutoffMs: number;
+    budgetTruncated: boolean;
 }
 
 export type TaskExecutor = (
@@ -102,11 +114,31 @@ export interface RunDueTasksDeps {
     tasks: readonly DreamTaskRuntimeConfig[];
     executor: TaskExecutor;
     now?: number;
+    signal?: AbortSignal;
     /**
      * The host's `memory.enabled` for this project. `false` means this caller
-     * schedules nothing (existing rows are kept); omitted means on.
+     * leaves the project-memory tasks alone (their existing rows are kept) and
+     * still runs the tasks that serve other settings; omitted means on.
      */
     projectMemoryEnabled?: boolean;
+    /** The host's `smart_notes.enabled`. `false` drops evaluate-smart-notes; omitted means on. */
+    smartNotesEnabled?: boolean;
+}
+
+/**
+ * The caller's tasks that the project's settings allow: projectMemoryEnabled
+ * gates the project-memory tasks and smartNotesEnabled gates
+ * evaluate-smart-notes (see dreamTaskAllowedBySettings). A task left out here
+ * is not seeded, run or advanced, so its schedule rows stay untouched for any
+ * other worktree or host whose caller shares the same project identity.
+ */
+function tasksAllowedBySettings(deps: RunDueTasksDeps): readonly DreamTaskRuntimeConfig[] {
+    return deps.tasks.filter((config) =>
+        dreamTaskAllowedBySettings(config.task, {
+            projectMemoryEnabled: deps.projectMemoryEnabled,
+            smartNotesEnabled: deps.smartNotesEnabled,
+        }),
+    );
 }
 
 /** First-seed a task's schedule row if absent. next_due_at from cron(after now);
@@ -366,6 +398,8 @@ function recordTransientFailure(
 }
 
 interface DomainGroupCallbacks {
+    /** Manual runs are not tied to a durable schedule slot. */
+    ignoreSchedule?: boolean;
     /** Manual single-task run ignores the post-lease activity gate re-check. */
     forceGate?: boolean;
     /**
@@ -373,6 +407,7 @@ interface DomainGroupCallbacks {
      * up. Scheduled ticks leave this unset (the next tick retries anyway).
      */
     leaseWaitMs?: number;
+    signal?: AbortSignal;
     onRan?: (task: DreamTaskName, detail?: string, backlog?: DreamTaskBacklog) => void;
     onSkipped?: (task: DreamTaskName, reason?: string) => void;
     onFailed?: (task: DreamTaskName, error?: string) => void;
@@ -388,16 +423,10 @@ async function runDomainGroup(
     deps: RunDueTasksDeps,
     group: DueTask[],
     cb?: DomainGroupCallbacks,
-): Promise<void> {
-    return withDreamerModelCooldown(() => runDomainGroupWithCooldown(deps, group, cb));
-}
-
-async function runDomainGroupWithCooldown(
-    deps: RunDueTasksDeps,
-    group: DueTask[],
-    cb?: DomainGroupCallbacks,
-): Promise<void> {
+): Promise<number> {
     const { db, projectIdentity, executor } = deps;
+    const signal = cb?.signal ?? deps.signal;
+    if (signal?.aborted) return 0;
     // All tasks in a group share a lease domain → one key for the group.
     const leaseKey = leaseKeyFor(group[0].config.task, projectIdentity);
     const holderId = crypto.randomUUID();
@@ -412,6 +441,7 @@ async function runDomainGroupWithCooldown(
         const deadline = Date.now() + cb.leaseWaitMs;
         while (!acquisition && Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, LEASE_WAIT_POLL_MS));
+            if (signal?.aborted) return 0;
             acquisition = acquireLeaseWithAcquisition(db, holderId, leaseKey);
         }
     }
@@ -421,13 +451,15 @@ async function runDomainGroupWithCooldown(
         // lease frees. No state write.
         log(`[dreamer] domain lease busy (${leaseKey}) — deferring ${group.length} task(s)`);
         for (const due of group) cb?.onBusy?.(due.config.task);
-        return;
+        return 0;
     }
 
+    let staleSlots = 0;
     try {
         for (const due of [...group].sort((a, b) =>
             compareTaskOrder(a.config.task, b.config.task),
         )) {
+            if (signal?.aborted) break;
             // Refresh at each task boundary so setup and gated siblings cannot
             // consume the next task's entire lease before its heartbeat starts.
             if (!reacquireOwnedLease(db, holderId, leaseKey, acquisition.generation)) {
@@ -436,6 +468,17 @@ async function runDomainGroupWithCooldown(
             }
 
             acquisition = { acquiredAt: Date.now(), generation: acquisition.generation };
+
+            // A different scheduler may have advanced the slot before we took the lease.
+            if (
+                !cb?.ignoreSchedule &&
+                getTaskScheduleState(db, projectIdentity, due.config.task)?.nextDueAt !==
+                    due.scheduledAt
+            ) {
+                log(`[dreamer] ${due.config.task} slot changed (${leaseKey}) — not running`);
+                staleSlots += 1;
+                continue;
+            }
 
             // Re-evaluate the gate now that we hold the lease: a sibling/other
             // process may have just consumed the work (critical for the global
@@ -463,6 +506,7 @@ async function runDomainGroupWithCooldown(
             }
 
             let outcome: TaskExecOutcome;
+            const diagnostics: { retrospectiveScan?: RetrospectiveScanDiagnostic } = {};
             const startedAt = Date.now();
             try {
                 outcome = await executor(due.config, {
@@ -471,11 +515,19 @@ async function runDomainGroupWithCooldown(
                     holderId,
                     leaseKey,
                     leaseAcquisition: acquisition,
+                    ...(due.config.task === "retrospective"
+                        ? {
+                              onRetrospectiveScan: (scan) => {
+                                  diagnostics.retrospectiveScan = scan;
+                              },
+                          }
+                        : {}),
                 });
             } catch (error) {
                 outcome = { status: "failed", transient: true, error: String(error) };
             }
 
+            if (signal?.aborted) break;
             const finishedAt = Date.now();
             if (outcome.status === "skipped") {
                 advanceAfterRun(
@@ -498,6 +550,14 @@ async function runDomainGroupWithCooldown(
                     outcome.schedulePatch,
                     startedAt,
                 );
+                const scan = diagnostics.retrospectiveScan;
+                if (scan) {
+                    const stored = readRetrospectiveWatermark(db, projectIdentity, due.config.task);
+                    log(
+                        `[dreamer] retrospective: watermark start=${scan.watermarkMs} maxScannedTs=${scan.maxScannedTs} patch=${outcome.schedulePatch?.retrospectiveWatermarkMs ?? "none"} stored=${stored ?? "none"} usableInputTokens=${scan.usableInputTokens} recencyCutoffMs=${scan.recencyCutoffMs} budgetTruncated=${scan.budgetTruncated}`,
+                        { projectIdentity },
+                    );
+                }
                 cb?.onRan?.(due.config.task, outcome.detail, outcome.backlog);
             } else if (outcome.transient) {
                 recordTransientFailure(
@@ -525,6 +585,7 @@ async function runDomainGroupWithCooldown(
     } finally {
         releaseLease(db, holderId, leaseKey);
     }
+    return staleSlots;
 }
 
 export interface ManualRunResult {
@@ -559,7 +620,7 @@ export interface ManualRunResult {
  * Still advances next_due_at on completion so the manual run resets the cadence.
  */
 export async function runManualDream(
-    deps: Omit<RunDueTasksDeps, "now"> & { task?: DreamTaskName },
+    deps: Omit<RunDueTasksDeps, "now"> & { task?: DreamTaskName; signal?: AbortSignal },
 ): Promise<ManualRunResult> {
     const now = Date.now();
     const result: ManualRunResult = {
@@ -573,17 +634,21 @@ export async function runManualDream(
         backlogAfter: {},
     };
 
-    if (!isUsableProjectIdentity(deps.projectIdentity)) return result;
+    if (deps.signal?.aborted || !isUsableProjectIdentity(deps.projectIdentity)) return result;
+    // The same per-task settings gate as scheduled runs: a forced project-memory
+    // task still honors the project's memory opt-out, while docs, smart-note and
+    // user-memory tasks stay available with memory off.
+    const allowed = tasksAllowedBySettings(deps);
     let selected: readonly DreamTaskRuntimeConfig[];
     let forceGate = false;
     if (deps.task) {
-        const cfg = deps.tasks.find((t) => t.task === deps.task);
+        const cfg = allowed.find((t) => t.task === deps.task);
         if (!cfg) return result;
         selected = [cfg];
         forceGate = true; // explicit single-task run ignores the activity gate
     } else {
         // All enabled tasks (schedule != ""); disabled tasks stay off even manually.
-        selected = deps.tasks.filter((t) => t.schedule.trim() !== "");
+        selected = allowed.filter((t) => t.schedule.trim() !== "");
     }
     if (selected.length === 0) return result;
 
@@ -645,8 +710,10 @@ export async function runManualDream(
     await Promise.all(
         [...groups.values()].map((group) =>
             runDomainGroup({ ...deps, executor: deps.executor }, group, {
+                ignoreSchedule: true,
                 forceGate,
                 leaseWaitMs: MANUAL_RUN_LEASE_WAIT_MS,
+                signal: deps.signal,
                 onRan: (t, detail, backlog) => {
                     result.ran.push(t);
                     if (detail) result.details?.push(detail);
@@ -662,6 +729,7 @@ export async function runManualDream(
             }),
         ),
     );
+    if (deps.signal?.aborted) return result;
     result.backlogAfter = {
         ...getDreamTaskBacklogs(deps.db, deps.projectIdentity, selectedTaskNames),
         ...runLocalBacklogs,
@@ -672,22 +740,25 @@ export async function runManualDream(
 /**
  * One scheduler pass for a project: seed missing rows, collect due tasks,
  * pre-gate them, group by conflict-domain, and run domains CONCURRENTLY (tasks
- * within a domain sequentially in canonical order under one lease). Returns the
- * number of tasks actually executed (for logging/tests).
+ * within a domain sequentially in canonical order under one lease). The timer
+ * counts tasks that pass the pre-lease gate, excluding slots another scheduler consumed.
  */
 export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<number> {
+    if (deps.signal?.aborted) return 0;
     // A blank identity is an unresolved directory, not a project; running tasks
     // for it would read and write project-scoped rows under the key "".
     if (!isUsableProjectIdentity(deps.projectIdentity)) return 0;
-    // Project memory is off for this caller: schedule nothing and leave the
-    // rows alone. A `git:` identity is shared by every worktree and host of the
+    // Each task follows the setting of what it serves. With project memory off
+    // the memory tasks are neither seeded, run nor advanced and their rows are
+    // left alone: a `git:` identity is shared by every worktree and host of the
     // repository, and one with memory on keeps using those rows and the progress
     // they record (retrospective watermark, open verify-broad cycle, curate
     // rotation). An identity with no memories and nothing else to do loses its
     // rows to the daily idle prune instead.
-    if (deps.projectMemoryEnabled === false) return 0;
+    const tasks = tasksAllowedBySettings(deps);
+    if (tasks.length === 0) return 0;
     const now = deps.now ?? Date.now();
-    const due = planDueTasks(deps.db, deps.projectIdentity, deps.tasks, now);
+    const due = planDueTasks(deps.db, deps.projectIdentity, tasks, now);
     if (due.length === 0) return 0;
 
     // Pre-lease gate: cheap filter so we don't even acquire a lease for a task
@@ -726,6 +797,9 @@ export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<numb
         groups.set(kind, arr);
     }
 
-    await Promise.all([...groups.values()].map((group) => runDomainGroup(deps, group)));
-    return gated.length;
+    const staleSlots = await Promise.all(
+        [...groups.values()].map((group) => runDomainGroup(deps, group)),
+    );
+    if (deps.signal?.aborted) return 0;
+    return gated.length - staleSlots.reduce((total, count) => total + count, 0);
 }

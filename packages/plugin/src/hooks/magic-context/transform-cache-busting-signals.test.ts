@@ -46,11 +46,13 @@ import {
     markWhitespaceAssistantTagInert,
 } from "../../features/magic-context/storage-tags";
 import { createTagger } from "../../features/magic-context/tagger";
+import { __test as decisionLog } from "../../features/magic-context/transform-decision-log";
 import type { ContextUsage } from "../../features/magic-context/types";
 import { canConsumeDeferredOnThisPass } from "./cache-busting-signals";
 import { registerActiveCompartmentRun } from "./compartment-runner";
 import { createChatMessageHook } from "./hook-handlers";
 import * as prefixRenderer from "./inject-compartments";
+import { requestPendingMaterialization } from "./pending-materialization";
 import { createTransform } from "./transform";
 
 /**
@@ -199,7 +201,7 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         });
         await transform({}, { messages: buildSimpleMessages(sessionId) });
         historyRefreshSessions.add(sessionId);
-        pendingMaterializationSessions.add(sessionId);
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         const lift = blockCompartmentRun(sessionId);
 
         try {
@@ -293,7 +295,7 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
 
         try {
             historyRefreshSessions.add(sessionId);
-            pendingMaterializationSessions.add(sessionId);
+            requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
             await transform({}, { messages: buildSimpleMessages(sessionId) });
             expect(historyRefreshSessions.has(sessionId)).toBe(false);
             expect(pendingMaterializationSessions.has(sessionId)).toBe(false);
@@ -332,7 +334,7 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         });
         await transform({}, { messages: buildSimpleMessages(sessionId) });
         const lift = blockCompartmentRun(sessionId);
-        pendingMaterializationSessions.add(sessionId);
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
 
         try {
             await transform({}, { messages: buildSimpleMessages(sessionId) });
@@ -758,7 +760,7 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
             protectedTokens: 0,
         });
 
-        pendingMaterializationSessions.add(sessionId);
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         await transform({}, { messages: sourceMessages(true, true) });
         expect(getTrailingBlankDecisions(db, sessionId).get("blank-owner")).toBe("strip");
         const toolTag = getTagsBySession(db, sessionId).find(
@@ -829,9 +831,17 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         expect(replayAssistant).toEqual(foldAssistant);
     });
 
-    it("Astra xhigh -> high keeps the next defer pass byte-identical and pending", async () => {
-        useTempDataHome("ctx-astra-variant-defer-");
-        const sessionId = "ses-astra-variant-defer";
+    it.each([
+        ["anthropic", "claude-sonnet-5-5"],
+        ["anthropic", "claude-haiku-5-5"],
+        ["anthropic", "claude-fable-5-2"],
+        ["anthropic", "claude-mythos-5-1"],
+        ["anthropic", "claude-mythos-5-2"],
+        ["anthropic", "claude-opus-5-5"],
+        ["openai-codex", "gpt-6-astra"],
+    ])("OpenCode %s/%s effort change leaves queued work deferred", async (providerID, modelID) => {
+        useTempDataHome("ctx-effort-defer-");
+        const sessionId = `ses-effort-${modelID}`;
         const db = openDatabase();
         const historyRefreshSessions = new Set<string>();
         const systemPromptRefreshSessions = new Set<string>();
@@ -869,8 +879,8 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         });
         await hook({
             sessionID: sessionId,
-            variant: "xhigh",
-            model: { providerID: "openai-codex", modelID: "gpt-6-astra" },
+            variant: "high",
+            model: { providerID, modelID },
         });
         await transform({}, { messages: buildSimpleMessages(sessionId) });
         const beforeFlip = buildSimpleMessages(sessionId);
@@ -880,17 +890,21 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
 
         await hook({
             sessionID: sessionId,
-            variant: "high",
-            model: { providerID: "github-copilot", modelID: "gpt-6-astra" },
+            variant: "xhigh",
+            model: { providerID, modelID },
         });
+        expect({
+            history: historyRefreshSessions.size,
+            systemPrompt: systemPromptRefreshSessions.size,
+            materialization: pendingMaterializationSessions.size,
+        }).toEqual({ history: 0, systemPrompt: 0, materialization: 0 });
+        shouldExecute.mockClear();
         const afterFlip = buildSimpleMessages(sessionId);
         await transform({}, { messages: afterFlip });
         const afterHash = createHash("sha256").update(JSON.stringify(afterFlip)).digest("hex");
 
         expect(afterHash).toBe(beforeHash);
-        expect(historyRefreshSessions.size).toBe(0);
-        expect(systemPromptRefreshSessions.size).toBe(0);
-        expect(pendingMaterializationSessions.size).toBe(0);
+        expect(decisionLog.getPending(sessionId)).toBeUndefined();
         expect(getPendingOps(db, sessionId)).toHaveLength(1);
         expect(shouldExecute).toHaveBeenCalled();
     });
@@ -1110,7 +1124,8 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         useTempDataHome("ctx-busting-test15-");
         const sessionId = "ses-explicit-drain";
         const historyRefreshSessions = new Set<string>([sessionId]);
-        const pendingMaterializationSessions = new Set<string>([sessionId]);
+        const pendingMaterializationSessions = new Set<string>();
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         const deferredHistoryRefreshSessions = new Set<string>([sessionId]);
         const deferredMaterializationSessions = new Set<string>([sessionId]);
         const transform = createTransform({
@@ -1183,7 +1198,7 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         try {
             await transform({}, { messages: buildSimpleMessages(sessionId) });
             historyRefreshSessions.add(sessionId);
-            pendingMaterializationSessions.add(sessionId);
+            requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
             const passA = buildSimpleMessages(sessionId);
             await transform({}, { messages: passA });
             passAText = JSON.stringify(passA[0]);
@@ -1268,7 +1283,8 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         useTempDataHome("ctx-busting-test20-");
         const sessionId = "ses-test20";
         const historyRefreshSessions = new Set<string>([sessionId]);
-        const pendingMaterializationSessions = new Set<string>([sessionId]);
+        const pendingMaterializationSessions = new Set<string>();
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         const deferredHistoryRefreshSessions = new Set<string>([sessionId]);
         const deferredMaterializationSessions = new Set<string>([sessionId]);
         const transform = createTransform({
@@ -1338,7 +1354,7 @@ describe("three-set cache-busting refactor (Oracle review 2026-04-26)", () => {
         const lift = blockCompartmentRun(sessionId);
         await transform({}, { messages: buildSimpleMessages(sessionId) });
         historyRefreshSessions.add(sessionId);
-        pendingMaterializationSessions.add(sessionId);
+        requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         const passA = buildSimpleMessages(sessionId);
         try {
             await transform({}, { messages: passA });

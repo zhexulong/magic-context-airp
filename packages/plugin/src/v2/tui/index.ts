@@ -1,9 +1,18 @@
 import { createElement, spread } from "@opentui/solid";
+import { loadPluginConfigDetailed } from "../../config";
 import { COMPACTION_ENABLED_PATH } from "../../config/agent-disable";
+import type { ConflictResult } from "../../shared/conflict-detector";
 import { log } from "../../shared/logger";
+import {
+    detectOpenCode2Conflicts,
+    formatOpenCode2ConflictNotice,
+} from "../../shared/opencode2-conflicts";
 import { pluginPackageVersion } from "../../shared/plugin-package-version";
 import type { SidebarSnapshot, StatusDetail } from "../../shared/rpc-types";
-import { buildUnavailableStatusView } from "../../shared/status-view";
+import {
+    buildUnavailableStatusView,
+    checkpointInstructionStatusText,
+} from "../../shared/status-view";
 import { statusVersionNotice } from "../../shared/status-view-check";
 import { compactionOffSidebarRows, nativeCompactionContextLabel } from "../../tui/compaction-off";
 import {
@@ -49,6 +58,9 @@ function compactTokens(value: number): string {
  */
 export function sidebarText(snapshot: SidebarSnapshot | undefined): string {
     if (!snapshot) return "Magic Context · loading…";
+    const warnings = [snapshot.lastTransformError, snapshot.projectBindingWarning]
+        .filter(Boolean)
+        .map((text) => `Warning: ${text}`);
     if (snapshot.compaction_enabled === false) {
         return [
             "Magic Context",
@@ -57,7 +69,7 @@ export function sidebarText(snapshot: SidebarSnapshot | undefined): string {
             ...(snapshot.readySmartNoteCount > 0
                 ? [`Smart Notes ${snapshot.readySmartNoteCount} ready`]
                 : []),
-            ...(snapshot.lastTransformError ? [`Warning: ${snapshot.lastTransformError}`] : []),
+            ...warnings,
         ].join("\n");
     }
     const pressure =
@@ -70,7 +82,7 @@ export function sidebarText(snapshot: SidebarSnapshot | undefined): string {
         `Context ${pressure}`,
         `Historian ${historian} · C:${snapshot.compartmentCount}`,
         `Memories ${snapshot.memoryBlockCount}/${snapshot.memoryCount} · Q:${snapshot.pendingOpsCount}`,
-        ...(snapshot.lastTransformError ? [`Warning: ${snapshot.lastTransformError}`] : []),
+        ...warnings,
     ].join("\n");
 }
 
@@ -99,6 +111,8 @@ export function statusText(
         | "configAdoptedAt"
         | "configReloadFailure"
         | "lastTransformError"
+        | "projectBindingWarning"
+        | "checkpointInstructions"
     >,
 ): string {
     const context =
@@ -116,6 +130,9 @@ export function statusText(
         `Compartments: ${detail.compartmentCount}`,
         `Memories: ${detail.memoryBlockCount} injected / ${detail.memoryCount} stored`,
         `Pending reductions: ${detail.pendingOpsCount}`,
+        ...(detail.checkpointInstructions?.tokens
+            ? [`Instructions: ${checkpointInstructionStatusText(detail.checkpointInstructions)}`]
+            : []),
         `Harness: opencode2`,
         ...(detail.configGeneration === undefined
             ? []
@@ -128,6 +145,7 @@ export function statusText(
               ]
             : []),
         ...(detail.lastTransformError ? [`Warning: ${detail.lastTransformError}`] : []),
+        ...(detail.projectBindingWarning ? [`Warning: ${detail.projectBindingWarning}`] : []),
     ].join("\n");
 }
 
@@ -157,7 +175,11 @@ export function statusTextFor(status: StatusDetailResult): string {
         historianRunning: status.extras.historianRunning,
         lastTransformError: status.extras.lastTransformError,
     });
-    return notice ? `${notice}\n${text}` : text;
+    return [
+        ...(notice ? [notice] : []),
+        text,
+        ...(status.source.dreamerSkipped ?? []).map((reason) => `Dreamer skipped: ${reason}`),
+    ].join("\n");
 }
 
 function currentSessionID(context: V2TuiContext): string | null {
@@ -167,8 +189,74 @@ function currentSessionID(context: V2TuiContext): string | null {
 
 type JsxFactory = (type: string, props: Record<string, unknown>) => unknown;
 
+/**
+ * The config read behind the terminal's conflict check, replaceable so a test
+ * can make the check itself fail. Read only: the server process owns the
+ * runtime settings a full load applies.
+ */
+export const v2TuiConflictCheck = {
+    loadConfig: (directory: string) => loadPluginConfigDetailed(directory, false).config,
+};
+
+/**
+ * The conflict that turned Magic Context off for this terminal's project, or
+ * null when there is none. The server makes the same decision through the same
+ * function at its setup and then starts nothing, so this terminal must not wait
+ * on a server that never comes. A failed check is logged and treated as no
+ * conflict, which leaves the terminal exactly as it is without one.
+ */
+function startupConflict(directory: string): ConflictResult | null {
+    try {
+        const config = v2TuiConflictCheck.loadConfig(directory);
+        // The server checks for conflicts only when Magic Context is enabled in
+        // its config; when it is switched off there is no conflict to report.
+        if (!config.enabled) return null;
+        const result = detectOpenCode2Conflicts(directory, config);
+        return result.hasConflict ? result : null;
+    } catch (error) {
+        log("[magic-context] v2 TUI conflict check failed; continuing without it", error);
+        return null;
+    }
+}
+
+/**
+ * The terminal for a project where Magic Context is off because of a conflict:
+ * one alert with the reasons when the terminal starts, and a sidebar that says
+ * Magic Context is off and why in place of a panel that would look running.
+ * There is no Magic Context server for this project, so nothing here opens its
+ * RPC client or notification socket.
+ */
+function setupConflictNotice(
+    context: V2TuiContext,
+    jsx: JsxFactory,
+    conflict: ConflictResult,
+): () => void {
+    const notice = formatOpenCode2ConflictNotice(conflict);
+    const unregisterSlot = context.ui.slot({
+        append: "sidebar.content",
+        render: () => jsx("text", { children: notice.sidebar }),
+    });
+    const dialogFailed = (error: unknown) =>
+        log("[magic-context] v2 TUI conflict dialog could not be shown", error);
+    try {
+        // Not awaited: the alert resolves only when the person closes it, and
+        // setup has to return to the host before that.
+        void Promise.resolve(
+            context.ui.dialog.alert({ title: notice.title, message: notice.message }),
+        ).catch(dialogFailed);
+    } catch (error) {
+        dialogFailed(error);
+    }
+    log(
+        `[magic-context] v2 TUI: Magic Context is off for this project: ${conflict.reasons.join("; ")}`,
+    );
+    return () => unregisterSlot();
+}
+
 export async function setupWithJsx(context: V2TuiContext, jsx: JsxFactory): Promise<() => void> {
     const directory = context.location?.directory ?? context.data.location.default().directory;
+    const conflict = startupConflict(directory);
+    if (conflict) return setupConflictNotice(context, jsx, conflict);
     // The server command registry is the single /ctx-* registration for OpenCode 2.
     // This TUI handles its notifications; a keymap slash layer would duplicate the
     // palette entries and would not be available to clients without a TUI.

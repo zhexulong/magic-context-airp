@@ -9,9 +9,14 @@ import {
 } from "@magic-context/core/shared/rpc-utils";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
+import { checkLocalEmbeddingRuntime } from "../lib/embedding-runtime";
 import {
+    getOpenCodeLoadedPluginInstallRoots,
+    getOpenCodePluginCacheRoots,
+    getOpenCodePluginInstallRoots,
     getOpenCodeV2PluginCacheSlot,
     OPENCODE_PLUGIN_NAME,
+    openCodeV2SlotSpec,
     readOpenCodeV2CachedPluginVersion,
     readReferencedOpenCodePluginSpecs,
 } from "../lib/opencode-plugin-cache";
@@ -89,7 +94,7 @@ describe("doctor OpenCode 2 plugin cache check against the config", () => {
     }
 
     it("reports a stale @latest slot as one info line when the config loads a local path", () => {
-        const { slot } = makeNpmCache("0.31.2");
+        const { npm, slot } = makeNpmCache("0.31.2");
         const removed: string[] = [];
         const result = checkOpenCodeV2PluginCache(
             {
@@ -102,7 +107,7 @@ describe("doctor OpenCode 2 plugin cache check against the config", () => {
                 }),
             },
             {
-                slot,
+                npmCacheDir: npm,
                 probe: () => ({ status: "in_use", pids: [4242] }),
                 remove: (path) => removed.push(path),
             },
@@ -122,28 +127,28 @@ describe("doctor OpenCode 2 plugin cache check against the config", () => {
     });
 
     it("still warns about a stale @latest slot an @latest entry loads", () => {
-        const { slot } = makeNpmCache("0.31.2");
+        const { npm, slot } = makeNpmCache("0.31.2");
         const result = checkOpenCodeV2PluginCache(
             {
                 latestVersion: "0.47.0",
                 hostFiles: [],
                 referencedSpecs: references({ plugins: [`${OPENCODE_PLUGIN_NAME}@latest`] }),
             },
-            { slot, probe: free },
+            { npmCacheDir: npm, probe: free },
         );
         expect(result).toEqual({ action: "stale", slot, cached: "0.31.2", latest: "0.47.0" });
         expect(collect(result).lines.map((line) => line.kind)).toContain("warn");
     });
 
     it("treats the @latest slot as unused when the entry pins a version", () => {
-        const { slot } = makeNpmCache("0.31.2");
+        const { npm } = makeNpmCache("0.31.2");
         const result = checkOpenCodeV2PluginCache(
             {
                 latestVersion: "0.47.0",
                 hostFiles: [],
                 referencedSpecs: references({ plugin: [`${OPENCODE_PLUGIN_NAME}@0.45.0`] }),
             },
-            { slot, probe: free },
+            { npmCacheDir: npm, probe: free },
         );
         expect(result.action).toBe("unused");
         const { lines } = collect(result);
@@ -154,10 +159,11 @@ describe("doctor OpenCode 2 plugin cache check against the config", () => {
     });
 
     it("says nothing about a missing slot the config does not load", () => {
-        const slot = getOpenCodeV2PluginCacheSlot(join(tempDir(), "npm"));
+        const npm = join(tempDir(), "npm");
+        const slot = getOpenCodeV2PluginCacheSlot(npm);
         const result = checkOpenCodeV2PluginCache(
             { latestVersion: "0.47.0", hostFiles: [], referencedSpecs: new Set() },
-            { slot, probe: free },
+            { npmCacheDir: npm, probe: free },
         );
         expect(result).toEqual({ action: "not_found", slot, unused: true });
         expect(collect(result).lines).toEqual([]);
@@ -166,22 +172,22 @@ describe("doctor OpenCode 2 plugin cache check against the config", () => {
 
 describe("doctor OpenCode 2 plugin cache check", () => {
     it("reports a cached install older than latest without --fix and leaves it", () => {
-        const { slot } = makeNpmCache("0.42.6");
+        const { npm, slot } = makeNpmCache("0.42.6");
         const result = checkOpenCodeV2PluginCache(
             { latestVersion: "0.43.1", hostFiles: [] },
-            { slot, probe: free },
+            { npmCacheDir: npm, probe: free },
         );
         expect(result).toEqual({ action: "stale", slot, cached: "0.42.6", latest: "0.43.1" });
         expect(existsSync(slot)).toBe(true);
     });
 
     it("clears only Magic Context's @latest slot under --fix", () => {
-        const { slot, neighbours } = makeNpmCache("0.42.6");
+        const { npm, slot, neighbours } = makeNpmCache("0.42.6");
         const probed: unknown[] = [];
         const result = checkOpenCodeV2PluginCache(
             { fix: true, latestVersion: "0.43.1", hostFiles: ["/x/opencode.db"] },
             {
-                slot,
+                npmCacheDir: npm,
                 probe: (targets) => {
                     probed.push(targets);
                     return { status: "free" };
@@ -196,10 +202,10 @@ describe("doctor OpenCode 2 plugin cache check", () => {
     });
 
     it("never clears while an OpenCode process holds the database or slot", () => {
-        const { slot } = makeNpmCache("0.42.6");
+        const { npm, slot } = makeNpmCache("0.42.6");
         const result = checkOpenCodeV2PluginCache(
             { fix: true, latestVersion: "0.43.1", hostFiles: [] },
-            { slot, probe: () => ({ status: "in_use", pids: [4242] }) },
+            { npmCacheDir: npm, probe: () => ({ status: "in_use", pids: [4242] }) },
         );
         expect(result).toEqual({
             action: "in_use",
@@ -212,10 +218,13 @@ describe("doctor OpenCode 2 plugin cache check", () => {
     });
 
     it("never clears when use cannot be ruled out", () => {
-        const { slot } = makeNpmCache("0.42.6");
+        const { npm, slot } = makeNpmCache("0.42.6");
         const result = checkOpenCodeV2PluginCache(
             { fix: true, latestVersion: "0.43.1", hostFiles: [] },
-            { slot, probe: () => ({ status: "unknown", reason: "could not run lsof (ENOENT)" }) },
+            {
+                npmCacheDir: npm,
+                probe: () => ({ status: "unknown", reason: "could not run lsof (ENOENT)" }),
+            },
         );
         expect(result.action).toBe("in_use_unknown");
         expect(existsSync(slot)).toBe(true);
@@ -223,10 +232,10 @@ describe("doctor OpenCode 2 plugin cache check", () => {
 
     it("leaves a current or newer install alone, even under --fix", () => {
         for (const cached of ["0.43.1", "0.44.0-beta.1"]) {
-            const { slot } = makeNpmCache(cached);
+            const { npm, slot } = makeNpmCache(cached);
             const result = checkOpenCodeV2PluginCache(
                 { fix: true, latestVersion: "0.43.1", hostFiles: [] },
-                { slot, probe: free },
+                { npmCacheDir: npm, probe: free },
             );
             expect(result.action).toBe("up_to_date");
             expect(existsSync(slot)).toBe(true);
@@ -234,29 +243,29 @@ describe("doctor OpenCode 2 plugin cache check", () => {
     });
 
     it("preserves the slot when latest is unknown unless --force", () => {
-        const { slot } = makeNpmCache("0.42.6");
+        const { npm, slot } = makeNpmCache("0.42.6");
         expect(
             checkOpenCodeV2PluginCache(
                 { fix: true, latestVersion: null, hostFiles: [] },
-                { slot, probe: free },
+                { npmCacheDir: npm, probe: free },
             ).action,
         ).toBe("check_unavailable");
         expect(existsSync(slot)).toBe(true);
         expect(
             checkOpenCodeV2PluginCache(
                 { force: true, latestVersion: null, hostFiles: [] },
-                { slot, probe: free },
+                { npmCacheDir: npm, probe: free },
             ),
         ).toMatchObject({ action: "cleared", forced: true });
         expect(existsSync(slot)).toBe(false);
     });
 
     it("reports no install when the slot is missing", () => {
-        const slot = getOpenCodeV2PluginCacheSlot(join(tempDir(), "npm"));
+        const npm = join(tempDir(), "npm");
         expect(
             checkOpenCodeV2PluginCache(
                 { fix: true, latestVersion: "0.43.1", hostFiles: [] },
-                { slot },
+                { npmCacheDir: npm },
             ).action,
         ).toBe("not_found");
     });
@@ -270,7 +279,7 @@ describe("doctor OpenCode 2 plugin cache check", () => {
                 warn: (m) => lines.push(`warn ${m}`),
                 info: (m) => lines.push(`info ${m}`),
             },
-            { reportMissing: true },
+            { reportMissing: true, platform: "linux" },
         );
         // An available update warns but doesn't fail doctor: it isn't a broken install.
         expect(outcome).toEqual({ fixed: false, issue: false });
@@ -279,6 +288,50 @@ describe("doctor OpenCode 2 plugin cache check", () => {
         expect(lines.join("\n")).toContain("ctrl+u");
         expect(lines.join("\n")).toContain("`opencode plugin update`");
         expect(lines.join("\n")).toContain("doctor --fix");
+    });
+
+    it("prints the same stale advice per system, without doctor --fix on Windows", () => {
+        const slot =
+            "C:\\Users\\me\\.cache\\opencode\\npm\\@cortexkit\\opencode-magic-context@latest";
+        const adviceFor = (platform: NodeJS.Platform, distTag?: string) => {
+            const lines: string[] = [];
+            reportOpenCodeV2PluginCache(
+                {
+                    action: "stale",
+                    slot,
+                    cached: "0.49.34",
+                    latest: "0.49.52",
+                    ...(distTag ? { distTag } : {}),
+                },
+                {
+                    pass: (m) => lines.push(`pass ${m}`),
+                    warn: (m) => lines.push(`warn ${m}`),
+                    info: (m) => lines.push(`info ${m}`),
+                },
+                { reportMissing: true, platform },
+            );
+            return lines;
+        };
+        const warning =
+            "warn OpenCode 2 is running an outdated Magic Context (cached: 0.49.34, latest: 0.49.52); OpenCode does not install new releases on its own";
+        const fromOpenCode =
+            "info   To upgrade, update it from OpenCode: open /plugins, select Magic Context and press ctrl+u (ctrl+r only re-checks), or run `opencode plugin update`,";
+        for (const platform of ["linux", "darwin"] as const) {
+            expect(adviceFor(platform)).toEqual([
+                warning,
+                fromOpenCode,
+                "info   or quit OpenCode (including `opencode service stop`) and run `magic-context doctor --fix`.",
+            ]);
+        }
+        // doctor --fix cannot prove the slot unused on Windows and would leave it in place.
+        expect(adviceFor("win32")).toEqual([
+            warning,
+            fromOpenCode,
+            `info   or quit OpenCode and delete ${slot}; the next start installs the current release.`,
+        ]);
+        expect(adviceFor("win32", "beta").at(-1)).toEndWith(
+            "; the next start installs the current beta release.",
+        );
     });
 });
 
@@ -335,7 +388,7 @@ describe("doctor OpenCode 2 plugin cache check for dist-tag entries", () => {
         writeGeneration(betaSlot, "1790000000000", OPENCODE_PLUGIN_NAME, "0.44.0-beta.1");
         const result = checkOpenCodeV2PluginCache(
             { fix: true, latestVersion: "0.44.0-beta.3", distTag: "beta", hostFiles: [] },
-            { slot: betaSlot, probe: free },
+            { npmCacheDir: npm, probe: free },
         );
         expect(result).toMatchObject({ action: "cleared", distTag: "beta" });
         expect(existsSync(betaSlot)).toBe(false);
@@ -464,4 +517,149 @@ it("Windows host probe never spawns lsof and uses process and exclusive lock evi
         __resetRpcIdentityTestHooks();
         db.close();
     }
+});
+
+describe("doctor local embedding runtime on OpenCode 2", () => {
+    /** An XDG cache root with OpenCode 2 slots `@latest` (two generations) and `@beta`. */
+    function withCache(run: (cache: string, npm: string) => void): void {
+        const cache = tempDir();
+        const npm = join(cache, "opencode", "npm");
+        const latest = getOpenCodeV2PluginCacheSlot(npm);
+        writeGeneration(latest, "1790000000000", OPENCODE_PLUGIN_NAME, "0.48.0");
+        writeGeneration(latest, "1790000000001", OPENCODE_PLUGIN_NAME, "0.49.24");
+        writeGeneration(
+            getOpenCodeV2PluginCacheSlot(npm, "beta"),
+            "1790000000002",
+            OPENCODE_PLUGIN_NAME,
+            "0.50.0-beta.1",
+        );
+        const previous = process.env.XDG_CACHE_HOME;
+        process.env.XDG_CACHE_HOME = cache;
+        try {
+            run(cache, npm);
+        } finally {
+            if (previous === undefined) delete process.env.XDG_CACHE_HOME;
+            else process.env.XDG_CACHE_HOME = previous;
+        }
+    }
+
+    it("inspects the newest generation of the configured slot first, then the other copies", () => {
+        withCache((cache, npm) => {
+            const latest = join(getOpenCodeV2PluginCacheSlot(npm), "1790000000001");
+            const beta = join(getOpenCodeV2PluginCacheSlot(npm, "beta"), "1790000000002");
+            const v1 = [
+                join(cache, "opencode", "packages", `${OPENCODE_PLUGIN_NAME}@latest`),
+                join(cache, "opencode", "packages", OPENCODE_PLUGIN_NAME),
+            ];
+            expect(getOpenCodePluginInstallRoots("v2", { plugin: [OPENCODE_PLUGIN_NAME] })).toEqual(
+                [latest, beta, ...v1],
+            );
+            expect(
+                getOpenCodePluginInstallRoots("v2", {
+                    plugins: [{ package: `${OPENCODE_PLUGIN_NAME}@beta` }],
+                }),
+            ).toEqual([beta, latest, ...v1]);
+            // OpenCode 1 keeps its own `packages/` roots first.
+            expect(getOpenCodePluginInstallRoots("v1", null)).toEqual([...v1, latest, beta]);
+        });
+    });
+
+    it("finds the installed OpenCode 2 copy that OpenCode 1's cache roots never see", () => {
+        withCache((_cache, npm) => {
+            const newest = join(getOpenCodeV2PluginCacheSlot(npm), "1790000000001");
+            // Before, doctor looked only in OpenCode 1's `packages/` roots, found
+            // nothing and reported the runtime as unverified.
+            expect(checkLocalEmbeddingRuntime(getOpenCodePluginCacheRoots()).state).toBe("unknown");
+            const status = checkLocalEmbeddingRuntime(
+                getOpenCodePluginInstallRoots("v2", null),
+                "linux",
+                "x64",
+                "native",
+            );
+            expect(status.state).not.toBe("unknown");
+            expect(JSON.stringify(status)).toContain(
+                JSON.stringify(join(newest, "node_modules", "onnxruntime-node")).slice(1, -1),
+            );
+        });
+    });
+
+    it("names a range spec's slot the way OpenCode 2 does on Windows", () => {
+        expect(openCodeV2SlotSpec(">=0.49 <1", "win32")).toBe("_=0.49 _1");
+        expect(openCodeV2SlotSpec(">=0.49 <1", "linux")).toBe(">=0.49 <1");
+        expect(openCodeV2SlotSpec("latest", "win32")).toBe("latest");
+        const npm = join(tempDir(), "opencode", "npm");
+        const ranged = join(npm, "@cortexkit", "opencode-magic-context@_=0.49");
+        writeGeneration(ranged, "1790000000003", OPENCODE_PLUGIN_NAME, "0.49.24");
+        writeGeneration(getOpenCodeV2PluginCacheSlot(npm), "1", OPENCODE_PLUGIN_NAME, "0.49.24");
+        const roots = getOpenCodePluginInstallRoots(
+            "v2",
+            { plugin: [`${OPENCODE_PLUGIN_NAME}@>=0.49`] },
+            npm,
+            "win32",
+        );
+        expect(roots[0]).toBe(join(ranged, "1790000000003"));
+    });
+
+    it("checks only the copy the host loads, so a healthy unused copy cannot hide a broken one", () => {
+        withCache((cache, npm) => {
+            const latest = join(getOpenCodeV2PluginCacheSlot(npm), "1790000000001");
+            const beta = join(getOpenCodeV2PluginCacheSlot(npm, "beta"), "1790000000002");
+            const v1 = join(cache, "opencode", "packages", OPENCODE_PLUGIN_NAME);
+            // The unused `@beta` slot and an OpenCode 1 copy have a working
+            // native runtime; the loaded `@latest` copy has none.
+            for (const root of [beta, v1]) {
+                const binDir = join(
+                    root,
+                    "node_modules",
+                    "onnxruntime-node",
+                    "bin",
+                    "napi-v6",
+                    "win32",
+                    "x64",
+                );
+                mkdirSync(binDir, { recursive: true });
+                writeFileSync(
+                    join(root, "node_modules", "onnxruntime-node", "package.json"),
+                    JSON.stringify({
+                        name: "onnxruntime-node",
+                        version: "1.23.0",
+                        main: "index.js",
+                    }),
+                );
+                writeFileSync(
+                    join(root, "node_modules", "onnxruntime-node", "index.js"),
+                    "module.exports = {};\n",
+                );
+                writeFileSync(join(binDir, "onnxruntime_binding.node"), "stub");
+            }
+            const check = (roots: string[]) =>
+                checkLocalEmbeddingRuntime(roots, "win32", "x64", "native").state;
+            // Every copy at once: the first healthy one wins (the false green).
+            expect(check(getOpenCodePluginInstallRoots("v2", null))).toBe("ok");
+            const installs = getOpenCodeLoadedPluginInstallRoots("v2", {
+                plugin: [OPENCODE_PLUGIN_NAME],
+            });
+            expect(installs.loaded).toEqual([latest]);
+            expect(installs.others).toContain(beta);
+            expect(installs.others).toContain(v1);
+            expect(check(installs.loaded)).not.toBe("ok");
+            // With `@beta` configured, the host loads that slot instead.
+            const onBeta = getOpenCodeLoadedPluginInstallRoots("v2", {
+                plugin: [`${OPENCODE_PLUGIN_NAME}@beta`],
+            });
+            expect(onBeta.loaded).toEqual([beta]);
+            expect(check(onBeta.loaded)).toBe("ok");
+            // A configured slot that is not installed is unverified, not ok.
+            const missing = getOpenCodeLoadedPluginInstallRoots("v2", {
+                plugin: [`${OPENCODE_PLUGIN_NAME}@0.1.0`],
+            });
+            expect(missing.loaded).toEqual([]);
+            expect(check(missing.loaded)).toBe("unknown");
+            // On OpenCode 1 the `packages/` tree is what loads.
+            const onV1 = getOpenCodeLoadedPluginInstallRoots("v1", null);
+            expect(onV1.loaded).toEqual(getOpenCodePluginCacheRoots());
+            expect(onV1.others).toEqual([latest, beta]);
+            expect(check(onV1.loaded)).toBe("ok");
+        });
+    });
 });

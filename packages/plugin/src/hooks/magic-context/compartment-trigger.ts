@@ -2,22 +2,45 @@ import {
     getLastCompartmentEndMessage,
     getLastCompartmentEndMessageId,
 } from "../../features/magic-context/compartment-storage";
+import {
+    claimHistoryGapCheck,
+    clearHistoryGapMark,
+    type HistoryGapAdmission,
+    readHistoryGapMark,
+    recordHistoryGapAdmission,
+} from "../../features/magic-context/history-gap-recovery";
 import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     deriveTagLoadFloor,
     getActiveTagsBySession,
+    getOverflowState,
     getPendingOps,
     getTriggerTagTokenUpperBound,
     loadProtectedTailMeta,
 } from "../../features/magic-context/storage";
+import {
+    EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
+    getHistorianFailureState,
+} from "../../features/magic-context/storage-meta-persisted";
 import { tryGetReasoningTokenEstimatesByMessage } from "../../features/magic-context/storage-tags";
 import type { ContextUsage, SessionMeta, TagEntry } from "../../features/magic-context/types";
 import { escalationBands } from "../../shared/escalation-bands";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import { contentTagOwnerMessageId } from "../../shared/tag-owner-id";
-import { hasReclaimRide, type ReclaimRideSignals, reclaimRideLabel } from "./cache-busting-signals";
-import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import {
+    hasReclaimRide,
+    type ReclaimRidePermissionGate,
+    type ReclaimRideSignals,
+    reclaimRideLabel,
+    reclaimRidePermitted,
+} from "./cache-busting-signals";
+import { readExecuteReclaimState, writeExecuteReclaimState } from "./execute-reclaim";
+import {
+    type HistorianDrainSkipReporter,
+    isHistorianDrainBudgetSpent,
+} from "./historian-drain-gate";
+import { shouldWaitForNewHistorianHistory } from "./historian-history-wait";
 import {
     createDefaultBoundarySnapshotForTests,
     getRawHistoryEligibility,
@@ -26,10 +49,12 @@ import {
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
 import {
+    getRawSessionMessageOrdinalCount,
     primeInMemoryTailRawMessageCache,
     primeTailRawMessageCache,
     readSessionChunk,
     withRawSessionMessageCache,
+    withTriggerRawReadMeasurement,
 } from "./read-session-chunk";
 import {
     buildInMemoryTailRawMessages,
@@ -43,7 +68,6 @@ import { modelAcceptsEmptyContent } from "./sentinel";
 const PROACTIVE_TRIGGER_OFFSET_PERCENTAGE = 2;
 const POST_DROP_TARGET_RATIO = 0.75;
 const MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE = 6_000;
-const MIN_PROACTIVE_TAIL_MESSAGE_COUNT = 12;
 const MIN_HISTORIAN_FOLD_TOKENS = 250;
 const DEFAULT_MIN_COMMIT_CLUSTERS_FOR_TRIGGER = 3;
 const TAIL_SIZE_TRIGGER_MULTIPLIER = 3;
@@ -53,7 +77,7 @@ export { BLOCK_UNTIL_DONE_PERCENTAGE, MIN_HISTORIAN_FOLD_TOKENS, POST_DROP_TARGE
 
 export interface CompartmentTriggerResult {
     shouldFire: boolean;
-    reason?: "projected_headroom" | "force_band" | "commit_clusters" | "tail_size";
+    reason?: "projected_headroom" | "force_band" | "commit_clusters" | "tail_size" | "history_gap";
     /**
      * The protected-tail boundary snapshot the decision was computed from.
      * Present whenever the tail inspection ran. Callers that start the
@@ -224,6 +248,7 @@ function estimateProjectedPostDropPercentage(
     clearedReasoningThroughTag: number | undefined,
     canClearReasoning: boolean,
     liveBudgetCutoff?: number,
+    eligiblePendingDropTagIds?: ReadonlySet<number>,
 ): number | null {
     // Denominator must include both text/tool bytes and reasoning bytes to match the numerator
     const totalActiveBytes = activeTags.reduce(
@@ -236,7 +261,9 @@ function estimateProjectedPostDropPercentage(
 
     // 1. Pending user-queued drops (from ctx_reduce) — include both text and reasoning bytes
     //    because dropping a message tag also clears its associated reasoning parts
-    const pendingDrops = getPendingOps(db, sessionId).filter((op) => op.operation === "drop");
+    const pendingDrops = getPendingOps(db, sessionId).filter(
+        (op) => op.operation === "drop" && eligiblePendingDropTagIds?.has(op.tagId) === true,
+    );
     const pendingDropTagIds = new Set(pendingDrops.map((op) => op.tagId));
     if (pendingDrops.length > 0) {
         droppableBytes += activeTags
@@ -301,8 +328,9 @@ function estimateProjectedPostDropPercentage(
 interface TailInfo {
     nextStartOrdinal: number;
     hasNewRawHistory: boolean;
+    noRawBeyondSummary?: true;
     hasProtectedEligibleHead: boolean;
-    isMeaningful: boolean;
+    proactiveAdmission?: "has_more" | "true_raw" | "formatted";
     tokenEstimate: number;
     /**
      * True when the TC chunk scan exhausted its token budget before reaching
@@ -321,7 +349,6 @@ const TAIL_INFO_DEFAULTS: TailInfo = {
     nextStartOrdinal: 1,
     hasNewRawHistory: false,
     hasProtectedEligibleHead: false,
-    isMeaningful: false,
     tokenEstimate: 0,
     chunkHasMore: false,
     trueRawEligibleTokens: 0,
@@ -336,6 +363,27 @@ function resolveBoundaryContextLimit(usage: ContextUsage, fallbackContextLimit?:
     return 128_000;
 }
 
+function scanFormattedHead(
+    db: Database,
+    sessionId: string,
+    triggerBudget: number,
+    offset: number,
+    eligibleEnd: number,
+) {
+    const seed = sessionDecisionCalibration(db, sessionId);
+    const sourceRatio = Math.max(seed.proseRatio, seed.toolsRatio);
+    const scanBudget = Math.floor(
+        Math.max(MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE, triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER) /
+            sourceRatio,
+    );
+    const chunk = readSessionChunk(sessionId, scanBudget, offset, eligibleEnd);
+    return {
+        tokenEstimate: Math.ceil(chunk.tokenEstimate * sourceRatio),
+        chunkHasMore: chunk.hasMore,
+        commitClusterCount: chunk.commitClusterCount,
+    };
+}
+
 function getUnsummarizedTailInfo(
     db: Database,
     sessionId: string,
@@ -345,6 +393,7 @@ function getUnsummarizedTailInfo(
     contextLimit?: number,
     inMemoryTail?: InMemoryTailSource,
     taggerFloor = 0,
+    liftLivePromptFloor = false,
 ): TailInfo {
     return withRawSessionMessageCache(() => {
         try {
@@ -386,7 +435,11 @@ function getUnsummarizedTailInfo(
 
             const rawEligibility = getRawHistoryEligibility(db, sessionId);
             if (!rawEligibility.hasRawBeyondLastCompartment) {
-                return { ...TAIL_INFO_DEFAULTS, nextStartOrdinal: rawEligibility.offset };
+                return {
+                    ...TAIL_INFO_DEFAULTS,
+                    nextStartOrdinal: rawEligibility.offset,
+                    noRawBeyondSummary: true,
+                };
             }
 
             const boundary =
@@ -401,6 +454,7 @@ function getUnsummarizedTailInfo(
                           usage,
                           usageSource: "live",
                           taggerFloor,
+                          liftLivePromptFloor,
                       });
             const hasProtectedEligibleHead =
                 boundary.offset <
@@ -415,39 +469,32 @@ function getUnsummarizedTailInfo(
                 };
             }
 
-            const seed = sessionDecisionCalibration(db, sessionId);
-            const sourceRatio = Math.max(seed.proseRatio, seed.toolsRatio);
-            const scanBudget = Math.floor(
-                Math.max(
-                    MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE,
-                    triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER,
-                ) / sourceRatio,
-            );
-            const chunk = readSessionChunk(
+            const formatted = scanFormattedHead(
+                db,
                 sessionId,
-                scanBudget,
+                triggerBudget,
                 rawEligibility.offset,
                 boundary.eligibleEndOrdinal,
             );
-            const calibratedPostDropTokens = Math.ceil(chunk.tokenEstimate * sourceRatio);
             const hasMinNarratableContent =
-                chunk.hasMore || calibratedPostDropTokens >= MIN_HISTORIAN_FOLD_TOKENS;
-            const isMeaningful =
-                hasMinNarratableContent &&
-                (chunk.hasMore ||
-                    boundary.trueRawEligibleTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
-                    calibratedPostDropTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE ||
-                    chunk.messageCount >= MIN_PROACTIVE_TAIL_MESSAGE_COUNT);
+                formatted.chunkHasMore || formatted.tokenEstimate >= MIN_HISTORIAN_FOLD_TOKENS;
+            const proactiveAdmission = !hasMinNarratableContent
+                ? undefined
+                : formatted.chunkHasMore
+                  ? "has_more"
+                  : boundary.trueRawEligibleTokens >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE
+                    ? "true_raw"
+                    : formatted.tokenEstimate >= MIN_PROACTIVE_TAIL_TOKEN_ESTIMATE
+                      ? "formatted"
+                      : undefined;
 
             return {
                 nextStartOrdinal: rawEligibility.offset,
                 hasNewRawHistory: true,
                 hasProtectedEligibleHead,
-                isMeaningful,
-                tokenEstimate: Math.ceil(chunk.tokenEstimate * sourceRatio),
-                chunkHasMore: chunk.hasMore,
+                proactiveAdmission,
+                ...formatted,
                 trueRawEligibleTokens: boundary.trueRawEligibleTokens,
-                commitClusterCount: chunk.commitClusterCount,
                 boundarySnapshot: boundary,
             };
         } catch (error) {
@@ -462,6 +509,12 @@ export function formatProjectedPostDropPercentage(value: number | null): string 
 }
 
 export function checkCompartmentTrigger(
+    ...args: Parameters<typeof checkCompartmentTriggerImpl>
+): CompartmentTriggerResult {
+    return withTriggerRawReadMeasurement(args[1], () => checkCompartmentTriggerImpl(...args));
+}
+
+function checkCompartmentTriggerImpl(
     db: Database,
     sessionId: string,
     sessionMeta: SessionMeta,
@@ -476,8 +529,15 @@ export function checkCompartmentTrigger(
     inMemoryTail?: InMemoryTailSource | LazyInMemoryTailSource,
     taggerFloorOverride?: number,
     reasoningProjection?: ReasoningProjectionCapability,
-    reclaimRide?: ReclaimRideSignals,
+    reclaimRide?: ReclaimRideSignals & { permission?: ReclaimRidePermissionGate },
+    eligiblePendingDropTagIds?: ReadonlySet<number>,
+    primaryExecute = false,
+    drainBudgetUsagePercentage?: number,
+    reportDrainSkip?: HistorianDrainSkipReporter,
 ): CompartmentTriggerResult {
+    if (usage.percentage < executeThresholdPercentage) {
+        writeExecuteReclaimState(db, sessionId, { floorOrdinal: null, floorPromptId: null });
+    }
     if (sessionMeta.compartmentInProgress) {
         sessionLog(
             sessionId,
@@ -491,12 +551,22 @@ export function checkCompartmentTrigger(
             db,
             sessionId,
             usagePercentage: usage.percentage,
+            recoveryUsagePercentage: drainBudgetUsagePercentage,
+            reportSkip: reportDrainSkip,
             contextLimit: resolveBoundaryContextLimit(usage, contextLimit),
             executeThresholdPercentage,
         })
     )
         return { shouldFire: false };
 
+    let historyGapMark = readHistoryGapMark(db, sessionId);
+    const gapCoverageEnd = historyGapMark ? getLastCompartmentEndMessage(db, sessionId) : -1;
+    // A publication already covered the opened range. A restored mark must not
+    // get another run, even if an older writer brought its JSON back.
+    if (historyGapMark && gapCoverageEnd > historyGapMark.endOrdinal) {
+        clearHistoryGapMark(db, sessionId, historyGapMark.id);
+        historyGapMark = null;
+    }
     const lazyInMemoryTail = typeof inMemoryTail === "function" ? inMemoryTail : undefined;
     let resolvedInMemoryTail = typeof inMemoryTail === "function" ? undefined : inMemoryTail;
 
@@ -554,6 +624,9 @@ export function checkCompartmentTrigger(
     const proactiveFloorForGate = getProactiveCompartmentTriggerPercentage(
         executeThresholdPercentage,
     );
+    let cheapSkip:
+        | { eligibleUpperBound: number; persistedBound: number; untaggedUpperBound: number }
+        | undefined;
     if (usage.percentage < proactiveFloorForGate) {
         try {
             // Bound must include DROPPED tags: ctx_reduce/emergency drops
@@ -600,14 +673,7 @@ export function checkCompartmentTrigger(
                 // (commit_clusters). tail_size needs even more. Equality falls
                 // through to preserve the existing conservative < semantics.
                 if (eligibleUpperBound < triggerBudget) {
-                    const memorySuffix = resolvedInMemoryTail
-                        ? ` (persisted=${persistedBound}, untagged-memory≤${untaggedUpperBound})`
-                        : "";
-                    sessionLog(
-                        sessionId,
-                        `compartment trigger: cheap-skip at ${usage.percentage.toFixed(1)}% (below proactive floor ${proactiveFloorForGate}%) — live-tail upper bound ${eligibleUpperBound}${memorySuffix} < triggerBudget ${triggerBudget}; no size trigger possible, skipped full raw read`,
-                    );
-                    return { shouldFire: false };
+                    cheapSkip = { eligibleUpperBound, persistedBound, untaggedUpperBound };
                 }
             }
         } catch (error) {
@@ -620,6 +686,75 @@ export function checkCompartmentTrigger(
         }
     }
 
+    const forceMaterializationPercentage = escalationBands(
+        executeThresholdPercentage,
+    ).forceMaterializationPercentage;
+    let historyGapAdmission: HistoryGapAdmission | undefined;
+    // The mark may cause at most one full inspection per 60 seconds, and only
+    // after new messages arrive. Even the count probe is limited to one per
+    // interval; the ordinary size and pressure paths are never throttled.
+    if (historyGapMark && usage.percentage < forceMaterializationPercentage) {
+        const now = Date.now();
+        const checkedAt = historyGapMark.checkedAt;
+        if (
+            checkedAt === undefined ||
+            checkedAt > now ||
+            now - checkedAt >= EMERGENCY_DRAIN_FAILURE_BACKOFF_MS
+        ) {
+            const { failureCount, lastFailureAt } = getHistorianFailureState(db, sessionId);
+            const failedAt = lastFailureAt ?? 0;
+            const admittedRuns = historyGapMark.admittedRuns ?? 0;
+            const previousRunFailed =
+                failureCount > (historyGapMark.failureCountAtAdmission ?? failureCount);
+            // One failed run may earn a retry. A second failure returns this
+            // stretch to the ordinary triggers instead of retrying forever.
+            if (previousRunFailed && admittedRuns >= 2) {
+                clearHistoryGapMark(db, sessionId, historyGapMark.id);
+                historyGapMark = null;
+            } else if (
+                failedAt <= 0 ||
+                failedAt > now ||
+                now - failedAt >= EMERGENCY_DRAIN_FAILURE_BACKOFF_MS
+            ) {
+                const count =
+                    resolvedInMemoryTail?.absoluteMessageCount ??
+                    getRawSessionMessageOrdinalCount(sessionId);
+                if (count <= Math.max(0, gapCoverageEnd)) {
+                    clearHistoryGapMark(db, sessionId, historyGapMark.id);
+                } else {
+                    const inspectedCount = historyGapMark.inspectedCount ?? 0;
+                    const canAdmit = admittedRuns < 2 && (admittedRuns === 0 || previousRunFailed);
+                    const shouldInspect = canAdmit && count > inspectedCount;
+                    // A revert resets the frontier without inspecting a shorter tail.
+                    const nextFrontier =
+                        shouldInspect || count < inspectedCount ? count : inspectedCount;
+                    if (
+                        claimHistoryGapCheck(db, sessionId, historyGapMark, now, nextFrontier) &&
+                        shouldInspect
+                    ) {
+                        historyGapAdmission = {
+                            id: historyGapMark.id,
+                            checkedAt: now,
+                            admittedRuns: admittedRuns + 1,
+                            failureCount,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if (cheapSkip && !historyGapAdmission) {
+        const { eligibleUpperBound, persistedBound, untaggedUpperBound } = cheapSkip;
+        const memorySuffix = resolvedInMemoryTail
+            ? ` (persisted=${persistedBound}, untagged-memory≤${untaggedUpperBound})`
+            : "";
+        sessionLog(
+            sessionId,
+            `compartment trigger: cheap-skip at ${usage.percentage.toFixed(1)}% (below proactive floor ${proactiveFloorForGate}%) — live-tail upper bound ${eligibleUpperBound}${memorySuffix} < triggerBudget ${triggerBudget}; no size trigger possible, skipped full raw read`,
+        );
+        return { shouldFire: false };
+    }
+
     if (lazyInMemoryTail) {
         try {
             const policyVersion = loadProtectedTailMeta(db, sessionId).protectedTailPolicyVersion;
@@ -629,7 +764,7 @@ export function checkCompartmentTrigger(
         }
     }
 
-    const tailInfo = getUnsummarizedTailInfo(
+    let tailInfo = getUnsummarizedTailInfo(
         db,
         sessionId,
         triggerBudget,
@@ -639,7 +774,46 @@ export function checkCompartmentTrigger(
         resolvedInMemoryTail,
         taggerFloor,
     );
+    const markState = readExecuteReclaimState(db, sessionId);
+    const mark = markState.floorOrdinal;
+    const livePromptOrdinal = tailInfo.boundarySnapshot?.diagnostics?.livePromptFloor.ordinal;
+    let consumedFloorMark = false;
+    if (mark !== null) {
+        // A newer meaningful prompt releases the old head normally, rather than
+        // spending the escape on the new prompt. Reminder-only user messages do
+        // not advance the meaningful-user prompt's identity or ordinal.
+        const consumed = writeExecuteReclaimState(db, sessionId, {
+            floorOrdinal: null,
+            floorPromptId: null,
+        });
+        if (
+            consumed &&
+            mark === livePromptOrdinal &&
+            markState.floorPromptId ===
+                tailInfo.boundarySnapshot?.diagnostics?.livePromptFloor.messageId &&
+            usage.percentage >= executeThresholdPercentage
+        ) {
+            consumedFloorMark = true;
+            sessionLog(
+                sessionId,
+                `compartment trigger: live-prompt floor mark consumed at ${mark}`,
+            );
+            tailInfo = getUnsummarizedTailInfo(
+                db,
+                sessionId,
+                triggerBudget,
+                usage,
+                executeThresholdPercentage,
+                contextLimit,
+                resolvedInMemoryTail,
+                taggerFloor,
+                true,
+            );
+        }
+    }
     if (!tailInfo.hasNewRawHistory) {
+        if (historyGapMark && tailInfo.noRawBeyondSummary)
+            clearHistoryGapMark(db, sessionId, historyGapMark.id);
         // Diagnostic data collection is best-effort. The helpers can throw if
         // the OpenCode session DB is unavailable (e.g. in unit-test env or
         // when the harness has not yet wired a RawMessageProvider). A throw
@@ -662,6 +836,39 @@ export function checkCompartmentTrigger(
         return { shouldFire: false };
     }
 
+    const recovery = getOverflowState(db, sessionId).needsEmergencyRecovery;
+    if (tailInfo.boundarySnapshot && recovery) {
+        tailInfo.boundarySnapshot = { ...tailInfo.boundarySnapshot, recovery: true };
+    }
+    if (
+        tailInfo.boundarySnapshot &&
+        shouldWaitForNewHistorianHistory(tailInfo.boundarySnapshot, {
+            usagePercentage: usage.percentage,
+            emergency: recovery,
+        })
+    ) {
+        sessionLog(
+            sessionId,
+            "compartment trigger: waiting for new history after no forward progress",
+        );
+        return { shouldFire: false };
+    }
+
+    // A protected gap is still work: leave the mark for a later turn. Force
+    // admission and emergency scaling stay on their existing path below.
+    if (
+        historyGapAdmission &&
+        tailInfo.boundarySnapshot &&
+        hasRunnableCompartmentWindow(tailInfo.boundarySnapshot) &&
+        recordHistoryGapAdmission(db, sessionId, historyGapAdmission)
+    ) {
+        return {
+            shouldFire: true,
+            reason: "history_gap",
+            boundarySnapshot: tailInfo.boundarySnapshot,
+        };
+    }
+
     // Never project reclaimed reasoning unless this harness can actually clear
     // it from the provider wire. The OpenCode fallback shares the sentinel
     // predicate with the postprocess clearing path; Pi explicitly supplies its
@@ -678,16 +885,21 @@ export function checkCompartmentTrigger(
         sessionMeta.clearedReasoningThroughTag,
         canClearReasoning,
         reasoningProjection?.budgetCutoff,
+        eligiblePendingDropTagIds,
     );
     const relativePostDropTarget = executeThresholdPercentage * POST_DROP_TARGET_RATIO;
     // Queued drops need an existing cache-busting event to apply. A future history
-    // publication cannot justify skipping the historian that would produce it.
+    // publication cannot justify skipping the historian that would produce it,
+    // and neither can a ride this pass is not permitted to take: a pass held for
+    // recent signed thinking keeps its queued drops queued.
+    const ridePermitted =
+        reclaimRide !== undefined &&
+        (reclaimRide.permission
+            ? reclaimRidePermitted(reclaimRide, reclaimRide.permission)
+            : hasReclaimRide(reclaimRide));
     const rideLabel = reclaimRide ? reclaimRideLabel(reclaimRide) : "ride=none";
-    const dropsCanLand = reclaimRide !== undefined && hasReclaimRide(reclaimRide);
+    const dropsCanLand = ridePermitted;
 
-    const forceMaterializationPercentage = escalationBands(
-        executeThresholdPercentage,
-    ).forceMaterializationPercentage;
     // Force only at the threshold-derived band; below it the proactive path retains precedence.
     if (usage.percentage >= forceMaterializationPercentage) {
         if (
@@ -715,11 +927,19 @@ export function checkCompartmentTrigger(
             return { shouldFire: false };
         }
 
-        sessionLog(
-            sessionId,
-            `compartment trigger: force-firing at ${usage.percentage.toFixed(1)}% (projected post-drop ${formatProjectedPostDropPercentage(projectedPostDropPercentage)})`,
-        );
+        const admittedBy = recovery
+            ? "overflow_recovery"
+            : usage.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE
+              ? "emergency_95"
+              : "force_band";
+        const logForceFire = (trueRawTokens: number, formattedTokens: number | "unavailable") => {
+            sessionLog(
+                sessionId,
+                `compartment trigger: force-firing at ${usage.percentage.toFixed(1)}% (projected post-drop ${formatProjectedPostDropPercentage(projectedPostDropPercentage)}) admittedBy=${admittedBy} trueRawTokens=${trueRawTokens} formattedTokens=${formattedTokens}`,
+            );
+        };
         if (tailInfo.boundarySnapshot && hasRunnableCompartmentWindow(tailInfo.boundarySnapshot)) {
+            logForceFire(tailInfo.trueRawEligibleTokens, tailInfo.tokenEstimate);
             return {
                 shouldFire: true,
                 reason: "force_band",
@@ -738,7 +958,7 @@ export function checkCompartmentTrigger(
                     absoluteMessageCount: resolvedInMemoryTail.absoluteMessageCount,
                 });
             }
-            return resolveOpenCodeProtectedTailBoundary({
+            const boundary = resolveOpenCodeProtectedTailBoundary({
                 db,
                 sessionId,
                 mode: "trigger",
@@ -747,14 +967,31 @@ export function checkCompartmentTrigger(
                 usage,
                 usageSource: "live",
                 emergencyTailScale: scale,
+                recovery,
             });
+            if (!hasRunnableCompartmentWindow(boundary)) return null;
+            let formattedTokens: number | "unavailable";
+            try {
+                formattedTokens = scanFormattedHead(
+                    db,
+                    sessionId,
+                    triggerBudget,
+                    boundary.offset,
+                    boundary.eligibleEndOrdinal,
+                ).tokenEstimate;
+            } catch {
+                // A diagnostic scan must not block emergency progress.
+                formattedTokens = "unavailable";
+            }
+            logForceFire(boundary.trueRawEligibleTokens, formattedTokens);
+            return boundary;
         });
-        if (hasRunnableCompartmentWindow(scaledBoundary)) {
+        if (scaledBoundary) {
             return { shouldFire: true, reason: "force_band", boundarySnapshot: scaledBoundary };
         }
         sessionLog(
             sessionId,
-            "compartment trigger: force_band skipped — raw exists but protected head genuinely empty after emergency tail scale",
+            "compartment trigger: force_band skipped — no protected head meets summary admission after emergency tail scale",
         );
         return { shouldFire: false };
     }
@@ -770,7 +1007,7 @@ export function checkCompartmentTrigger(
     ) {
         sessionLog(
             sessionId,
-            `compartment trigger: commit-cluster fire — ${tailInfo.commitClusterCount} clusters (min=${minClusters}), ~${tailInfo.tokenEstimate} tokens in eligible prefix`,
+            `compartment trigger: commit-cluster fire — ${tailInfo.commitClusterCount} clusters (min=${minClusters}) admittedBy=commit_clusters trueRawTokens=${tailInfo.trueRawEligibleTokens} formattedTokens=${tailInfo.tokenEstimate}`,
         );
         return {
             shouldFire: true,
@@ -800,9 +1037,10 @@ export function checkCompartmentTrigger(
         tailInfo.tokenEstimate >= triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER ||
         (tailInfo.chunkHasMore && tailInfo.tokenEstimate > 0)
     ) {
+        const admittedBy = tailInfo.chunkHasMore ? "has_more" : "formatted";
         sessionLog(
             sessionId,
-            `compartment trigger: tail-size fire — ~${tailInfo.tokenEstimate} TC-chunked tokens (hasMore=${tailInfo.chunkHasMore}, true-raw ~${tailInfo.trueRawEligibleTokens}) exceeds ${triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER} budget threshold`,
+            `compartment trigger: tail-size fire — budget threshold ${triggerBudget * TAIL_SIZE_TRIGGER_MULTIPLIER} admittedBy=${admittedBy} trueRawTokens=${tailInfo.trueRawEligibleTokens} formattedTokens=${tailInfo.tokenEstimate}`,
         );
         return {
             shouldFire: true,
@@ -835,17 +1073,55 @@ export function checkCompartmentTrigger(
         return { shouldFire: false };
     }
 
-    if (!tailInfo.hasProtectedEligibleHead || !tailInfo.isMeaningful) {
+    if (!tailInfo.hasProtectedEligibleHead || !tailInfo.proactiveAdmission) {
+        let floorOnly = false;
+        const boundary = tailInfo.boundarySnapshot;
+        const floor = boundary?.diagnostics?.livePromptFloor;
+        if (!consumedFloorMark && floor?.ordinal && floor.from > floor.to) {
+            const withoutFloor = getUnsummarizedTailInfo(
+                db,
+                sessionId,
+                triggerBudget,
+                usage,
+                executeThresholdPercentage,
+                contextLimit,
+                resolvedInMemoryTail,
+                taggerFloor,
+                true,
+            );
+            floorOnly =
+                withoutFloor.hasProtectedEligibleHead &&
+                withoutFloor.proactiveAdmission !== undefined;
+            if (
+                floorOnly &&
+                primaryExecute &&
+                usage.percentage >= executeThresholdPercentage &&
+                writeExecuteReclaimState(db, sessionId, {
+                    floorOrdinal: floor.ordinal,
+                    floorPromptId: floor.messageId ?? null,
+                })
+            ) {
+                sessionLog(
+                    sessionId,
+                    `compartment trigger: live-prompt floor mark set at ${floor.ordinal}`,
+                );
+            }
+        }
+        const refusal = floorOnly
+            ? `no eligible head (live-prompt floor at ${floor?.ordinal})`
+            : tailInfo.hasProtectedEligibleHead
+              ? "below meaningfulness"
+              : "no eligible head";
         sessionLog(
             sessionId,
-            `compartment trigger: not firing at ${usage.percentage.toFixed(1)}% because unsummarized tail from ${tailInfo.nextStartOrdinal} is too small`,
+            `compartment trigger: not firing at ${usage.percentage.toFixed(1)}% — ${refusal}; offset=${tailInfo.nextStartOrdinal} protectedStart=${boundary?.protectedTailStart ?? "none"} eligibleEnd=${boundary?.eligibleEndOrdinal ?? "none"} rawTokens=${tailInfo.trueRawEligibleTokens} chunkTokens=${tailInfo.tokenEstimate}`,
         );
         return { shouldFire: false };
     }
 
     sessionLog(
         sessionId,
-        `compartment trigger: proactive fire at ${usage.percentage.toFixed(1)}% (floor=${proactiveTriggerPercentage}% projected post-drop=${formatProjectedPostDropPercentage(projectedPostDropPercentage)} target=${relativePostDropTarget.toFixed(1)}%)`,
+        `compartment trigger: proactive fire at ${usage.percentage.toFixed(1)}% (floor=${proactiveTriggerPercentage}% projected post-drop=${formatProjectedPostDropPercentage(projectedPostDropPercentage)} target=${relativePostDropTarget.toFixed(1)}%) admittedBy=${tailInfo.proactiveAdmission} trueRawTokens=${tailInfo.trueRawEligibleTokens} formattedTokens=${tailInfo.tokenEstimate}`,
     );
     return {
         shouldFire: true,

@@ -1,7 +1,15 @@
 import {
 	createDbLkgPersistence,
+	loadPersistedLkgSlot,
 	saveLkgSlotToDb,
 } from "@magic-context/core/hooks/magic-context/lkg-persist";
+import {
+	clearLkgFenceProcessState,
+	lkgFenceRequiresRebuild,
+	lkgRecoveryFenceUnclean,
+	markLkgRecoveryDirty,
+	ownsLkgDirtyFence,
+} from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
 import { replayLkg } from "@magic-context/core/hooks/magic-context/lkg-replay";
 import {
 	captureSlot,
@@ -35,6 +43,8 @@ import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provid
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import { PiContextDeadlineError } from "./pi-context-budget";
+import { piProviderInput } from "./pi-provider-input";
 import type { PiMeasuredPrefixFit } from "./pi-raw-fallback";
 import { isPiSystemEntry } from "./system-entry-pi";
 
@@ -46,6 +56,8 @@ interface PiLkgInputSnapshot {
 }
 
 export interface PiLkgPassSnapshot {
+	/** Whether the request builder omits root completedAt and contextSnapshot fields. */
+	omitsBookkeeping?: boolean;
 	systemEntries?: readonly string[];
 	sessionId: string;
 	inputs: PiLkgInputSnapshot[];
@@ -73,7 +85,19 @@ export interface PiLkgSerializedOutput {
 	json: string;
 }
 
+export interface PiLkgRecoveryPrefix {
+	fenceRevision: string;
+	modelKey: string | null;
+	providerKey: string | null;
+	systemEntries?: readonly string[];
+	inputs: readonly PiLkgInputSnapshot[];
+	json: string;
+	outputEntryIds: readonly (string | null)[];
+	untaggedInputIds: ReadonlySet<string>;
+}
+
 interface PiLkgSessionState {
+	recoveryPrefix?: PiLkgRecoveryPrefix;
 	captureSequence: number;
 	syncCaptureRequired: boolean;
 	acceptedInputs: readonly PiLkgInputSnapshot[] | null;
@@ -208,9 +232,27 @@ export function clearPiLkgSessionState(sessionId: string): void {
 	const state = piLkgSessionStates.get(sessionId);
 	if (state) state.captureSequence += 1;
 	piLkgSessionStates.delete(sessionId);
+	clearLkgFenceProcessState(sessionId);
 }
 
 export interface PiLkgCoordinator {
+	/** Retain the AgentMessage[] sent during recovery without reading tag assignments or allocating numbers. */
+	noteRecovery(
+		snapshot: PiLkgPassSnapshot,
+		messages: readonly unknown[],
+		entryIds?: readonly (string | null)[],
+	): void;
+	recoveryEntryIds(
+		snapshot: PiLkgPassSnapshot,
+		onStage?: PiLkgStageObserver,
+	): (string | null)[];
+	recoveryFor(
+		snapshot: PiLkgPassSnapshot,
+		onStage?: PiLkgStageObserver,
+	): {
+		prefix?: PiLkgRecoveryPrefix;
+		rebuildReason?: string;
+	};
 	beginPass(args: {
 		sessionId: string;
 		messages: readonly unknown[];
@@ -223,6 +265,7 @@ export interface PiLkgCoordinator {
 	replay(
 		snapshot: PiLkgPassSnapshot,
 		parentOf?: (id: string) => string | null | undefined,
+		onStage?: PiLkgStageObserver,
 	): PiLkgReplayResult;
 	/** Provider evidence for a healthy output, without performing a replay. */
 	measureOutgoingPrefix(
@@ -234,13 +277,17 @@ export interface PiLkgCoordinator {
 		/** Publish served identities inside the synchronous last-good request transaction. */
 		publishServedNumbers?: () => void;
 		assertCurrentPass?: () => void;
+		onCommitted?: (slot: LkgSlot) => void;
 		snapshot: PiLkgPassSnapshot;
 		outputMessages: readonly unknown[];
 		outputEntryIds?: readonly (string | null | undefined)[];
 		cacheBusting: boolean;
+		releaseRecovery?: boolean;
 		hostEnvelopeSignature?: string;
 	}): PiLkgSerializedOutput | undefined;
 }
+
+type PiLkgStageObserver = Parameters<typeof replayLkg>[0]["onStage"];
 
 /** A request that cannot be saved for replay can still be served with its admitted tag numbers recorded. */
 export class PiLkgUncapturable extends Error {
@@ -513,15 +560,59 @@ function omitsRootBookkeeping(
 	return typeof api === "string" && bookkeepingOmittingApis.has(api);
 }
 
-function piProviderInput(message: unknown): unknown {
-	if (!message || typeof message !== "object" || Array.isArray(message))
-		return message;
-	// Called only for the explicit constructors above. Exclude their two omitted
-	// root bookkeeping fields, never identically named nested tool arguments.
-	const descriptors = Object.getOwnPropertyDescriptors(message);
-	delete descriptors.completedAt;
-	delete descriptors.contextSnapshot;
-	return Object.create(Object.getPrototypeOf(message), descriptors);
+/** Rebuild retry input from session entries only when every message matches its pre-render snapshot. */
+export function restorePiLkgInputForFit(
+	snapshot: PiLkgPassSnapshot | undefined,
+	branchEntries: readonly unknown[] | null | undefined,
+): unknown[] | undefined {
+	if (
+		!snapshot ||
+		snapshot.preparationFailure ||
+		!branchEntries ||
+		!snapshot.inputs.length
+	)
+		return;
+	const byId = new Map<string, unknown>();
+	for (const value of branchEntries) {
+		const entry = value as {
+			type?: unknown;
+			id?: unknown;
+			message?: unknown;
+		} | null;
+		if (entry?.type !== "message" || typeof entry.id !== "string") continue;
+		if (byId.has(entry.id)) return;
+		byId.set(entry.id, entry.message);
+	}
+	const input: unknown[] = [];
+	for (const saved of snapshot.inputs) {
+		if (!byId.has(saved.id)) return;
+		const message = byId.get(saved.id);
+		if (
+			!message ||
+			typeof message !== "object" ||
+			Array.isArray(message) ||
+			Object.hasOwn(message, "parts")
+		)
+			return;
+		const fields = plainJsonFields(
+			snapshot.omitsBookkeeping ? piProviderInput(message) : message,
+		);
+		if (
+			!fields ||
+			fields.length !== saved.fields.length ||
+			fields.some((field, i) => field !== saved.fields[i])
+		)
+			return;
+		input.push(message);
+	}
+	// Session entries can outlive the array the renderers edited. Copy only now,
+	// after checking every input against its pre-render snapshot. Extension-only
+	// and synthetic frames have no canonical entry and must not be guessed here.
+	try {
+		return structuredClone(input);
+	} catch {
+		return;
+	}
 }
 
 /** Compact JSON arrays preserve the exact serialized rows before their closing
@@ -565,16 +656,127 @@ export function createPiLkgCoordinator(
 		}
 		return state;
 	};
+	const recoveryFor: PiLkgCoordinator["recoveryFor"] = (snapshot, onStage) => {
+		const state = stateFor(snapshot.sessionId);
+		const prefix = state.recoveryPrefix;
+		if (!prefix) {
+			onStage?.("savedRequestLoad");
+			const slot = getSlot(snapshot.sessionId);
+			onStage?.("identityCheck");
+			if (lkgRecoveryFenceUnclean(snapshot.sessionId))
+				return { rebuildReason: "lkg_restart_rebuild" };
+			if (!slot) return {};
+			let durableSlot = slot;
+			if (!state.acceptedInputs) {
+				onStage?.("savedRequestLoad");
+				durableSlot = loadPersistedLkgSlot(db, snapshot.sessionId) ?? slot;
+				onStage?.("identityCheck");
+			}
+			return lkgFenceRequiresRebuild(
+				snapshot.sessionId,
+				durableSlot,
+				!!state.acceptedInputs,
+			)
+				? { rebuildReason: "lkg_restart_rebuild" }
+				: {};
+		}
+		onStage?.("savedRequestLoad");
+		const durableSlot =
+			loadPersistedLkgSlot(db, snapshot.sessionId) ??
+			getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
+		if (
+			snapshot.preparationFailure ||
+			!durableSlot ||
+			!ownsLkgDirtyFence(snapshot.sessionId, prefix.fenceRevision) ||
+			prefix.modelKey !== snapshot.modelKey ||
+			prefix.providerKey !== snapshot.providerKey ||
+			JSON.stringify(prefix.systemEntries) !==
+				JSON.stringify(snapshot.systemEntries) ||
+			exactReusablePrefix(snapshot.inputs, prefix.inputs) !==
+				prefix.inputs.length
+		)
+			return { rebuildReason: "lkg_recovery_input_rebuild" };
+		return { prefix };
+	};
+	const recoveryEntryIds: PiLkgCoordinator["recoveryEntryIds"] = (
+		snapshot,
+		onStage,
+	) => {
+		const anchor = snapshot.replayAnchorInputIndex;
+		onStage?.("savedRequestLoad");
+		const slot = getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
+		if (
+			snapshot.preparationFailure ||
+			anchor === null ||
+			!slot?.piOutputEntryIds
+		)
+			throw new PiLkgUncapturable(
+				"lkg_output_mapping_unavailable",
+				"Cannot retain recovered output ownership",
+			);
+		const surviving = new Set(snapshot.inputs.map((input) => input.id));
+		return [
+			...slot.piOutputEntryIds.filter((id) => id === null || surviving.has(id)),
+			...snapshot.inputs.slice(anchor + 1).map((input) => input.id),
+		];
+	};
+	const noteRecovery: PiLkgCoordinator["noteRecovery"] = (
+		snapshot,
+		messages,
+		entryIds,
+	) => {
+		const state = stateFor(snapshot.sessionId);
+		const slot = getSlot(snapshot.sessionId);
+		if (!slot)
+			throw new PiLkgUncapturable(
+				"lkg_miss",
+				"Cannot retain recovery without a saved request",
+			);
+		const anchor = snapshot.replayAnchorInputIndex;
+		if (anchor === null)
+			throw new PiLkgUncapturable(
+				"lkg_miss",
+				"Cannot retain recovery without an input anchor",
+			);
+		const outputEntryIds = entryIds ?? recoveryEntryIds(snapshot);
+		if (outputEntryIds.length !== messages.length)
+			throw new PiLkgUncapturable(
+				"lkg_output_mapping_unavailable",
+				"Recovered output ownership does not match the served array",
+			);
+		state.recoveryPrefix = {
+			fenceRevision: markLkgRecoveryDirty({
+				sessionId: snapshot.sessionId,
+				slot,
+				processLocalProof: !!state.acceptedInputs,
+				ownDirtyRevision: state.recoveryPrefix?.fenceRevision,
+			}),
+			modelKey: snapshot.modelKey,
+			providerKey: snapshot.providerKey,
+			systemEntries: snapshot.systemEntries,
+			inputs: snapshot.inputs,
+			json: JSON.stringify(messages),
+			outputEntryIds,
+			untaggedInputIds: new Set([
+				...(state.recoveryPrefix?.untaggedInputIds ?? []),
+				...snapshot.inputs.slice(anchor + 1).map((input) => input.id),
+			]),
+		};
+	};
 
 	const beginPass: PiLkgCoordinator["beginPass"] = (args) => {
+		const omitsBookkeeping = omitsRootBookkeeping(args);
 		const snapped = snapshotInputs(
 			args.messages,
 			args.entryIds,
-			omitsRootBookkeeping(args),
+			omitsBookkeeping,
 		);
 		const slot = getSlot(args.sessionId);
 		if (snapped.failure || !slot) {
 			return {
+				omitsBookkeeping,
 				sessionId: args.sessionId,
 				inputs: snapped.inputs,
 				preparationFailure: snapped.failure,
@@ -590,6 +792,7 @@ export function createPiLkgCoordinator(
 		);
 		if (stableAnchorIndex < 0) {
 			return {
+				omitsBookkeeping,
 				sessionId: args.sessionId,
 				inputs: snapped.inputs,
 				preparationFailure: null,
@@ -603,6 +806,7 @@ export function createPiLkgCoordinator(
 		const messageAnchorIndex = snapped.inputs[stableAnchorIndex]?.messageIndex;
 		if (messageAnchorIndex === undefined) {
 			return {
+				omitsBookkeeping,
 				sessionId: args.sessionId,
 				inputs: snapped.inputs,
 				preparationFailure: null,
@@ -615,6 +819,7 @@ export function createPiLkgCoordinator(
 		}
 		try {
 			return {
+				omitsBookkeeping,
 				sessionId: args.sessionId,
 				inputs: snapped.inputs,
 				preparationFailure: null,
@@ -628,6 +833,7 @@ export function createPiLkgCoordinator(
 			};
 		} catch {
 			return {
+				omitsBookkeeping,
 				sessionId: args.sessionId,
 				inputs: snapped.inputs,
 				preparationFailure: null,
@@ -703,10 +909,12 @@ export function createPiLkgCoordinator(
 			inputTokens: request.usage.inputTokens,
 			envelopeSignature: request.envelopeSignature,
 			appendedMessages,
+			previousMessages: JSON.parse(request.jsonPrefix) as unknown[],
 		};
 	};
-	const replay: PiLkgCoordinator["replay"] = (snapshot, parentOf) => {
+	const replay: PiLkgCoordinator["replay"] = (snapshot, parentOf, onStage) => {
 		if (snapshot.replayFailure) {
+			onStage?.("identityCheck");
 			if (snapshot.replayFailure === "lkg_invalidated_reshape") {
 				dropSlot(snapshot.sessionId, snapshot.replayFailure);
 				stateFor(snapshot.sessionId).acceptedInputs = null;
@@ -717,9 +925,12 @@ export function createPiLkgCoordinator(
 			snapshot.replayAnchorInputIndex === null ||
 			snapshot.pristineTail === null
 		) {
+			onStage?.("identityCheck");
 			return { ok: false, reason: "lkg_miss" };
 		}
+		onStage?.("savedRequestLoad");
 		const slot = getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		const start = slot?.inputIdSeq.indexOf(snapshot.inputs[0]?.id ?? "") ?? -1;
 		if (slot && start > 0) {
 			const ownership = slot.piOutputEntryIds;
@@ -752,8 +963,11 @@ export function createPiLkgCoordinator(
 			)
 				return { ok: false, reason: "lkg_content_mismatch" };
 			const removed = new Set(slot.inputIdSeq.slice(0, start));
+			onStage?.("replayRebuild");
 			const prefix = JSON.parse(slot.jsonPrefix) as MessageLike[];
+			onStage?.("identityCheck");
 			const measuredPrefix = measuredPrefixFor(snapshot, slot, parentOf);
+			onStage?.("replayRebuild");
 			return {
 				ok: true,
 				...(measuredPrefix ? { measuredPrefix } : {}),
@@ -799,8 +1013,10 @@ export function createPiLkgCoordinator(
 			// complete prior AgentMessage[] ending at a JSONL entry boundary, so its
 			// stable-id/content fences are the applicable seam proof.
 			skipSeamValidation: true,
+			...(onStage && { onStage }),
 		});
 		if (!result.ok) stateFor(snapshot.sessionId).acceptedInputs = null;
+		else onStage?.("identityCheck");
 		const measuredPrefix = result.ok
 			? measuredPrefixFor(snapshot, slot, parentOf)
 			: undefined;
@@ -1000,23 +1216,56 @@ export function createPiLkgCoordinator(
 						.slice(reusablePrefix)
 						.map((input) => signatureForFields(input.fields)),
 				];
-				const incremental = incrementalLkgContentDigests(
-					plan.inputs.map((input, index) => ({
-						id: input.id,
-						signature: inputContentSignatures[index] ?? "",
-						fields: input.fields,
-					})),
-					reusePrior
+				// Exact field validation above proves the prefix of our own accepted
+				// slot. A foreign/reloaded slot still needs the ordinary id/signature
+				// check, and legacy digest formats must never cross into a new slot.
+				const verifiedOwnPrefix =
+					reusePrior &&
+					digestPrior === state.acceptedSlot &&
+					reusePrior.slot.inputIdSeq.length === reusePrior.signatures.length &&
+					reusePrior.signatures.length ===
+						reusePrior.slot.inputContentDigests.length;
+				let digestPrefix = 0;
+				if (verifiedOwnPrefix && reusePrior) {
+					while (
+						digestPrefix < reusablePrefix &&
+						!isLegacyLkgDigest(
+							reusePrior.slot.inputContentDigests[digestPrefix] ?? "",
+						)
+					)
+						digestPrefix++;
+				}
+				const incremental =
+					verifiedOwnPrefix && reusePrior
 						? {
-								ids: reusePrior.slot.inputIdSeq.slice(0, reusablePrefix),
-								signatures: reusePrior.signatures.slice(0, reusablePrefix),
-								digests: reusePrior.slot.inputContentDigests.slice(
-									0,
-									reusablePrefix,
-								),
+								reusedPrefix: digestPrefix,
+								digests: [
+									...reusePrior.slot.inputContentDigests.slice(0, digestPrefix),
+									...plan.inputs
+										.slice(digestPrefix)
+										.map((input) => lkgContentDigestFromFields(input.fields)),
+								],
 							}
-						: undefined,
-				);
+						: incrementalLkgContentDigests(
+								plan.inputs.map((input, index) => ({
+									id: input.id,
+									signature: inputContentSignatures[index] ?? "",
+									fields: input.fields,
+								})),
+								reusePrior
+									? {
+											ids: reusePrior.slot.inputIdSeq.slice(0, reusablePrefix),
+											signatures: reusePrior.signatures.slice(
+												0,
+												reusablePrefix,
+											),
+											digests: reusePrior.slot.inputContentDigests.slice(
+												0,
+												reusablePrefix,
+											),
+										}
+									: undefined,
+							);
 				reusedPrefix = incremental.reusedPrefix;
 				if (
 					!args.publishServedNumbers &&
@@ -1056,6 +1305,19 @@ export function createPiLkgCoordinator(
 							plan.sessionId,
 							slot,
 							args.publishServedNumbers,
+							{
+								rebuild: args.releaseRecovery,
+								retainDirtyRevision: !args.releaseRecovery
+									? state.recoveryPrefix?.fenceRevision
+									: undefined,
+								onCommitted: () => {
+									args.onCommitted?.(slot);
+									// A dirty fence may still need readback, but only while the pass is live.
+									args.assertCurrentPass?.();
+								},
+								isLoadDeadline: (error) =>
+									error instanceof PiContextDeadlineError,
+							},
 						)
 					) {
 						throw new Error("Pi LKG/served publication failed");
@@ -1069,9 +1331,23 @@ export function createPiLkgCoordinator(
 				}
 				state.acceptedInputs = plan.inputs;
 				state.acceptedSlot = slot;
+				if (state.recoveryPrefix) {
+					state.recoveryPrefix = args.releaseRecovery
+						? undefined
+						: {
+								...state.recoveryPrefix,
+								inputs: plan.inputs,
+								json: plan.jsonPrefix,
+								outputEntryIds:
+									ownership ?? state.recoveryPrefix.outputEntryIds,
+							};
+				}
 				const persisted = args.publishServedNumbers
 					? true
-					: saveLkgSlotToDb(db, plan.sessionId, slot);
+					: saveLkgSlotToDb(db, plan.sessionId, slot, undefined, {
+							rebuild: args.releaseRecovery,
+							retainDirtyRevision: state.recoveryPrefix?.fenceRevision,
+						});
 				state.syncCaptureRequired = !persisted;
 				if (args.publishServedNumbers) noteCapturedRequest();
 			} catch (error) {
@@ -1131,6 +1407,9 @@ export function createPiLkgCoordinator(
 	};
 
 	return {
+		noteRecovery,
+		recoveryEntryIds,
+		recoveryFor,
 		beginPass(args) {
 			return {
 				...beginPass(args),
@@ -1139,8 +1418,8 @@ export function createPiLkgCoordinator(
 					.map((message) => JSON.stringify(message)),
 			};
 		},
-		replay(snapshot, parentOf) {
-			const result = replay(snapshot, parentOf);
+		replay(snapshot, parentOf, onStage) {
+			const result = replay(snapshot, parentOf, onStage);
 			if (!result.ok) return result;
 			const systems = result.messages
 				.filter(isPiSystemEntry)

@@ -1,6 +1,8 @@
 // Structural host boundary: importing the GA context types also augments global
 // Error with Effect's readonly ignore flag, breaking the co-published v1 types.
 // These are only the mutable request and promise-domain fields this adapter uses.
+import type { HiddenChildHost } from "../hidden-child-record";
+
 export interface V2Message {
     id?: string;
     role: string;
@@ -20,7 +22,7 @@ export interface SessionContext {
     system: Array<Record<string, unknown>>;
     tools: Record<string, { description: string; input: unknown }>;
     options: Record<string, unknown>;
-    result?: { summary: string };
+    result?: { summary: string; metadata?: { keepID?: string } };
 }
 export interface V2AgentEditor {
     update(
@@ -78,12 +80,18 @@ export interface V2CommandDomain {
 }
 
 export interface V2Context {
+    app?: { version?: string };
     /** OpenCode 2 keys a location by directory and, when one is set, workspace. */
     location: { directory: string; workspaceID?: string };
     agent: V2AgentDomain;
     /** Absent on hosts predating the command domain; registration is then skipped. */
     command?: V2CommandDomain;
-    event: { subscribe(options: { signal: AbortSignal }): AsyncIterable<unknown> };
+    event: {
+        subscribe(options: {
+            signal: AbortSignal;
+            types?: readonly string[];
+        }): AsyncIterable<unknown>;
+    };
     model: {
         list():
             | Promise<{
@@ -116,6 +124,11 @@ export interface V2Context {
     storage: {
         get(key: string): Promise<unknown>;
         set(key: string, value: unknown): Promise<void>;
+        remove?(key: string): Promise<void>;
+        scan?(options: { prefix: string; after?: string; limit?: number }): Promise<{
+            entries: readonly { key: string; value: unknown }[];
+            next?: string;
+        }>;
     };
     tool: {
         transform?(
@@ -152,17 +165,11 @@ export interface V2Context {
         ): Promise<unknown>;
     };
     session: {
-        create(input: {
-            title: string;
-            agent: string;
-            model: { providerID: string; id: string; variant?: string };
-            location: { directory: string };
-            metadata: { magic_context: "hidden-run"; role: "historian" | "dreamer" };
-            /** Kept only by hosts that also have the optional `session.remove` declared below. */
-            parentID?: string;
-            /** Session rules, evaluated after every rule of the session's agent. */
-            permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" }>;
-        }): Promise<{ id: string }>;
+        create(
+            input:
+                | Parameters<HiddenChildHost["create"]>[0]
+                | Parameters<NonNullable<HiddenChildHost["createHolder"]>>[0],
+        ): ReturnType<HiddenChildHost["create"]>;
         get(input: { sessionID: string }): Promise<{
             model?: { providerID: string; id: string; variant?: string };
             parentID?: string;
@@ -195,6 +202,16 @@ export interface V2Context {
                 model: { providerID: string; id: string };
                 kind: string;
                 response: Response;
+                request?: Request;
+            }) => Promise<void>,
+        ): Promise<unknown>;
+        hook(
+            name: "http.request",
+            callback: (draft: {
+                sessionID: string;
+                kind: string;
+                request: Request;
+                model?: { providerID: string; id: string };
             }) => Promise<void>,
         ): Promise<unknown>;
         hook(

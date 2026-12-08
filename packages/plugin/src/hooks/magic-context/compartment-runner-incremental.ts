@@ -1,24 +1,27 @@
 import { withContentLanguageDirective } from "../../agents/language-directive";
+import { prepareCompactionMarkerCandidates } from "../../features/magic-context/compaction-marker";
 import { embedAndStoreCompartmentChunks } from "../../features/magic-context/compartment-embedding";
 import { insertCompartmentEvents } from "../../features/magic-context/compartment-events";
 import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment-lease";
 import {
     appendCompartments,
     getCompartments,
+    getLastCompartmentEndMessage,
+    getLastCompartmentEndMessageId,
+    getNewestCompartmentIds,
 } from "../../features/magic-context/compartment-storage";
+import { externalHistorianFailureReason } from "../../features/magic-context/historian-failure-reason";
 import {
     embedPromotedFacts,
     promoteSessionFactsDurable,
 } from "../../features/magic-context/memory";
 import { historianSystemPromptForDomain } from "../../features/magic-context/memory/domain";
+import { buildPiRangeMemorySourceRef } from "../../features/magic-context/memory/source-exclusion";
 import {
     resolveProjectIdentity,
     shouldSkipHomeProjectMemory,
 } from "../../features/magic-context/memory/project-identity";
-import {
-    getMemoriesByProject,
-    ModuleMemoryAuthorityError,
-} from "../../features/magic-context/memory/storage-memory";
+import { ModuleMemoryAuthorityError } from "../../features/magic-context/memory/storage-memory";
 import {
     clearEmergencyDrainLatch,
     clearEmergencyRecovery,
@@ -46,10 +49,7 @@ import {
 import { updateSessionMeta } from "../../features/magic-context/storage-meta";
 import { insertPrimerCandidates } from "../../features/magic-context/storage-primers";
 import { getLatestHistorianInvocationId } from "../../features/magic-context/storage-subagent-invocations";
-import {
-    readCoordinateRebaseNotice,
-    recoverUnresolvedCompartments,
-} from "../../features/magic-context/store-generation-rebase";
+import { recoverUnresolvedCompartments } from "../../features/magic-context/store-generation-rebase";
 import { insertUserMemoryCandidates } from "../../features/magic-context/user-memory/storage-user-memory";
 import { normalizeSDKResponse } from "../../shared";
 import { describeError } from "../../shared/error-message";
@@ -68,25 +68,47 @@ import {
     prepareCompartmentDrops,
     queuePreparedCompartmentDrops,
 } from "./compartment-runner-drop-queue";
-import { runValidatedHistorianPass } from "./compartment-runner-historian";
+import {
+    configuredHistorianFallbacks,
+    runValidatedHistorianPass,
+} from "./compartment-runner-historian";
 import type { HiddenCompartmentRunnerDeps } from "./compartment-runner-types";
 import {
     buildHistorianFailureNotice,
     buildHistorianWindowTooSmallNotice,
     buildStoredCompartmentsInvalidNotice,
     HISTORIAN_BOUNDARY_HEALING_SLACK,
+    retainAnchoredHistorianFacts,
     shouldDiscardLastHistorianCompartment,
     validateChunkCoverage,
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { producerSourceLocalBudget } from "./derive-budgets";
+import { resolveHistorianDrainBudgetGeometry } from "./historian-drain-gate";
+import {
+    clearRepeatedHistorianFailureWarning,
+    takeRepeatedHistorianFailureWarning,
+} from "./historian-failure-report";
+import {
+    clearHistorianHistoryWait,
+    recordHistorianNoProgress,
+    shouldWaitForNewHistorianHistory,
+} from "./historian-history-wait";
 import {
     describeHistorianPromptTrim,
     fitHistorianPrompt,
     resolveHistorianProducerWindow,
 } from "./historian-prompt-fit";
 import {
+    beginHistorianInputAttempt,
+    createHistorianInputCheck,
+    HISTORIAN_INPUT_CHANGED,
+    type MessageInputDigests,
+    retainHistorianInputDigests,
+} from "./historian-publication-input";
+import {
     finishHistorianPublishStage,
+    logWeakTailFactPromotion,
     startHistorianPublishStage,
 } from "./historian-publish-stage-logger";
 import { snapTerminalCompartmentToServedRow } from "./host-served-rows";
@@ -99,6 +121,7 @@ import {
     producerWindowFailureReason,
 } from "./producer-window-guard";
 import {
+    type BoundarySnapshotValidationResult,
     createDefaultBoundarySnapshotForTests,
     describeBoundaryDiagnostics,
     hasRunnableCompartmentWindow,
@@ -108,18 +131,34 @@ import {
     validateBoundarySnapshot,
 } from "./protected-tail-boundary";
 import {
+    type OffThreadBoundaryValidation,
+    validateBoundarySnapshotOffThread,
+} from "./raw-exact-ordinal-read";
+import { decodeHistorianChunk, type HistorianReadCause } from "./raw-historian-read";
+import {
     getRawSessionTagKeysThrough,
     hasRawMessageProvider,
     hasRawSessionMessageById,
     prepareRawSessionOrdinals,
+    primeTailRawMessageCache,
+    rawMessageWorkerSource,
     readRawSessionMessageOrdinalById,
-    readRawSessionMessageRange,
     readSessionChunk,
+    resolveHistorianChunkStart,
+    type SessionChunk,
+    withRawSessionMessageCache,
 } from "./read-session-chunk";
-import { getMessageTimesFromOpenCodeDb } from "./read-session-db";
+import {
+    getMessageTimesFromOpenCodeDb,
+    openCodeDbExists,
+    withReadOnlySessionDb,
+} from "./read-session-db";
 import { estimateTokens } from "./read-session-formatting";
-import { isStrictGapHealingMessage } from "./read-session-raw";
+import { dropRawSessionOrdinalCheckpoints, RawOrdinalsNotReady } from "./read-session-raw";
 import { sendStatusNotification } from "./send-session-notification";
+import { nonNarrativeStoredGapRanges } from "./stored-compartment-gaps";
+
+export { nonNarrativeStoredGapRanges } from "./stored-compartment-gaps";
 
 const inconsistentProducerWindows = new Set<string>();
 function logInconsistentProducerWindowOnce(
@@ -139,41 +178,19 @@ function logInconsistentProducerWindowOnce(
 /** Suppress repeated historian failure notifications — at most once per 60 seconds per session */
 const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
 
-/**
- * The `facts_by_category_json` body: what the historian emitted, plus which promotion gate refused the rest.
- *
- * <p>
- * The two halves answer different questions and both are needed. The category tally says what was authored; the
- * rejection counts say why nothing became a Memory. `paired-verify-26` emitted six facts, promoted none, and its
- * store could not tell "no facts" from "six refused" - the only trace was one `[promotion]` line in a temp log.
- * `null` when there is neither, so a run that emitted nothing keeps the shape it had.
- * </p>
- */
-
-export function v2NonNarrativeStoredGapRanges(
-    db: HiddenCompartmentRunnerDeps["db"],
-    sessionId: string,
-    compartments: ReadonlyArray<{ startMessage: number; endMessage: number }>,
-): Array<{ start: number; end: number }> {
-    if (readCoordinateRebaseNotice(db, sessionId)?.generation !== "v2") return [];
-    const safeRanges: Array<{ start: number; end: number }> = [];
-    for (let index = 1; index < compartments.length; index += 1) {
-        const previous = compartments[index - 1];
-        const current = compartments[index];
-        if (!previous || !current) continue;
-        const start = previous.endMessage + 1;
-        const end = current.startMessage - 1;
-        if (end < start) continue;
-        const messages = readRawSessionMessageRange(sessionId, start, end);
-        const ordinals = new Set(messages.map((message) => message.ordinal));
-        const complete =
-            ordinals.size === end - start + 1 &&
-            messages.every((message) => isStrictGapHealingMessage(message));
-        if (complete) safeRanges.push({ start, end });
-    }
-    return safeRanges;
-}
 const lastHistorianAlertBySession = new Map<string, number>();
+const loggedStoredValidationFailures = new Map<string, Set<string>>();
+
+function logStoredValidationFailureOnce(sessionId: string, error: string): void {
+    // Ordinals vary as history changes; the failure class, not its coordinates,
+    // determines whether this session has already logged the problem.
+    const failureClass = error.split(" ", 2).join(" ");
+    const logged = loggedStoredValidationFailures.get(sessionId) ?? new Set<string>();
+    if (logged.has(failureClass)) return;
+    logged.add(failureClass);
+    loggedStoredValidationFailures.set(sessionId, logged);
+    sessionLog(sessionId, `historian failure: source=existing-validation reason="${error}"`);
+}
 
 /**
  * How long the historian waits before re-checking stored compartments that
@@ -202,6 +219,48 @@ function shouldSuppressHistorianAlert(sessionId: string): boolean {
     }
     lastHistorianAlertBySession.set(sessionId, Date.now());
     return false;
+}
+
+/**
+ * Whether a stale-snapshot detail proves the serving thread's ordinal ranks
+ * disagree with the exact read on a check that never moves by itself: one of
+ * the `offset`, `protectedTailStart` or `eligibleEnd` boundary id checks found
+ * a different message id at its ordinal, or the session shrank (deleted rows
+ * shift every later ordinal). The `last` id moves every turn as the live tail
+ * grows, so a changed last id alone never proves drift. Other stale reasons —
+ * stored compartments moved, raw content changed, the model or limit changed
+ * — say nothing about the ranks.
+ */
+export function isServingOrdinalDriftSignal(detail: string | undefined): boolean {
+    if (!detail) return false;
+    if (detail === "raw message count shrank") return true;
+    return /(?:offset|protectedTailStart|eligibleEnd) ordinal \d+ id changed$/.test(detail);
+}
+
+/**
+ * Refuse only a file-store session (OpenCode 1 reads straight from its store
+ * file; provider sessions on OpenCode 2, Pi and in-memory test stores keep
+ * no serving-thread ranks) whose stale detail is a drift signal from the
+ * check above. Anything else refreshes and adopts as before.
+ */
+function shouldRefuseStaleSnapshotForDrift(sessionId: string, detail: string | undefined): boolean {
+    if (hasRawMessageProvider(sessionId) || !openCodeDbExists()) return false;
+    return isServingOrdinalDriftSignal(detail);
+}
+
+/**
+ * Drop the serving thread's drifted ordinal ranks for a session so the next
+ * warm-up rebuilds them from a full scan. Only sessions read straight from
+ * the OpenCode 1 store file keep such ranks; provider sessions (OpenCode 2,
+ * Pi, in-memory test stores) have nothing to rebuild.
+ */
+function dropDriftedServingOrdinalRanks(sessionId: string, detail: string): void {
+    if (hasRawMessageProvider(sessionId) || !openCodeDbExists()) return;
+    withReadOnlySessionDb((reader) => dropRawSessionOrdinalCheckpoints(reader, sessionId));
+    sessionLog(
+        sessionId,
+        `historian: dropped drifted ordinal checkpoints after exact-read disagreement (${detail}); the next run rebuilds them from a full scan`,
+    );
 }
 
 export interface DanglingPublicationBoundary {
@@ -242,7 +301,10 @@ export function findDanglingPublicationBoundary(
 
 /** Clean up module-level session state on session deletion. */
 export function clearHistorianAlertState(sessionId: string): void {
+    clearHistorianHistoryWait(sessionId);
     lastHistorianAlertBySession.delete(sessionId);
+    loggedStoredValidationFailures.delete(sessionId);
+    clearRepeatedHistorianFailureWarning(sessionId);
 }
 
 export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Promise<void> {
@@ -266,7 +328,12 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
     // already waited for the canonical ordinal warm-up; this wait is normally
     // instant and covers a run started any other way.
     const ordinalsReady = await prepareRawSessionOrdinals(sessionId);
+    if (deps.isHistorianInstanceDisposed?.()) {
+        updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+        return;
+    }
     let completedSuccessfully = false;
+    let discardedRead = false;
     // Set at COMMIT of the publish transaction. From then on the new compartments are
     // durable and already signaled, so a later throw is a failed side step, not a
     // failed historian run.
@@ -298,7 +365,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             subagentInvocationId: invocationId,
             runKind: telemetry.runKind ?? "incremental",
             status: telemetry.status ?? "failed",
-            failureReason: telemetry.failureReason ?? null,
+            failureReason:
+                telemetry.failureReason ??
+                (telemetry.status === "failed" ? "provider_error" : null),
             chunkStartOrdinal: telemetry.chunkStartOrdinal ?? null,
             chunkEndOrdinal: telemetry.chunkEndOrdinal ?? null,
             unprocessedFrom: telemetry.unprocessedFrom ?? null,
@@ -328,6 +397,38 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         await sendStatusNotification(client, sessionId, message, getNotificationParams?.() ?? {});
     };
 
+    /**
+     * The notice for a failure this run has just counted: the repeated-failure
+     * warning when one is due (it has its own spacing, so the per-failure
+     * cooldown does not hold it back), otherwise `notice`.
+     */
+    const notifyCountedFailure = async (failureCount: number, notice: string): Promise<void> => {
+        let warning: string | null = null;
+        try {
+            warning = takeRepeatedHistorianFailureWarning({
+                db,
+                sessionId,
+                failureCount,
+                chunk:
+                    telemetry.chunkStartOrdinal != null && telemetry.chunkEndOrdinal != null
+                        ? { start: telemetry.chunkStartOrdinal, end: telemetry.chunkEndOrdinal }
+                        : undefined,
+                // This run writes its run record when it ends, after this notice.
+                unrecordedFailures: 1,
+            });
+        } catch (error) {
+            sessionLog(sessionId, "historian repeated-failure warning failed:", error);
+        }
+        if (!warning) {
+            await notifyHistorianIssue(notice);
+            return;
+        }
+        issueNotified = true;
+        lastHistorianAlertBySession.set(sessionId, Date.now());
+        sessionLog(sessionId, `historian repeated-failure warning sent: count=${failureCount}`);
+        await sendStatusNotification(client, sessionId, warning, getNotificationParams?.() ?? {});
+    };
+
     const truncateHistorianInputIfNeeded = (text: string, budget: number): string => {
         if (estimateTokens(text) <= budget) return text;
         let lo = 0;
@@ -353,11 +454,47 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         }
     };
 
+    // Exact ordinals that are not ready yet are a normal answer, not a historian
+    // failure: this start is skipped without a failure count, notice or backoff,
+    // and the next transform pass that fires the trigger starts it again.
+    let historianRunStarted = false;
+    const deferUntilOrdinalsReady = (reason: string): void => {
+        sessionLog(
+            sessionId,
+            `historian deferred: exact ordinals not ready (${reason}); a later pass starts it again`,
+        );
+        telemetry.status = "noop";
+        telemetry.failureReason = `ordinals_not_ready: ${reason}`;
+        rollbackDrainReservation();
+    };
+
+    const workerSource = rawMessageWorkerSource(sessionId);
+    const worker =
+        deps.boundarySnapshot?.mode === "manual-wrapup" ? undefined : workerSource?.historian;
+    const isCurrent = () =>
+        !deps.isHistorianInstanceDisposed?.() && rawMessageWorkerSource(sessionId) === workerSource;
+    const recordDisposedRun = () => {
+        telemetry.status = "noop";
+        telemetry.failureReason = "hidden_instance_disposed";
+    };
+    const deferWorkerRead = (reason: string, cause?: HistorianReadCause) => {
+        if (!isCurrent() || reason === "cancelled") return;
+        worker?.defer(sessionId);
+        sessionLog(
+            sessionId,
+            `historian: off-thread read deferred reason=${reason}${cause ? ` cause=${cause}` : ""}`,
+        );
+        telemetry.status = "noop";
+        telemetry.failureReason = `historian_read_not_ready: ${reason}`;
+    };
+
     updateSessionMeta(db, sessionId, { compartmentInProgress: true });
 
     try {
-        if (!ordinalsReady)
-            throw new Error("Session ordinals are warming; retry the historian shortly.");
+        if (!ordinalsReady) {
+            deferUntilOrdinalsReady("ordinal warm-up still running");
+            return;
+        }
         const openCodeDbResolution = resolveOpenCodeDbPath();
         if (!openCodeDbPathExists(openCodeDbResolution) && !hasRawMessageProvider(sessionId)) {
             telemetry.status = "noop";
@@ -376,7 +513,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
 
         let existingValidationError = validateStoredCompartments(
             priorCompartments,
-            v2NonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
+            nonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
         );
         // A compartment a store-projection rebase left unresolved keeps stale
         // ordinals that can overlap its neighbour. Stored rows in that state do
@@ -386,17 +523,18 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             existingValidationError !== null &&
             priorCompartments.some((compartment) => compartment.rebaseStatus === "unresolved");
         if (
-            unresolvedInvolved &&
             existingValidationError &&
             storedCompartmentFailureBackingOff(db, sessionId, existingValidationError)
         ) {
             // The same stored rows already failed this check recently. Nothing
             // but a rebuild changes them, so re-running now would only repeat
             // the failure and its notice.
-            sessionLog(
-                sessionId,
-                `historian no-op: stored compartments still invalid ("${existingValidationError}"); backing off`,
-            );
+            if (unresolvedInvolved) {
+                sessionLog(
+                    sessionId,
+                    `historian no-op: stored compartments still invalid ("${existingValidationError}"); backing off`,
+                );
+            }
             telemetry.status = "noop";
             telemetry.failureReason = `existing-validation backoff: ${existingValidationError}`;
             return;
@@ -415,43 +553,63 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 priorCompartments = getCompartments(db, sessionId);
                 existingValidationError = validateStoredCompartments(
                     priorCompartments,
-                    v2NonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
+                    nonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
                 );
             }
         }
         if (existingValidationError) {
-            sessionLog(
-                sessionId,
-                `historian failure: source=existing-validation reason="${existingValidationError}"`,
-            );
+            if (unresolvedInvolved) {
+                sessionLog(
+                    sessionId,
+                    `historian failure: source=existing-validation reason="${existingValidationError}"`,
+                );
+            } else {
+                logStoredValidationFailureOnce(sessionId, existingValidationError);
+            }
             // This is a real failure (stored compartments are corrupt) — record
             // it so `doctor --issue` and the >=95% abort path can see it.
             const failCount = incrementHistorianFailure(db, sessionId, existingValidationError);
             telemetry.failureReason = `existing-validation: ${existingValidationError}`;
+            retainDrainReservationForRetryThrottle = true;
             if (unresolvedInvolved) {
                 // Record the failure time like any other permanent historian
                 // failure, which is also what the backoff above measures from.
-                retainDrainReservationForRetryThrottle = true;
-                await notifyHistorianIssue(buildStoredCompartmentsInvalidNotice());
+                await notifyCountedFailure(failCount, buildStoredCompartmentsInvalidNotice());
             } else {
-                await notifyHistorianIssue(
+                await notifyCountedFailure(
+                    failCount,
                     buildHistorianFailureNotice(failCount, existingValidationError),
                 );
             }
             return;
         }
 
-        const offset =
-            priorCompartments.length > 0
-                ? priorCompartments[priorCompartments.length - 1].endMessage + 1
-                : 1;
+        // On OpenCode 1 the next chunk continues after the last summarized
+        // message id, so a stored end_message number that drifted below its id
+        // can neither skip nor repeat a message. Provider sessions, and an id
+        // a revert removed, keep the stored number, as before. The
+        // id read can outrun a cold or just-rebuilt rank cache and defer like
+        // any other unreadable ordinal.
+        let offset: number;
+        try {
+            offset = resolveHistorianChunkStart(
+                sessionId,
+                priorCompartments[priorCompartments.length - 1] ?? null,
+            );
+        } catch (error) {
+            if (error instanceof RawOrdinalsNotReady) {
+                deferUntilOrdinalsReady("chunk start unreadable");
+                return;
+            }
+            throw error;
+        }
 
-        let boundarySnapshot =
+        const initialBoundary =
             deps.boundarySnapshot ??
             (process.env.NODE_ENV === "test"
                 ? createDefaultBoundarySnapshotForTests(sessionId)
                 : null);
-        if (!boundarySnapshot) {
+        if (!initialBoundary) {
             telemetry.failureReason = "missing protected-tail boundary snapshot";
             sessionLog(
                 sessionId,
@@ -460,188 +618,460 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             rollbackDrainReservation();
             return;
         }
-        let validation =
-            boundarySnapshot.rawRangeFingerprint.length > 0
-                ? validateBoundarySnapshot({
-                      db,
-                      snapshot: boundarySnapshot,
-                      currentContextLimit:
-                          deps.currentContextLimit ?? boundarySnapshot.contextLimit,
-                  })
-                : { ok: true };
-        // In an active session the protected tail's newest message changes every
-        // turn (a fresh user/assistant message lands), so a snapshot captured at
-        // trigger time goes stale on the "last ordinal id" check by the time the
-        // historian actually runs — even though the ELIGIBLE HEAD (offset →
-        // eligibleEnd) it would compact is untouched. Left as-is the runner no-ops
-        // forever while the trigger refires each turn, and queued drop ops starve
-        // (observed in production: 27 consecutive stale-snapshot no-ops, 179
-        // pending drops, zero reduction). Re-resolve the boundary ONCE from the
-        // CURRENT session state and adopt the fresh snapshot when it still exposes
-        // a runnable head. This does NOT weaken the protected-tail guarantee: the
-        // refreshed snapshot recomputes protectedTailStart/eligibleEnd from the
-        // live messages, so the head can never include a message that now belongs
-        // to the current protected tail.
-        if (!validation.ok && validation.reason === "stale_snapshot") {
-            const refreshed = deps.refreshBoundarySnapshot
-                ? deps.refreshBoundarySnapshot(boundarySnapshot, validation)
-                : resolveOpenCodeProtectedTailBoundary({
-                      db,
-                      sessionId,
-                      mode: "incremental-runner",
-                      contextLimit: deps.currentContextLimit ?? boundarySnapshot.contextLimit,
-                      executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,
-                      usage: {
-                          percentage: boundarySnapshot.usagePercentage,
-                          inputTokens: boundarySnapshot.usageInputTokens,
-                      },
-                      usageSource: boundarySnapshot.usageSource,
-                      emergencyTailScale: boundarySnapshot.emergencyTailScale,
-                  });
-            if (refreshed && hasRunnableCompartmentWindow(refreshed)) {
-                sessionLog(
-                    sessionId,
-                    `historian: refreshed stale protected-tail snapshot at run time (was: ${validation.detail ?? "stale"}) — eligible head ${refreshed.offset}-${refreshed.eligibleEndOrdinal - 1}`,
-                );
-                boundarySnapshot = refreshed;
-                validation = { ok: true };
-            }
-        }
-        if (!validation.ok) {
+        let boundarySnapshot = initialBoundary;
+        let validation: BoundarySnapshotValidationResult = { ok: true };
+        let useFallback = worker?.useFallback(sessionId) ?? false;
+        if (useFallback) {
             sessionLog(
                 sessionId,
-                `historian no-op: stale protected-tail snapshot (${validation.detail ?? validation.reason ?? "unknown"})`,
+                "historian: off-thread read deferred three times without progress; reading on the serving thread for this run",
             );
-            telemetry.status = "noop";
-            telemetry.failureReason = "stale_snapshot";
-            rollbackDrainReservation();
+        }
+        if (worker && deps.isHistorianInstanceDisposed?.()) {
+            recordDisposedRun();
             return;
         }
-
-        const protectedTailStart = Math.min(
-            boundarySnapshot.protectedTailStart,
-            boundarySnapshot.rawMessageCountAtTrigger + 1,
-        );
-        const eligibleEndOrdinal = Math.min(
-            boundarySnapshot.eligibleEndOrdinal,
-            protectedTailStart,
-        );
-        if (protectedTailStart <= offset || eligibleEndOrdinal <= offset) {
-            sessionLog(
-                sessionId,
-                `historian no-op: protectedTailStart=${protectedTailStart} eligibleEnd=${eligibleEndOrdinal} <= offset=${offset} — nothing to compact; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
-            );
-            if (boundarySnapshot.usagePercentage < 80 && !boundarySnapshot.emergencyTailScale) {
-                if (!isWrapupInProgress(db, sessionId)) clearEmergencyRecovery(db, sessionId);
-            } else {
-                const count = recordHighPressureNoEligibleHead(db, boundarySnapshot);
-                sessionLog(
-                    sessionId,
-                    `historian high-pressure no-op: recovery remains armed (noEligibleHeadCount=${count})`,
-                );
+        if ((!worker || useFallback) && boundarySnapshot.rawRangeFingerprint.length > 0) {
+            // The exact id reads scan the session up to each checked ordinal, so
+            // they run on a worker; this run waits for them without blocking the
+            // thread that serves every session.
+            // The serving-thread count and fingerprint reads run the rank
+            // extension above; when that extension just dropped drifted ranks
+            // they defer until the rebuild lands instead of answering half.
+            let checked: OffThreadBoundaryValidation;
+            try {
+                const args = {
+                    db,
+                    snapshot: boundarySnapshot,
+                    currentContextLimit: deps.currentContextLimit ?? boundarySnapshot.contextLimit,
+                };
+                checked =
+                    useFallback || (workerSource?.historian && !worker)
+                        ? { kind: "validated", result: validateBoundarySnapshot(args) }
+                        : await validateBoundarySnapshotOffThread(args);
+            } catch (error) {
+                if (error instanceof RawOrdinalsNotReady) {
+                    deferUntilOrdinalsReady("boundary validation unreadable");
+                    return;
+                }
+                throw error;
             }
-            // Tail is exhausted — nothing left to drain, so the emergency catch-up
-            // latch has done its job. Clear it so a high irreducible floor can't keep
-            // it armed and later bypass the steady-state throttle for fresh tail.
-            clearEmergencyDrainLatch(db, sessionId);
-            telemetry.status = "noop";
-            telemetry.failureReason = "nothing to compact before protected tail";
-            rollbackDrainReservation();
-            return;
-        }
-
-        // Size the prompt to the producer model before reserving drain budget or
-        // reading the chunk: the fixed prompt parts and the output reserve come off
-        // the window first, and the chunk gets what is left.
-        const producerModel = toModelEntry(deps.model)?.model ?? deps.fallbackModelId;
-        const producerWindow = resolveHistorianProducerWindow(
-            producerModel,
-            deps.historianMaxOutputTokens,
-            deps.historianContextLimit,
-        );
-        const producerContext = producerWindow.contextLimitTokens;
-        const producerLimits = { input: producerWindow.inputLimitTokens };
-        const producerReserve = producerWindow.maxOutputTokens;
-        const projectPath = resolveProjectIdentity(directory ?? process.cwd());
-        const memories = getMemoriesByProject(db, projectPath, ["active", "permanent"]);
-        const promptFit = fitHistorianPrompt({
-            window: producerWindow,
-            systemPrompt: withContentLanguageDirective(
-                historianSystemPromptForDomain(deps.memoryDomain ?? "coding-project"),
-                deps.language,
-            ),
-            requestedChunkTokens: historianChunkTokens,
-            sessionId,
-            chunkStart: Math.max(1, offset),
-            lastOrdinal: eligibleEndOrdinal - 1,
-            sessionCompartments: priorCompartments,
-            memories,
-            memoryEnabled: deps.memoryEnabled !== false,
-        });
-        if (!promptFit.ok) {
-            telemetry.failureReason = promptFit.reason;
-            if (getHistorianFailureState(db, sessionId).lastError === promptFit.reason) {
-                // The same model and window already failed this way. Nothing but a
-                // model, window or instruction change alters the reason, so running
-                // again would only repeat the failure and its notice.
+            if (deps.isHistorianInstanceDisposed?.()) {
                 telemetry.status = "noop";
-                sessionLog(
-                    sessionId,
-                    `historian no-op: prompt still cannot fit the historian model (${promptFit.reason}); waiting for a model or window change`,
-                );
+                telemetry.failureReason = "hidden_instance_disposed";
                 return;
             }
-            sessionLog(
-                sessionId,
-                `historian failure: source=prompt-fit reason="${promptFit.reason}"`,
-            );
-            incrementHistorianFailure(db, sessionId, promptFit.reason);
-            retainDrainReservationForRetryThrottle = true;
-            await notifyHistorianIssue(buildHistorianWindowTooSmallNotice());
+            if (checked.kind === "not-ready") {
+                deferUntilOrdinalsReady(`boundary validation ${checked.reason}`);
+                return;
+            }
+            validation = checked.result;
+        }
+        const selectChunk = async () => {
+            let retriedWorkerSnapshot = false;
+            for (;;) {
+                // Refuse only a drifted OpenCode 1 file-store snapshot: when the exact
+                // read disagrees on a check that never moves by itself (`offset`,
+                // `protectedTailStart` or `eligibleEnd`, or a shrunk count), the
+                // serving-thread ranks are wrong, so a refreshed snapshot would carry
+                // the same wrong numbers. The chunk already continues after the stored
+                // end id in the chunk reader's own coordinates, so ending this run
+                // without publishing loses nothing: the ranks rebuild and the next
+                // trigger retries. Every other stale snapshot — a `last` id that moves
+                // every turn, stored compartments that moved, changed content —
+                // refreshes and adopts below as before.
+                if (
+                    !validation.ok &&
+                    validation.reason === "stale_snapshot" &&
+                    shouldRefuseStaleSnapshotForDrift(sessionId, validation.detail)
+                ) {
+                    dropDriftedServingOrdinalRanks(
+                        sessionId,
+                        validation.detail ?? validation.reason ?? "stale_snapshot",
+                    );
+                    sessionLog(
+                        sessionId,
+                        `historian: refusing to publish over a stale protected-tail snapshot (was: ${validation.detail ?? "stale"}); ending the run without publishing`,
+                    );
+                    telemetry.status = "noop";
+                    telemetry.failureReason = "stale_snapshot";
+                    rollbackDrainReservation();
+                    return;
+                }
+                // In an active session the protected tail's newest message changes every
+                // turn (a fresh user/assistant message lands), so a snapshot captured at
+                // trigger time goes stale on the "last ordinal id" check by the time the
+                // historian actually runs — even though the ELIGIBLE HEAD (offset →
+                // eligibleEnd) it would compact is untouched. Left as-is the runner no-ops
+                // forever while the trigger refires each turn, and queued drop ops starve
+                // (observed in production: 27 consecutive stale-snapshot no-ops, 179
+                // pending drops, zero reduction). Re-resolve the boundary ONCE from the
+                // CURRENT session state and adopt the fresh snapshot when it still exposes
+                // a runnable head. This does NOT weaken the protected-tail guarantee: the
+                // refreshed snapshot recomputes protectedTailStart/eligibleEnd from the
+                // live messages, so the head can never include a message that now belongs
+                // to the current protected tail.
+                if (!validation.ok && validation.reason === "stale_snapshot") {
+                    const refreshedBoundary = deps.refreshBoundarySnapshot
+                        ? deps.refreshBoundarySnapshot(boundarySnapshot, validation)
+                        : resolveOpenCodeProtectedTailBoundary({
+                              db,
+                              sessionId,
+                              mode: "incremental-runner",
+                              contextLimit:
+                                  deps.currentContextLimit ?? boundarySnapshot.contextLimit,
+                              executeThresholdPercentage:
+                                  boundarySnapshot.executeThresholdPercentage,
+                              usage: {
+                                  percentage: boundarySnapshot.usagePercentage,
+                                  inputTokens: boundarySnapshot.usageInputTokens,
+                              },
+                              usageSource: boundarySnapshot.usageSource,
+                              emergencyTailScale: boundarySnapshot.emergencyTailScale,
+                              // Honour exactly the trigger's one-pass floor lift for this run;
+                              // the protected tail is still recomputed from live messages.
+                              liftLivePromptFloor: boundarySnapshot.liftLivePromptFloor === true,
+                          });
+                    const refreshed = refreshedBoundary
+                        ? {
+                              ...refreshedBoundary,
+                              recovery: boundarySnapshot.recovery || deps.forceDrainQuota,
+                          }
+                        : null;
+                    if (refreshed && hasRunnableCompartmentWindow(refreshed)) {
+                        sessionLog(
+                            sessionId,
+                            `historian: refreshed stale protected-tail snapshot at run time (was: ${validation.detail ?? "stale"}) — eligible head ${refreshed.offset}-${refreshed.eligibleEndOrdinal - 1}`,
+                        );
+                        boundarySnapshot = refreshed;
+                        validation = { ok: true };
+                    }
+                }
+                if (!validation.ok) {
+                    sessionLog(
+                        sessionId,
+                        `historian no-op: stale protected-tail snapshot (${validation.detail ?? validation.reason ?? "unknown"})`,
+                    );
+                    telemetry.status = "noop";
+                    telemetry.failureReason = "stale_snapshot";
+                    rollbackDrainReservation();
+                    return;
+                }
+
+                const protectedTailStart = Math.min(
+                    boundarySnapshot.protectedTailStart,
+                    boundarySnapshot.rawMessageCountAtTrigger + 1,
+                );
+                const eligibleEndOrdinal = Math.min(
+                    boundarySnapshot.eligibleEndOrdinal,
+                    protectedTailStart,
+                );
+                if (protectedTailStart <= offset || eligibleEndOrdinal <= offset) {
+                    sessionLog(
+                        sessionId,
+                        `historian no-op: protectedTailStart=${protectedTailStart} eligibleEnd=${eligibleEndOrdinal} <= offset=${offset} — nothing to compact; ${describeBoundaryDiagnostics(boundarySnapshot)}`,
+                    );
+                    if (
+                        boundarySnapshot.usagePercentage < 80 &&
+                        !boundarySnapshot.emergencyTailScale
+                    ) {
+                        if (!isWrapupInProgress(db, sessionId))
+                            clearEmergencyRecovery(db, sessionId);
+                    } else {
+                        const count = recordHighPressureNoEligibleHead(db, boundarySnapshot);
+                        sessionLog(
+                            sessionId,
+                            `historian high-pressure no-op: recovery remains armed (noEligibleHeadCount=${count})`,
+                        );
+                    }
+                    // Tail is exhausted — nothing left to drain, so the emergency catch-up
+                    // latch has done its job. Clear it so a high irreducible floor can't keep
+                    // it armed and later bypass the steady-state throttle for fresh tail.
+                    clearEmergencyDrainLatch(db, sessionId);
+                    telemetry.status = "noop";
+                    telemetry.failureReason = "nothing to compact before protected tail";
+                    rollbackDrainReservation();
+                    return;
+                }
+
+                // Size the prompt to the producer model before reserving drain budget or
+                // reading the chunk: the fixed prompt parts and the output reserve come off
+                // the window first, and the chunk gets what is left.
+                const configuredFallbacks = configuredHistorianFallbacks({
+                    model: deps.model,
+                    fallbackModels: deps.fallbackModels,
+                });
+                const configuredPrimary = toModelEntry(deps.model)?.model;
+                const firstModel = configuredPrimary ?? deps.fallbackModelId;
+                const firstWindow = resolveHistorianProducerWindow(
+                    firstModel,
+                    deps.historianMaxOutputTokens,
+                    deps.historianContextLimit,
+                    configuredFallbacks !== undefined,
+                );
+                const projectPath = resolveProjectIdentity(directory ?? process.cwd());
+                // Every configured attempt sends this same prompt, so size it for each
+                // of their windows too, resolved as their pre-send check resolves them.
+                const fallbackKeys = configuredFallbacks
+                    ? configuredFallbacks.map((entry) => entry.model)
+                    : (deps.fallbackModels ?? [])
+                          .map((entry) => toModelEntry(entry)?.model)
+                          .filter(
+                              (key): key is string => typeof key === "string" && key !== firstModel,
+                          );
+                const fallbackWindows = fallbackKeys.map((key) =>
+                    resolveHistorianProducerWindow(
+                        key,
+                        deps.historianMaxOutputTokens,
+                        undefined,
+                        configuredFallbacks !== undefined,
+                    ),
+                );
+                const promptFit = fitHistorianPrompt({
+                    window: firstWindow,
+                    fallbackWindows,
+                    skipUnfitCandidates: configuredFallbacks !== undefined,
+                    deferHintSkips: true,
+                    systemPrompt: withContentLanguageDirective(
+                        historianSystemPromptForDomain(deps.memoryDomain ?? "coding-project"),
+                        deps.language,
+                    ),
+                    requestedChunkTokens: historianChunkTokens,
+                    sessionId,
+                    chunkStart: Math.max(1, offset),
+                    lastOrdinal: eligibleEndOrdinal - 1,
+                    sessionCompartments: priorCompartments,
+                    memoryProject: {
+                        db,
+                        projectPath:
+                            deps.memoryProjectPath === undefined
+                                ? projectPath
+                                : (deps.memoryProjectPath ?? undefined),
+                    },
+                    memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
+                    memoryEnabled: deps.memoryEnabled !== false,
+                    userObservationsRequested: deps.userObservationsRequested,
+                });
+                if (!promptFit.ok) {
+                    telemetry.failureReason = promptFit.reason;
+                    if (getHistorianFailureState(db, sessionId).lastError === promptFit.reason) {
+                        // The same model and window already failed this way. Nothing but a
+                        // model, window or instruction change alters the reason, so running
+                        // again would only repeat the failure and its notice.
+                        telemetry.status = "noop";
+                        sessionLog(
+                            sessionId,
+                            `historian no-op: prompt still cannot fit the historian model (${promptFit.reason}); waiting for a model or window change`,
+                        );
+                        return;
+                    }
+                    sessionLog(
+                        sessionId,
+                        `historian failure: source=prompt-fit reason="${promptFit.reason}"`,
+                    );
+                    const failCount = incrementHistorianFailure(db, sessionId, promptFit.reason);
+                    retainDrainReservationForRetryThrottle = true;
+                    await notifyCountedFailure(failCount, buildHistorianWindowTooSmallNotice());
+                    return;
+                }
+                const producerWindow =
+                    [firstWindow, ...fallbackWindows].find(
+                        (_, index) => !promptFit.skipped?.has(index),
+                    ) ?? firstWindow;
+                const producerModel = producerWindow.modelKey;
+                const producerContext = producerWindow.contextLimitTokens;
+                const producerLimits = { input: producerWindow.inputLimitTokens };
+                const producerReserve = producerWindow.maxOutputTokens;
+                const chunkTokens = promptFit.chunkTokens;
+                if (promptFit.trimmed || chunkTokens < historianChunkTokens) {
+                    sessionLog(
+                        sessionId,
+                        `historian prompt fit: sized to ${producerModel ?? "unknown"} (${describeHistorianPromptTrim(promptFit)}; requestedChunkTokens=${historianChunkTokens})`,
+                    );
+                }
+
+                if (
+                    !deps.forceDrainQuota &&
+                    shouldWaitForNewHistorianHistory(boundarySnapshot, {
+                        emergency: getOverflowState(db, sessionId).needsEmergencyRecovery,
+                    })
+                ) {
+                    telemetry.status = "noop";
+                    telemetry.failureReason = "waiting for new history after no forward progress";
+                    sessionLog(
+                        sessionId,
+                        "historian no-op: waiting for new history after no forward progress",
+                    );
+                    return;
+                }
+                const usagePercentage =
+                    deps.drainBudgetUsagePercentage ?? boundarySnapshot.usagePercentage;
+                const { usable, perRunCap } =
+                    deps.drainBudgetUsagePercentage === undefined
+                        ? {
+                              usable: Math.max(
+                                  1,
+                                  Math.round(
+                                      (boundarySnapshot.contextLimit *
+                                          boundarySnapshot.executeThresholdPercentage) /
+                                          100,
+                                  ),
+                              ),
+                              perRunCap: selectPerRunCap(boundarySnapshot),
+                          }
+                        : resolveHistorianDrainBudgetGeometry({
+                              ...boundarySnapshot,
+                              usagePercentage,
+                          });
+                const reserve = deps.forceDrainQuota
+                    ? { ok: true as const, reservation: null }
+                    : reserveProtectedTailDrainTokens({
+                          db,
+                          sessionId,
+                          runId: crypto.randomUUID(),
+                          trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
+                          usagePercentage,
+                          providerRecovery: deps.drainBudgetUsagePercentage !== undefined,
+                          usable,
+                          perRunCap,
+                          executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,
+                      });
+                if (!reserve.ok) {
+                    if (deps.reportDrainSkip && reserve.drainSkip)
+                        deps.reportDrainSkip(reserve.drainSkip);
+                    else sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
+                    telemetry.status = "noop";
+                    telemetry.failureReason = "internal protected-tail drain budget spent";
+                    return;
+                }
+                drainReservation = reserve.reservation;
+
+                const chunkOptions = {
+                    expandTools: deps.historianExpandTools,
+                    captureInputDigests: true,
+                };
+                let chunk: SessionChunk;
+                if (worker && workerSource && !useFallback) {
+                    const lastEnd = getLastCompartmentEndMessage(db, sessionId);
+                    const lastEndId = getLastCompartmentEndMessageId(db, sessionId);
+                    const answer = await worker.read(
+                        workerSource.path,
+                        sessionId,
+                        {
+                            kind: "validated-chunk",
+                            snapshot: boundarySnapshot,
+                            offset,
+                            currentContextLimit:
+                                deps.currentContextLimit ?? boundarySnapshot.contextLimit,
+                            args: [chunkTokens, offset, eligibleEndOrdinal, chunkOptions],
+                        },
+                        isCurrent,
+                    );
+                    if (!isCurrent()) {
+                        discardedRead = true;
+                        return;
+                    }
+                    if (answer.kind === "not-ready") {
+                        deferWorkerRead(answer.reason, answer.cause);
+                        return;
+                    }
+                    if (answer.kind !== "validated-chunk") {
+                        deferWorkerRead("worker-failed", "crash");
+                        return;
+                    }
+                    if (
+                        lastEnd !== getLastCompartmentEndMessage(db, sessionId) ||
+                        lastEndId !== getLastCompartmentEndMessageId(db, sessionId)
+                    ) {
+                        sessionLog(
+                            sessionId,
+                            "historian: off-thread read deferred reason=source-changed",
+                        );
+                        telemetry.status = "noop";
+                        telemetry.failureReason = "source-changed";
+                        return;
+                    }
+                    if ("result" in answer) {
+                        rollbackDrainReservation();
+                        validation = answer.result;
+                        if (validation.reason === "stale_snapshot") {
+                            if (retriedWorkerSnapshot) {
+                                useFallback = true;
+                                validation = validateBoundarySnapshot({
+                                    db,
+                                    snapshot: boundarySnapshot,
+                                    currentContextLimit:
+                                        deps.currentContextLimit ?? boundarySnapshot.contextLimit,
+                                });
+                            }
+                            retriedWorkerSnapshot = true;
+                        }
+                        continue;
+                    }
+                    chunk = decodeHistorianChunk(answer.chunk);
+                    worker.progress(sessionId);
+                } else {
+                    const readChunk = () =>
+                        readSessionChunk(
+                            sessionId,
+                            chunkTokens,
+                            offset,
+                            eligibleEndOrdinal,
+                            chunkOptions,
+                        );
+                    chunk = useFallback
+                        ? withRawSessionMessageCache(() => {
+                              primeTailRawMessageCache({
+                                  sessionId,
+                                  lastCompartmentEnd: offset - 1,
+                                  anchorMessageId: getLastCompartmentEndMessageId(db, sessionId),
+                                  throughOrdinal: eligibleEndOrdinal - 1,
+                              });
+                              return readChunk();
+                          })
+                        : readChunk();
+                }
+                return {
+                    chunk,
+                    eligibleEndOrdinal,
+                    promptFit,
+                    producerModel,
+                    producerContext,
+                    producerLimits,
+                    producerReserve,
+                    chunkTokens,
+                    configuredFallbacks,
+                    perRunCap,
+                    producerWindow,
+                    firstWindow,
+                };
+            }
+        };
+        const selection = await selectChunk();
+        if (!selection) return;
+        if (worker && !isCurrent()) {
+            discardedRead = true;
             return;
         }
-        const chunkTokens = promptFit.chunkTokens;
-        if (promptFit.trimmed || chunkTokens < historianChunkTokens) {
-            sessionLog(
-                sessionId,
-                `historian prompt fit: sized to ${producerModel ?? "unknown"} (${describeHistorianPromptTrim(promptFit)}; requestedChunkTokens=${historianChunkTokens})`,
-            );
-        }
-
-        const perRunCap = selectPerRunCap(boundarySnapshot);
-        const usable = Math.max(
-            1,
-            Math.round(
-                (boundarySnapshot.contextLimit * boundarySnapshot.executeThresholdPercentage) / 100,
-            ),
-        );
-        const reserve = deps.forceDrainQuota
-            ? { ok: true as const, reservation: null }
-            : reserveProtectedTailDrainTokens({
-                  db,
-                  sessionId,
-                  runId: crypto.randomUUID(),
-                  trueRawTokens: boundarySnapshot.trueRawEligibleTokens,
-                  usagePercentage: boundarySnapshot.usagePercentage,
-                  usable,
-                  perRunCap,
-                  executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,
-              });
-        if (!reserve.ok) {
-            sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
-            telemetry.status = "noop";
-            telemetry.failureReason = "internal protected-tail drain budget spent";
-            return;
-        }
-        drainReservation = reserve.reservation;
-
-        const chunk = readSessionChunk(sessionId, chunkTokens, offset, eligibleEndOrdinal, {
-            expandTools: deps.historianExpandTools,
-        });
+        const {
+            chunk,
+            eligibleEndOrdinal,
+            promptFit,
+            producerModel,
+            producerContext,
+            producerLimits,
+            producerReserve,
+            chunkTokens,
+            configuredFallbacks,
+            perRunCap,
+            producerWindow,
+            firstWindow,
+        } = selection;
         const forceKeepLastCompartmentForChunk =
             deps.forceKeepLastCompartment === true && !chunk.hasMore;
         telemetry.chunkStartOrdinal = chunk.startIndex;
         telemetry.chunkEndOrdinal = chunk.endIndex;
+        deps.onChunkSelected?.({ start: chunk.startIndex, end: chunk.endIndex });
         if (!chunk.text || chunk.messageCount === 0) {
             if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
                 telemetry.status = "noop";
@@ -701,6 +1131,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         });
         if (
             deps.historianContextLimit !== undefined &&
+            producerWindow === firstWindow &&
             producerInputTokenLimit(producerContext, producerReserve, producerLimits.input) ===
                 undefined
         ) {
@@ -739,7 +1170,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // recovery flag unchanged), making the loop bug invisible in
             // diagnostics.
             const failCount = incrementHistorianFailure(db, sessionId, chunkCoverageError);
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, chunkCoverageError));
+            await notifyCountedFailure(
+                failCount,
+                buildHistorianFailureNotice(failCount, chunkCoverageError),
+            );
             rollbackDrainReservation();
             return;
         }
@@ -750,10 +1184,17 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // the active-run registration; a synchronous no-op above never reaches
         // here, so its lingering registration is cleared instead of blocking the
         // same transform pass's pending-op drain.
+        historianRunStarted = true;
         deps.onHistorianRunStarted?.();
+        if (deps.recoveryTriggerReason) {
+            sessionLog(
+                sessionId,
+                `historian recovery fire: admittedBy=${deps.recoveryTriggerReason} trueRawTokens=${boundarySnapshot.trueRawEligibleTokens} formattedChunkTokens=${chunk.tokenEstimate}`,
+            );
+        }
 
         // v2 bounded reference model (replaces the unbounded existing_state dump):
-        //   - 3 rotating seeds + 3 diverse older + 4 recent session compartments
+        //   - 3 session-stable seeds + 3 diverse older + 4 recent session compartments
         //     (no embedding at historian time). Only seeds and diverse references
         //     show scores, preventing recent-score anchoring in one-compartment runs.
         //   - <project-memory> for fact dedup, rendered id-free because the
@@ -768,6 +1209,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             projectMemory: promptFit.projectMemory,
             inputSource: `Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
             memoryEnabled: deps.memoryEnabled !== false,
+            userObservationsRequested: deps.userObservationsRequested,
         });
 
         // Intentional: session.get failure is non-fatal — we fall back to deps.directory
@@ -794,6 +1236,26 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const sequenceOffset = priorCompartments.length === 0 ? 0 : maxExistingSequence + 1;
 
         retainDrainReservationForRetryThrottle = true;
+        if (!deps.forceDrainQuota) {
+            shouldWaitForNewHistorianHistory(boundarySnapshot, {
+                emergency: getOverflowState(db, sessionId).needsEmergencyRecovery,
+                claim: true,
+            });
+        }
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "incremental");
+        const reportInputMismatch = async (reason: string): Promise<void> => {
+            const failed = countInputMismatch();
+            telemetry.status = failed ? "failed" : "noop";
+            telemetry.failureReason = reason;
+            if (failed) {
+                retainDrainReservationForRetryThrottle = true;
+                const failCount = incrementHistorianFailure(db, sessionId, reason);
+                await notifyCountedFailure(
+                    failCount,
+                    buildHistorianFailureNotice(failCount, reason),
+                );
+            }
+        };
         const validatedPass = await runValidatedHistorianPass({
             client,
             hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
@@ -810,15 +1272,30 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             model: deps.model,
             fallbackModelId: deps.fallbackModelId,
             fallbackModels: deps.fallbackModels,
+            windowDecisions: configuredFallbacks ? promptFit : undefined,
             twoPass: deps.historianTwoPass,
             language: deps.language,
             // The pass sends its own system prompt; it has to be the same one the fit above sized, or the
             // admission arithmetic is about a prompt the transport never sees.
             memoryDomain: deps.memoryDomain,
         });
-        // A window refusal here comes from a fallback model (the primary was fitted
-        // above). Treat it like any other failed pass: count it, notify, and keep
-        // the reserved drain budget spent so the next trigger does not retry at once.
+        // A plugin reload disposes the instance and cancels the run in flight.
+        // That says nothing about the model or the summary: no failure is
+        // counted, no backoff starts and the reserved range is released, so
+        // the reloaded instance summarizes it at its next ordinary trigger.
+        if (!validatedPass.ok && validatedPass.failureReason === "hidden_instance_disposed") {
+            telemetry.status = "noop";
+            telemetry.failureReason = validatedPass.failureReason;
+            retainDrainReservationForRetryThrottle = false;
+            sessionLog(
+                sessionId,
+                "historian run cancelled because the plugin instance was reloaded; the next trigger will retry it",
+            );
+            return;
+        }
+        // The check that runs right before each send can still refuse a prompt
+        // that passed the sizing above. Count that as a failed pass and keep
+        // the retry throttle, like any other failure.
         if (!validatedPass.ok) {
             // Always track historian failures regardless of usage percentage.
             // The emergency abort path at 95% checks failureCount > 0, so failures
@@ -828,8 +1305,11 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 `historian failure: source=validation reason="${validatedPass.error}" chunkRange=${chunk.startIndex}-${chunk.endIndex} fallbackModel=${deps.fallbackModelId ?? "<none>"} twoPass=${deps.historianTwoPass ? "true" : "false"}`,
             );
             const failCount = incrementHistorianFailure(db, sessionId, validatedPass.error);
-            telemetry.failureReason = `validation: ${validatedPass.error}`;
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, validatedPass.error));
+            telemetry.failureReason = validatedPass.failureReason ?? validatedPass.error;
+            await notifyCountedFailure(
+                failCount,
+                buildHistorianFailureNotice(failCount, validatedPass.error),
+            );
             return;
         }
         retainDrainReservationForRetryThrottle = false;
@@ -901,12 +1381,19 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 sessionId,
                 `no forward progress beyond raw message ${offset - 1}`,
             );
-            await notifyHistorianIssue(
-                buildHistorianFailureNotice(
+            try {
+                await notifyCountedFailure(
                     failCount,
-                    `historian made no forward progress beyond raw message ${offset - 1}`,
-                ),
-            );
+                    buildHistorianFailureNotice(
+                        failCount,
+                        `historian made no forward progress beyond raw message ${offset - 1}`,
+                    ),
+                );
+            } finally {
+                // OpenCode can append the notice itself as a no-reply user message.
+                // Include it in the wait watermark so it cannot trigger another paid retry.
+                recordHistorianNoProgress(boundarySnapshot, inEmergency);
+            }
             return;
         }
 
@@ -931,7 +1418,11 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // runner attaches the exact persisted range as an opaque source ref so
         // source exclusion is enforceable at candidate and commit time.
         const publishedFactSourceRefs = [
-            `pi-range:${sessionId}:${newCompartments[0]?.startMessage ?? chunk.startIndex}:${lastNewEnd}`,
+            buildPiRangeMemorySourceRef(
+                sessionId,
+                newCompartments[0]?.startMessage ?? chunk.startIndex,
+                lastNewEnd,
+            ),
         ];
         const promotionFacts = (validatedPass.facts ?? []).map((fact) => ({
             ...fact,
@@ -952,7 +1443,19 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // `<project-memory>` and normalized hashes) instead of dropping them.
         const discardedLast = persistedCompartments.length < emittedCompartments.length;
         const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
-        const skipUnanchoredPromotion = weakLookaheadFinalCompartment;
+        const skipUnanchoredPromotion =
+            deps.memoryDomain === "ongoing-interaction"
+                ? weakLookaheadFinalCompartment
+                : discardedLast || weakLookaheadFinalCompartment;
+        const facts = promotionFacts;
+        const publishableFacts = !skipUnanchoredPromotion
+            ? facts
+            : retainAnchoredHistorianFacts(
+                  facts,
+                  weakLookaheadFinalCompartment
+                      ? Math.min(persistedCompartments.length, emittedCompartments.length - 1)
+                      : persistedCompartments.length,
+              );
 
         // Issue #44: gate promotion behind both `memory.enabled` and
         // `memory.auto_promote`. Without this, historian unconditionally
@@ -986,13 +1489,17 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
             return true;
         });
-        const unanchoredPromotionSkipReason = weakLookaheadFinalCompartment
-            ? "weak_lookahead_final_compartment"
-            : null;
-        if (unanchoredPromotionSkipReason) {
+        const weakTailReason = telemetry.discardedLast
+            ? "discarded_last"
+            : discardedLast
+              ? "unserved_final_compartment"
+              : weakLookaheadFinalCompartment
+                ? "weak_lookahead_final_compartment"
+                : null;
+        if (weakTailReason) {
             sessionLog(
                 sessionId,
-                `historian unanchored promotion skipped: reason=${unanchoredPromotionSkipReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
+                `historian unanchored promotion skipped: reason=${weakTailReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
             );
         }
         let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
@@ -1044,7 +1551,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             sessionLog(sessionId, "historian output discarded: reason=dangling_boundary");
             const failCount = incrementHistorianFailure(db, sessionId, reason);
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, reason));
+            await notifyCountedFailure(failCount, buildHistorianFailureNotice(failCount, reason));
             rollbackDrainReservation();
             return;
         }
@@ -1054,6 +1561,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             boundaryCheckStarted,
             "completed",
         );
+        const expectedInput: MessageInputDigests = new Map();
+        retainHistorianInputDigests(
+            expectedInput,
+            chunk,
+            newCompartments,
+            deps.historianExpandTools,
+        );
+        const inputCheck = createHistorianInputCheck(expectedInput);
         const dropsStarted = startHistorianPublishStage(
             sessionId,
             "post-publish-drops",
@@ -1062,8 +1577,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const compartmentTagKeys = await getRawSessionTagKeysThrough(
             sessionId,
             lastCompartmentEnd,
-            { db, fromMessageIndex: offset },
+            { db, fromMessageIndex: offset, onMessage: inputCheck.observe },
         );
+        if (!inputCheck.matches()) {
+            finishHistorianPublishStage(sessionId, "post-publish-drops", dropsStarted, "discarded");
+            sessionLog(sessionId, "historian output discarded: reason=input_changed");
+            await reportInputMismatch(HISTORIAN_INPUT_CHANGED);
+            return;
+        }
         const preparedDrops = prepareCompartmentDrops(
             db,
             sessionId,
@@ -1093,13 +1614,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 return;
             }
             appendCompartments(db, sessionId, persistedCompartments);
-            // v2 (E2): resolve durable ids for the compartments we just appended.
-            // They are the last `persistedCompartments.length` rows by sequence
-            // (appendCompartments inserts at the tail). Used for events anchoring +
-            // embedding. Pure DB read — cheap, no message mutation.
-            persistedIds = getCompartments(db, sessionId)
-                .slice(-persistedCompartments.length)
-                .map((c) => c.id);
+            persistedIds = getNewestCompartmentIds(db, sessionId, persistedCompartments.length);
             // v2 faithful fact lifecycle: facts are NOT a REPLACE-the-whole-list
             // store anymore. The historian emits only THIS chunk's facts (deduped
             // against <project-memory> in the prompt); they flow to project memory
@@ -1107,13 +1622,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // written/bumped. Promotion is in the SAME transaction as the boundary
             // floor below so a crash cannot advance past facts that never became
             // project memories.
-            if (promotionActive && !skipUnanchoredPromotion) {
+            if (promotionActive && publishableFacts.length > 0) {
                 try {
                     const promotion = promoteSessionFactsDurable(
                         db,
                         sessionId,
                         promotionProjectIdentity,
-                        promotionFacts,
+                        publishableFacts,
                     );
                     promotedFactRefs = promotion.newMemoryRefs;
                     promotedFactCount = promotion.factsPromoted;
@@ -1168,11 +1683,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // Healthy historian progress — clear the drain-failure backoff so the
             // emergency catch-up latch can bypass the budget freely again.
             clearHistorianDrainFailure(db, sessionId);
-            // Normal historian publication resolves overflow recovery. A manual
-            // wrapup can publish several chunks before reaching its keep watermark,
-            // so it leaves the recovery flag armed until the orchestrator finishes.
+            // A publication is progress, not proof that the next request fits:
+            // after a switch to a much smaller model one summary can leave it
+            // several times over the window. The overflow recovery flag stays
+            // armed until a recovery pass counts its request under the line
+            // (transform.ts) or another disarm proves it stale. This floor also
+            // resets the no-eligible-head count, since the run made progress.
             recordProtectedTailPublicationFloor(db, sessionId, lastCompartmentEnd + 1);
-            if (!isWrapupInProgress(db, sessionId)) clearEmergencyRecovery(db, sessionId);
             drainReservation = null;
             if (deferMarkerApplication && lastNewEndMessageId) {
                 (deps.compactionMarkerStrategy?.setPending ?? setPendingCompactionMarkerState)(
@@ -1188,6 +1705,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             db.exec("COMMIT");
             published = true;
             publishCommitted = true;
+            clearHistorianHistoryWait(sessionId);
             finishHistorianPublishStage(
                 sessionId,
                 "publish-txn",
@@ -1233,6 +1751,11 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             deps.onDeferredMarkerPending?.(sessionId);
         } else {
             try {
+                if (
+                    !deps.compactionMarkerStrategy?.publish ||
+                    deps.compactionMarkerStrategy.publish === updateCompactionMarkerAfterPublication
+                )
+                    await prepareCompactionMarkerCandidates(sessionId);
                 (deps.compactionMarkerStrategy?.publish ?? updateCompactionMarkerAfterPublication)(
                     db,
                     sessionId,
@@ -1251,6 +1774,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // render time with no LLM pass.
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
         completedSuccessfully = true;
+        if (weakTailReason) {
+            logWeakTailFactPromotion(sessionId, {
+                reason: weakTailReason,
+                emitted: facts.length,
+                stored: promotedFactCount,
+            });
+        }
 
         // historian_runs telemetry — full success metrics (recorded in finally).
         {
@@ -1438,28 +1968,39 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             `historian publish completed: compartments=${persistedCompartments.length} range=${offset}-${lastCompartmentEnd}`,
         );
     } catch (error: unknown) {
-        const desc = describeError(error);
         if (publishCommitted) {
             // The publication is durable and was signaled right after COMMIT. Counting this
             // as a historian failure would warn the user about a run that succeeded and
             // feed the failure backoff.
             telemetry.status = "success";
-            telemetry.failureReason = `post_publish_exception: ${desc.brief}`;
+            telemetry.failureReason = `post_publish_exception: ${externalHistorianFailureReason(error, "exception")}`;
             sessionLog(
                 sessionId,
-                `historian post-publish step failed; publication stands: ${desc.brief}`,
+                `historian post-publish step failed; publication stands: ${describeError(error).brief}`,
             );
             return;
         }
+        if (worker && !isCurrent()) {
+            if (deps.isHistorianInstanceDisposed?.()) recordDisposedRun();
+            return;
+        }
+        if (error instanceof RawOrdinalsNotReady && !historianRunStarted) {
+            deferUntilOrdinalsReady("bounded read refused");
+            return;
+        }
+        const desc = describeError(error);
         // Historian runs are fail-closed because they update durable compartment state.
-        telemetry.failureReason = `exception: ${desc.brief}`;
+        telemetry.failureReason = externalHistorianFailureReason(error, "exception");
         sessionLog(
             sessionId,
             `historian failure: source=exception ${desc.brief}${desc.stackHead ? ` stackHead="${desc.stackHead}"` : ""}`,
         );
         if (!issueNotified) {
             const failCount = incrementHistorianFailure(db, sessionId, desc.brief);
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, desc.brief));
+            await notifyCountedFailure(
+                failCount,
+                buildHistorianFailureNotice(failCount, desc.brief),
+            );
         }
     } finally {
         if (!completedSuccessfully) {
@@ -1473,9 +2014,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 // can't retry-thrash every pass under the latch.
                 recordHistorianDrainFailure(db, sessionId);
             }
-            updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+            if (!worker || deps.isHistorianInstanceDisposed?.() || isCurrent())
+                updateSessionMeta(db, sessionId, { compartmentInProgress: false });
         }
-        // Record one historian_runs row for this attempt (every exit path).
-        recordTelemetry();
+        // Count hidden-run cancellation, but not a discarded historian read.
+        if (
+            !discardedRead &&
+            (!workerSource?.historian || deps.isHistorianInstanceDisposed?.() || isCurrent())
+        )
+            recordTelemetry();
     }
 }

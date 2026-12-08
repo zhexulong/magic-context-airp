@@ -233,9 +233,9 @@ pub struct SelectionContext {
     pub current_total_input_tokens: f64,
     /// ceiling = contextLimit × executeThreshold%.
     pub ceiling_tokens: f64,
-    /// The frozen two-pass watermark: tool items with `ordinal <= last_execute_ordinal`
-    /// may join the next riding/force batch (0 = none). It advances only after that
-    /// batch is applied, so execute-band residency cannot age in one new arc per pass.
+    /// Greatest tool-call ordinal whose result had three newer user turns or
+    /// newer content totaling 25% of the usable window at an earlier rebuild (0 = none).
+    /// Selection reads this saved boundary before the current pass advances it.
     pub last_execute_ordinal: u64,
     /// True only for a scheduler execute caused by a context-pressure threshold crossing.
     pub scheduler_pressure_execute: bool,
@@ -1303,7 +1303,10 @@ fn select_emergency(
             ctx.ceiling_tokens
         );
     }
-    if reclaim_tokens <= EMERGENCY_REARM_MIN_TOKENS {
+    // Rewriting tools cannot fix oversized fixed overhead. Preserve results and
+    // let final admission handle overflow, even if another mutation already
+    // requires a cache rewrite.
+    if floor_above_ceiling || reclaim_tokens <= EMERGENCY_REARM_MIN_TOKENS {
         *assessment = Some(mc_store::EmergencyDropAssessment {
             fixed_floor_tokens: fixed_floor,
             target_tokens: target,
@@ -1727,7 +1730,11 @@ pub(crate) fn select_reductions_with_outcome(
                 // observed when it next opens summarizes everything accumulated between rides.
                 let mut intents =
                     select_supersession(&active_arcs, &supersession_recent_message_ids);
-                intents.retain(|id, _| !protected_tools.contains(id));
+                intents.retain(|id, intent| {
+                    !protected_tools.contains(id)
+                        && (!intent.edit_marker
+                            || arc_by_id[id.as_str()].ordinal <= ctx.last_execute_ordinal)
+                });
                 eligible_supersession_arc_ids =
                     Some(intents.keys().cloned().collect::<HashSet<_>>());
                 for (arc_id, intent) in intents {
@@ -1759,7 +1766,11 @@ pub(crate) fn select_reductions_with_outcome(
                 // Count the exact selector output before overlap precedence removes members.
                 let mut intents =
                     select_supersession(&active_arcs, &supersession_recent_message_ids);
-                intents.retain(|id, _| !protected_tools.contains(id));
+                intents.retain(|id, intent| {
+                    !protected_tools.contains(id)
+                        && (!intent.edit_marker
+                            || arc_by_id[id.as_str()].ordinal <= ctx.last_execute_ordinal)
+                });
                 eligible_supersession_arc_ids =
                     Some(intents.keys().cloned().collect::<HashSet<_>>());
                 for (arc_id, intent) in intents {
@@ -2148,7 +2159,7 @@ mod tests {
     fn contract_consumed_episode_emergency95_parity_golden() {
         let items = vec![
             tool_call("protected", 1, "bash", serde_json::json!({}), 100),
-            tool_result("protected", 2, "bash", 20_000),
+            tool_result("protected", 2, "bash", 160_000),
         ];
         let mut ctx = base_ctx(PassClass::EmergencyForce);
         ctx.current_total_input_tokens = 90_000.0;
@@ -2196,8 +2207,8 @@ mod tests {
         }
         // Pressure far past the ceiling so the tiered walk reaches every arc.
         let mut ctx = base_ctx(PassClass::EmergencyForce);
-        ctx.current_total_input_tokens = 400_000.0;
-        ctx.ceiling_tokens = 65_000.0;
+        ctx.current_total_input_tokens = 80_000.0;
+        ctx.ceiling_tokens = 1_000.0;
         ctx.emergency_window_yields = true;
         let decisions =
             select_reductions(&items, &HashSet::new(), &ctx, &SelectionConfig::default());
@@ -2218,7 +2229,7 @@ mod tests {
     fn contract_legacy_call_only_reduction_does_not_strand_result() {
         let items = vec![
             tool_call("legacy", 1, "bash", serde_json::json!({}), 100),
-            tool_result("legacy", 2, "bash", 20_000),
+            tool_result("legacy", 2, "bash", 160_000),
         ];
         let frozen = HashSet::from([call_block_id("legacy")]);
         let mut ctx = base_ctx(PassClass::EmergencyForce);
@@ -2339,11 +2350,10 @@ mod tests {
         assert!(!report.target_unreachable);
     }
 
-    /// The live worker shape: the fixed floor (~326K) is already above the ceiling
-    /// (~251K) and the only candidate is a fresh result worth ~149 tokens. At the 95%
-    /// backstop production sets both `emergency_window_yields` and `pass_already_busting`;
-    /// neither waives the minimum, so the pass is skipped. Only an independent rebuild
-    /// (`emergency_minimum_waived`) lets the small selection ride. Mirrors the TS tests.
+    /// Isolate the small-selection price gate with a reachable fixed floor.
+    /// Reaching 95% does not itself waive the minimum reclaim needed to justify
+    /// a cache rewrite. Allow this small batch only when another mutation already
+    /// requires that rewrite.
     #[test]
     fn emergency_skips_a_selection_below_the_minimum_achievable_reclaim() {
         let items = vec![
@@ -2355,7 +2365,7 @@ mod tests {
         let arcs = arcs.iter().collect::<Vec<_>>();
         let mut ctx = base_ctx(PassClass::EmergencyForce);
         ctx.current_total_input_tokens = 335_200.0;
-        ctx.ceiling_tokens = 251_000.0;
+        ctx.ceiling_tokens = 327_000.0;
         ctx.emergency_window_yields = true;
         ctx.pass_already_busting = true;
         let mut assessment = None;
@@ -2370,7 +2380,7 @@ mod tests {
         let report = assessment.as_ref().unwrap();
         assert!(selected.is_empty());
         assert!(report.skipped_below_minimum_reclaim);
-        assert!(report.floor_above_ceiling);
+        assert!(!report.floor_above_ceiling);
         assert_eq!(report.selected_reclaim_tokens, 0.0);
 
         ctx.emergency_minimum_waived = true;
@@ -2385,7 +2395,74 @@ mod tests {
         let report = assessment.as_ref().unwrap();
         assert_eq!(selected.len(), 1);
         assert!(!report.skipped_below_minimum_reclaim);
-        assert!(report.floor_above_ceiling);
+        assert!(!report.floor_above_ceiling);
+    }
+
+    #[test]
+    fn issue_731_impossible_fixed_overhead_preserves_tool_results() {
+        let items = vec![
+            tool_call("read", 1, "read", serde_json::json!({}), 0),
+            tool_result("read", 2, "read", 6_400),
+            tool_call("bash", 3, "bash", serde_json::json!({}), 0),
+            tool_result("bash", 4, "bash", 6_324),
+        ];
+        let arcs = group_arcs(&items, &HashSet::new());
+        let arcs = arcs.iter().collect::<Vec<_>>();
+        for yields in [false, true] {
+            for waived in [false, true] {
+                let mut ctx = base_ctx(PassClass::EmergencyForce);
+                ctx.current_total_input_tokens = 144_520.0;
+                ctx.ceiling_tokens = 93_938.0;
+                ctx.emergency_window_yields = yields;
+                ctx.emergency_minimum_waived = waived;
+                ctx.pass_already_busting = true;
+                let mut assessment = None;
+                let selected = select_emergency(
+                    &arcs,
+                    &HashSet::new(),
+                    &ctx,
+                    3_181.0,
+                    &HashMap::new(),
+                    &mut assessment,
+                );
+                assert!(selected.is_empty());
+                let report = assessment.unwrap();
+                assert_eq!(report.fixed_floor_tokens, 141_339.0);
+                assert!(report.floor_above_ceiling);
+                assert!(report.target_unreachable);
+                assert_eq!(report.selected_reclaim_tokens, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn issue_731_real_95_yields_when_reclaim_reaches_target() {
+        let items = vec![
+            tool_call("bash", 1, "bash", serde_json::json!({}), 0),
+            tool_result("bash", 2, "bash", 40_000),
+            tool_call("read", 3, "read", serde_json::json!({}), 0),
+            tool_result("read", 4, "read", 40_000),
+        ];
+        let arcs = group_arcs(&items, &HashSet::new());
+        let arcs = arcs.iter().collect::<Vec<_>>();
+        let mut ctx = base_ctx(PassClass::EmergencyForce);
+        ctx.current_total_input_tokens = 20_000.0;
+        ctx.ceiling_tokens = 13_000.0;
+        ctx.emergency_window_yields = true;
+        ctx.tag_window_protected_block_ids = items.iter().map(|item| item.id.clone()).collect();
+        let mut assessment = None;
+        let selected = select_emergency(
+            &arcs,
+            &HashSet::new(),
+            &ctx,
+            20_000.0,
+            &HashMap::new(),
+            &mut assessment,
+        );
+        assert_eq!(selected.len(), 2);
+        let report = assessment.unwrap();
+        assert!(!report.target_unreachable);
+        assert_eq!(report.required_reclaim_tokens, 16_100.0);
     }
 
     #[test]
@@ -2637,6 +2714,26 @@ mod tests {
             tag_window_protected_block_ids: HashSet::new(),
             exempt_message_protected_block_ids: HashSet::new(),
         }
+    }
+
+    // Marker fixtures represent edits already distant at a previous rebuild.
+    // Keep their known total below 250 tokens so marker payload and
+    // protection assertions still exercise compression, not ordinary age drops.
+    fn distant_edit_fixture(items: &mut [SelItem]) -> u64 {
+        let mut bookmark = 0;
+        for item in items {
+            match &item.kind {
+                SelKind::ToolCall { name, .. } if is_edit_tool(name) => {
+                    bookmark = bookmark.max(item.ordinal);
+                    item.token_count = Some(0);
+                }
+                SelKind::ToolResult { tool_name } if is_edit_tool(tool_name) => {
+                    item.token_count = Some(100);
+                }
+                _ => {}
+            }
+        }
+        bookmark
     }
 
     #[test]
@@ -3113,6 +3210,7 @@ mod tests {
             ..SelectionConfig::default()
         };
         let mut protected = base_ctx(PassClass::Execute);
+        protected.last_execute_ordinal = distant_edit_fixture(&mut items);
         protected.supersession_ride_available = true;
         protected
             .tag_window_protected_block_ids
@@ -3132,6 +3230,7 @@ mod tests {
         assert!(withheld.decisions.is_empty());
 
         let mut tag_only = base_ctx(PassClass::Execute);
+        tag_only.last_execute_ordinal = protected.last_execute_ordinal;
         tag_only.supersession_ride_available = true;
         tag_only
             .tag_window_protected_block_ids
@@ -3149,6 +3248,7 @@ mod tests {
         assert_eq!(partially_withheld.applied_supersession_count, Some(1));
 
         let mut unprotected = base_ctx(PassClass::Execute);
+        unprotected.last_execute_ordinal = protected.last_execute_ordinal;
         unprotected.supersession_ride_available = true;
         let applied =
             select_reductions_with_outcome(&items, &HashSet::new(), &unprotected, &config);
@@ -3213,7 +3313,7 @@ mod tests {
         }
 
         let mut ctx = base_ctx(PassClass::EmergencyForce);
-        ctx.last_execute_ordinal = 1;
+        ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
         ctx.scheduler_pressure_execute = true;
         ctx.current_total_input_tokens = 90_000.0;
         ctx.ceiling_tokens = 100_000.0;
@@ -3358,6 +3458,7 @@ mod tests {
         }
 
         let mut ctx = base_ctx(PassClass::EmergencyForce);
+        ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
         ctx.current_total_input_tokens = 90_000.0;
         ctx.ceiling_tokens = 100_000.0;
         ctx.pass_already_busting = true;
@@ -3429,6 +3530,7 @@ mod tests {
             }
 
             let mut ctx = base_ctx(PassClass::Execute);
+            ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
             ctx.scheduler_pressure_execute = true;
             assert!(
                 select_reductions(&items, &HashSet::new(), &ctx, &cfg).is_empty(),
@@ -3461,8 +3563,8 @@ mod tests {
         for n in 0..RECENT_TOOL_SKELETON_WINDOW {
             items.push(text_with_id(&format!("tail-{n}#0"), 5 + n as u64, 1));
         }
-
         let mut ctx = base_ctx(PassClass::Execute);
+        ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
         ctx.scheduler_pressure_execute = true;
         ctx.pass_already_busting = true;
         ctx.supersession_ride_available = true;
@@ -3600,6 +3702,7 @@ mod tests {
         ));
         items.push(tool_result("emergency", next_ordinal, "bash", 40_000));
         let mut bust_ctx = base_ctx(PassClass::EmergencyForce);
+        bust_ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
         bust_ctx.current_total_input_tokens = 90_000.0;
         bust_ctx.ceiling_tokens = 100_000.0;
         bust_ctx.pass_already_busting = true;
@@ -3709,6 +3812,7 @@ mod tests {
         }
 
         let mut ctx = base_ctx(PassClass::Execute);
+        ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
         ctx.pass_already_busting = true;
         ctx.supersession_ride_available = true;
         // The owner-message floor retains c11..c30, while the active odd tool-tag
@@ -3806,6 +3910,7 @@ mod tests {
         }
 
         let mut ctx = base_ctx(PassClass::Execute);
+        ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
         ctx.pass_already_busting = true;
         ctx.supersession_ride_available = true;
         let decisions = select_reductions(
@@ -4558,8 +4663,8 @@ mod tests {
         // c1/c2/c3 are all edits to a.ts; c3 (newest) stays full, c1+c2 are older →
         // edit_marker candidates. Context B varies agent_drop_ids (drops UNRELATED c9,
         // so the produced set genuinely differs) plus the pressure/latch fields, chosen
-        // so c1 stays an edit_marker in BOTH (last_execute_ordinal stays 0, so c1 is
-        // never a two-pass FullDrop that would change its shape). A payload fn that
+        // so c1 stays an edit_marker in BOTH (known sub-floor token mass prevents
+        // a two-pass FullDrop that would change its shape). A payload fn that
         // accidentally read ctx would diverge here; a pure one cannot.
         let mut items = vec![
             tool_call(
@@ -4592,6 +4697,7 @@ mod tests {
         for n in 0..RECENT_TOOL_SKELETON_WINDOW {
             items.push(text_with_id(&format!("tail-{n}#0"), 10 + n as u64, 1));
         }
+        let edit_bookmark = distant_edit_fixture(&mut items);
         let c1_marker_payload = |ctx: &SelectionContext| -> Option<String> {
             let out = select_reductions(
                 &items,
@@ -4609,13 +4715,15 @@ mod tests {
 
         // Context A: no agent drops, zero pressure fields.
         let mut ctx_a = base_ctx(PassClass::Execute);
+        ctx_a.last_execute_ordinal = edit_bookmark;
         ctx_a.pass_already_busting = true;
         ctx_a.supersession_ride_available = true;
         // Context B: a genuinely different produced set — an unrelated agent drop (c9)
-        // plus non-zero pressure/latch fields. last_execute_ordinal stays 0 so c1 is NOT
-        // a two-pass drop candidate (keeps it an edit_marker in both).
+        // plus non-zero pressure/latch fields. The same prior bookmark and known
+        // sub-floor mass keep c1 an edit_marker in both.
         let ctx_b = SelectionContext {
             calibration: None,
+            last_execute_ordinal: edit_bookmark,
             agent_drop_ids: vec![result_block_id("c9")],
             current_total_input_tokens: 123_456.0,
             ceiling_tokens: 200_000.0,
@@ -5238,6 +5346,9 @@ mod tests {
                 PassClass::Execute
             });
             ctx.last_execute_ordinal = if case.lane == "age" { 4 } else { 0 };
+            if case.lane == "edit" {
+                ctx.last_execute_ordinal = distant_edit_fixture(&mut items);
+            }
             ctx.current_total_input_tokens = 4000.0;
             ctx.ceiling_tokens = 1.0;
             ctx.emergency_window_yields = true;

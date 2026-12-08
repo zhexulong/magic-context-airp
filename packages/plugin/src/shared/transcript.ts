@@ -78,6 +78,13 @@ export interface TranscriptPart {
     /** Discriminator for filter logic. Stable across mutations. */
     readonly kind: TranscriptPartKind;
 
+    /** Host provenance, retained so control notices cannot masquerade as user turns. */
+    readonly synthetic?: boolean;
+    readonly ignored?: boolean;
+
+    /** Visual token mass using the host's normal request estimator. */
+    imageTokens?(): number;
+
     /** True when the host marks this tool result as carrying a user's answer. */
     hasUserAnswer?(): boolean;
 
@@ -132,7 +139,7 @@ export interface TranscriptPart {
      *
      * For non-tool parts both byte fields are undefined/0.
      */
-    getToolMetadata(): {
+    getToolMetadata(options?: { skipInputTokenCount?: boolean }): {
         toolName: string | undefined;
         inputByteSize: number;
         inputTokenCount: number;
@@ -170,11 +177,27 @@ export interface TranscriptPart {
      */
     replaceWithSentinel(sentinelText: string): boolean;
 
+    /**
+     * Tool calls only: true when a dropped call that this pass keeps in place
+     * keeps the arguments the model wrote (only its result becomes the
+     * placeholder) instead of the `{"dropped": …}` marker. Absent or false
+     * means the marker. A host that answers true may note the call, so every
+     * copy of it the host sends carries the same arguments.
+     */
+    keepsRealArgumentsWhenKept?(force?: boolean): boolean;
+
     /** Remove one half of a complete tool arc. Callers must remove both halves together. */
     remove?(): boolean;
     /** Refuse structural deletion when the adapter cannot match provider-native identity safely. */
     /** A deferred durable decision vetoes the whole drop, including sentinel fallback. */
     canRemove?(): boolean | "defer";
+
+    /**
+     * What canRemove() would answer, without recording anything. Measuring a
+     * candidate for a drop uses it: only a drop that is actually chosen may
+     * record a removal, which later passes replay.
+     */
+    wouldRemove?(): boolean | "defer";
 
     /**
      * Optional: serialized byte size of the part's REAL payload, including

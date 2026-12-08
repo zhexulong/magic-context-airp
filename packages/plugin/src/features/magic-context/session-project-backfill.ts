@@ -9,6 +9,7 @@ import { isUserHomeDirectory, resolveProjectIdentityForSession } from "./memory/
 import { recordSessionProjectIdentity } from "./session-project-storage";
 
 const LEASE_TTL_MS = 10 * 60 * 1000;
+const DEAD_DIRECTORY_RECHECK_MS = 24 * 60 * 60 * 1000;
 const SESSION_PAGE_SIZE = 100;
 const SESSION_QUERY_CHUNK_SIZE = 250;
 const YIELD_EVERY_PROCESSED_SESSIONS = 25;
@@ -56,6 +57,7 @@ interface RunSessionProjectBackfillOptions {
     /** Separate a new one-time discovery pass from an older completed pass. */
     leaseKey?: string;
     allowHomeProject?: boolean;
+    signal?: AbortSignal;
 }
 
 function ensureBackfillStateTable(db: Database): void {
@@ -104,23 +106,46 @@ function defaultYieldFn(): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+function readBackfillLease(db: Database, harness: string) {
+    return db
+        .prepare(
+            `SELECT status, lease_expires_at
+             FROM session_project_backfill_state
+             WHERE harness = ?`,
+        )
+        .get(harness) as Pick<SessionProjectBackfillStateRow, "status" | "lease_expires_at"> | null;
+}
+
+function isCompletedAndNotDue(lease: ReturnType<typeof readBackfillLease>, now: number): boolean {
+    return (
+        lease?.status === "completed" &&
+        (lease.lease_expires_at === null || lease.lease_expires_at > now)
+    );
+}
+
 function acquireBackfillLease(
     db: Database,
     harness: string,
     holderId: string,
     now: number,
 ): "acquired" | "already_completed" | "blocked_by_lease" {
+    // Refusing a completed pass needs only a primary-key read, not a write lock.
+    // The table is created lazily, so a fresh store falls through to setup.
+    try {
+        if (isCompletedAndNotDue(readBackfillLease(db, harness), now)) return "already_completed";
+    } catch (error) {
+        if (
+            !(error instanceof Error) ||
+            error.message !== "no such table: session_project_backfill_state"
+        ) {
+            throw error;
+        }
+    }
     ensureBackfillStateTable(db);
     return withImmediateTransaction(db, () => {
-        const current = db
-            .prepare(
-                `SELECT harness, status, holder_id, started_at, lease_expires_at, completed_at
-                 FROM session_project_backfill_state
-                 WHERE harness = ?`,
-            )
-            .get(harness) as SessionProjectBackfillStateRow | null | undefined;
+        const current = readBackfillLease(db, harness);
 
-        if (current?.status === "completed") return "already_completed";
+        if (isCompletedAndNotDue(current, now)) return "already_completed";
         if (
             current?.status === "running" &&
             current.lease_expires_at !== null &&
@@ -169,16 +194,17 @@ function markBackfillCompleted(
     harness: string,
     holderId: string,
     now: number,
+    recheckAt: number | null,
 ): boolean {
     ensureBackfillStateTable(db);
     return (
         db
             .prepare(
                 `UPDATE session_project_backfill_state
-                 SET status = 'completed', lease_expires_at = NULL, completed_at = ?
+                 SET status = 'completed', lease_expires_at = ?, completed_at = ?
                  WHERE harness = ? AND status = 'running' AND holder_id = ?`,
             )
-            .run(now, harness, holderId).changes === 1
+            .run(recheckAt, now, harness, holderId).changes === 1
     );
 }
 
@@ -252,9 +278,10 @@ function createPageReader(
         return async (afterSessionId, limit) => source(afterSessionId, limit);
     }
 
-    const sessions = dedupeSessions(source);
+    let sessions: SessionProjectBackfillSession[] | undefined;
     let offset = 0;
     return async (_afterSessionId, limit) => {
+        sessions ??= dedupeSessions(source);
         const page = sessions.slice(offset, offset + limit);
         offset += page.length;
         return page;
@@ -287,7 +314,6 @@ async function runSessionProjectBackfillPass(
             resolveProjectIdentityForSession(directory, options.allowHomeProject));
     const yieldFn = options.yieldFn ?? defaultYieldFn;
     const holderId = options.holderId ?? randomUUID();
-    const readPage = createPageReader(source);
 
     const result: BackfillResult = {
         status: "completed",
@@ -300,13 +326,26 @@ async function runSessionProjectBackfillPass(
         durationMs: 0,
     };
 
-    const leaseKey = options.leaseKey ?? harness;
+    const baseLeaseKey = options.leaseKey ?? harness;
+    // An opted-in pass can map home sessions that a completed default pass skipped.
+    const leaseKey = options.allowHomeProject ? `${baseLeaseKey}:allow-home-project` : baseLeaseKey;
+    const cancelled = () => {
+        result.status = "retry_pending";
+        result.durationMs = performance.now() - startedAt;
+        return result;
+    };
+    if (options.signal?.aborted) return cancelled();
     const leaseStatus = acquireBackfillLease(db, leaseKey, holderId, now());
     if (leaseStatus !== "acquired") {
         result.status = leaseStatus;
         result.durationMs = performance.now() - startedAt;
         return result;
     }
+    const readPage = createPageReader(source);
+    const releaseCancelled = () => {
+        markBackfillRetryPending(db, leaseKey, holderId, now());
+        return cancelled();
+    };
 
     const finishWithLostLease = (): BackfillResult => {
         result.status = "lost_lease";
@@ -316,6 +355,7 @@ async function runSessionProjectBackfillPass(
     const yieldAndRenew = async (): Promise<boolean> => {
         if (!renewBackfillLease(db, leaseKey, holderId, now())) return false;
         await yieldFn();
+        if (options.signal?.aborted) return false;
         return renewBackfillLease(db, leaseKey, holderId, now());
     };
 
@@ -331,6 +371,7 @@ async function runSessionProjectBackfillPass(
         try {
             sourcePage = await readPage(afterSessionId, SESSION_PAGE_SIZE);
         } catch (error) {
+            if (options.signal?.aborted) return releaseCancelled();
             try {
                 if (!markBackfillRetryPending(db, leaseKey, holderId, now())) {
                     log("[session-projects] backfill lease changed before failure cleanup");
@@ -342,6 +383,7 @@ async function runSessionProjectBackfillPass(
             }
             throw error;
         }
+        if (options.signal?.aborted) return releaseCancelled();
         if (sourcePage.length === 0) break;
         afterSessionId = sourcePage.at(-1)?.sessionId ?? afterSessionId;
         const page = dedupeSessions(sourcePage).filter((session) => {
@@ -374,11 +416,20 @@ async function runSessionProjectBackfillPass(
                         let identity = identityCache.get(session.directory);
                         if (!identity) {
                             if (identityResolutionsSinceYield >= YIELD_EVERY_IDENTITY_RESOLUTIONS) {
-                                if (!(await yieldAndRenew())) return finishWithLostLease();
+                                if (!(await yieldAndRenew()))
+                                    return options.signal?.aborted
+                                        ? releaseCancelled()
+                                        : finishWithLostLease();
                                 processedSinceYield = 0;
                                 identityResolutionsSinceYield = 0;
                             }
-                            identity = await resolveIdentity(session.directory);
+                            try {
+                                identity = await resolveIdentity(session.directory);
+                            } catch (error) {
+                                if (options.signal?.aborted) return releaseCancelled();
+                                throw error;
+                            }
+                            if (options.signal?.aborted) return releaseCancelled();
                             identityResolutionsSinceYield += 1;
                             // A synchronous resolver can block past the lease deadline.
                             // Revalidate ownership before persisting its result.
@@ -398,7 +449,8 @@ async function runSessionProjectBackfillPass(
             }
 
             if (processedSinceYield >= YIELD_EVERY_PROCESSED_SESSIONS) {
-                if (!(await yieldAndRenew())) return finishWithLostLease();
+                if (!(await yieldAndRenew()))
+                    return options.signal?.aborted ? releaseCancelled() : finishWithLostLease();
                 processedSinceYield = 0;
                 identityResolutionsSinceYield = 0;
             }
@@ -407,14 +459,11 @@ async function runSessionProjectBackfillPass(
         if (sourcePage.length < SESSION_PAGE_SIZE) break;
     }
 
-    const hasSkippedSessions =
-        result.skippedDeadDirectories > 0 || result.skippedEmptyDirectories > 0;
-    if (hasSkippedSessions) {
-        if (!markBackfillRetryPending(db, leaseKey, holderId, now())) {
-            return finishWithLostLease();
-        }
-        result.status = "retry_pending";
-    } else if (!markBackfillCompleted(db, leaseKey, holderId, now())) {
+    const completedAt = now();
+    // A completed row uses the expiry as a recheck time only for missing directories.
+    const recheckAt =
+        result.skippedDeadDirectories > 0 ? completedAt + DEAD_DIRECTORY_RECHECK_MS : null;
+    if (!markBackfillCompleted(db, leaseKey, holderId, completedAt, recheckAt)) {
         return finishWithLostLease();
     }
 

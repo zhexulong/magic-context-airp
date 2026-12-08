@@ -1,5 +1,6 @@
 import {
     type FailClosedController,
+    formatFailClosedBlockingSummary,
     isFailClosedBlockingError,
     resolveAgentNameFromMessages,
     shouldBypassFailClosedBlock,
@@ -12,18 +13,45 @@ import {
     isProviderOverflowFailClosedProven,
 } from "../features/magic-context/storage-meta-persisted";
 import { updateSessionMeta } from "../features/magic-context/storage-meta-session";
-import { DegradedPassRefusalError } from "../hooks/magic-context/degraded-pass-refusal";
+import {
+    DegradedPassRefusalError,
+    describeDegradedPassFailure,
+} from "../hooks/magic-context/degraded-pass-refusal";
 import { EmergencyFailClosedError } from "../hooks/magic-context/emergency-fail-closed";
+import { markLkgRecoveryDirty } from "../hooks/magic-context/lkg-recovery-fence";
+import {
+    hasProcessLocalLkgProof,
+    lkgDirtyRevision,
+    lkgRecoveryEntryUnproven,
+    lkgRecoveryReplayUnproven,
+    noteLkgRecoveryPrefix,
+    rememberLkgDirtyRevision,
+} from "../hooks/magic-context/lkg-recovery-prefix";
 import { replayLkg, resolveLkgModelKeys } from "../hooks/magic-context/lkg-replay";
 import { lkgReplayFits, lkgReplayLimit } from "../hooks/magic-context/lkg-replay-fit";
-import { dropSlot, getSlot, noteEntry } from "../hooks/magic-context/lkg-slot";
+import { dropSlot, getSlot, lkgContentDigest, noteEntry } from "../hooks/magic-context/lkg-slot";
+import {
+    readOpenCodeRefusalMessage,
+    snapshotRefusalHistory,
+    withProviderRefusalPass,
+} from "../hooks/magic-context/provider-refusal-count";
 import { RawFallbackContextLimitError } from "../hooks/magic-context/raw-fallback-context-limit";
+import { replayCommittedDrops } from "../hooks/magic-context/replay-committed-drops";
 import {
     noteExternalLkgReplay,
     type RustLkgReplayParticipant,
     resolveRustLkgReplayParticipant,
 } from "../hooks/magic-context/rust-lkg-freeze-registry";
+import {
+    beginServedRequest,
+    commitServedRequest,
+    countServedRefusal,
+    forgetServedRecord,
+    noteServedHostInput,
+    noteServedReplay,
+} from "../hooks/magic-context/served-check";
 import { StorageBusyRefusalError } from "../hooks/magic-context/storage-busy-refusal";
+import { retirePendingSystemPromptDelivery } from "../hooks/magic-context/system-prompt-delivery";
 import type { MessageLike } from "../hooks/magic-context/transform-operations";
 import { replayRustModeBindingMismatchStrips } from "../hooks/magic-context/transform-postprocess-phase";
 import { UnmanagedOverWindowError } from "../hooks/magic-context/unmanaged-over-window";
@@ -56,6 +84,20 @@ export class IncompleteUserMessageError extends Error {
         super("Your message hadn't finished arriving. Send it again.");
         this.name = "IncompleteUserMessageError";
     }
+}
+
+function isTransformRefusal(error: unknown): error is Error & { code: string } {
+    return (
+        isFailClosedBlockingError(error) ||
+        error instanceof EmergencyFailClosedError ||
+        error instanceof RawFallbackContextLimitError ||
+        error instanceof AssistantTerminalRetryError ||
+        error instanceof IncompleteUserMessageError ||
+        error instanceof UnresolvedHistoryBoundaryError ||
+        error instanceof UnmanagedOverWindowError ||
+        error instanceof DegradedPassRefusalError ||
+        error instanceof StorageBusyRefusalError
+    );
 }
 
 type MessageWithParts = {
@@ -243,6 +285,11 @@ export function tryMessagesTransformLkgReplay(args: {
         dropSlot(sessionId, "lkg_invalidated_reshape");
         sessionLog(sessionId, "lkg_invalidated_reshape");
     } else if (sessionId && entry) {
+        if (
+            !args.rust &&
+            lkgRecoveryEntryUnproven(sessionId, entry, output.messages as MessageLike[])
+        )
+            return false;
         let replayBlocked = false;
         try {
             const db = openDatabase();
@@ -270,8 +317,11 @@ export function tryMessagesTransformLkgReplay(args: {
                 sessionLog(sessionId, "lkg_emergency_armed");
             } else {
                 const inputMessages = output.messages as MessageLike[];
-                const inputCount = inputMessages.length;
                 const keys = resolveLkgModelKeys(inputMessages);
+                // The replay shares the entry's tail objects and edits them in
+                // place (saved thinking strips, committed drops), so digest the
+                // host's messages before it runs; see noteLkgRecoveryPrefix.
+                const hostTailDigests = rust ? [] : entry.pristineTail.map(lkgContentDigest);
                 const replay = replayLkg({
                     sessionId,
                     messages: inputMessages,
@@ -288,6 +338,16 @@ export function tryMessagesTransformLkgReplay(args: {
                                   resolvedProviderID: keys.providerKey ?? undefined,
                               }),
                 });
+                if (replay.ok && !rust && lkgRecoveryReplayUnproven(sessionId)) {
+                    sessionLog(sessionId, "lkg_restart_rebuild_required");
+                    return false;
+                }
+                // A failed batch may already have committed earlier drops. The
+                // fallback must serve that subset before a later defer replays it.
+                if (replay.ok && !rust && !replayCommittedDrops(db, sessionId, replay.messages)) {
+                    sessionLog(sessionId, "lkg_reasoning_prefix_changed");
+                    return false;
+                }
                 // TypeScript mode has no Rust result to check, but replaying
                 // the saved request for a known model still has to pass the
                 // same fit check as Rust mode: measured size of the saved
@@ -329,15 +389,37 @@ export function tryMessagesTransformLkgReplay(args: {
                     replayBlocked = true;
                     sessionLog(sessionId, "lkg_replay_does_not_fit");
                 } else if (replay.ok) {
+                    const recoverySlot = getSlot(sessionId);
+                    if (!recoverySlot) return false;
+                    const revision = markLkgRecoveryDirty({
+                        sessionId,
+                        slot: recoverySlot,
+                        processLocalProof: hasProcessLocalLkgProof(sessionId),
+                        ownDirtyRevision: lkgDirtyRevision(sessionId),
+                    });
+                    rememberLkgDirtyRevision(sessionId, revision);
+                    if (
+                        !rust &&
+                        !noteLkgRecoveryPrefix({
+                            sessionId,
+                            entry,
+                            messages: replay.messages,
+                            ...keys,
+                            hostTailDigests,
+                            db,
+                        })
+                    )
+                        return false;
+                    retirePendingSystemPromptDelivery(sessionId);
                     args.onLkgReplay?.();
+                    // Record raw-part visibility before installing bytes that a later
+                    // healthy Rust pass must preserve, even if the module has already tagged them.
+                    noteExternalLkgReplay(rust, sessionId, inputMessages, replay.messages);
                     replaceMessagesInPlace(
                         output,
                         replay.messages as unknown as MessageWithParts[],
                     );
-                    // The provider has now cached the replayed bytes. Tell a Rust
-                    // adapter, so its next successful pass keeps serving them instead
-                    // of switching to module output, which would bust that cache.
-                    noteExternalLkgReplay(rust, sessionId, inputCount);
+                    noteServedReplay(sessionId);
                     sessionLog(sessionId, "lkg_replay_served");
                     return true;
                 } else {
@@ -364,9 +446,8 @@ export function tryMessagesTransformLkgReplay(args: {
  * Error handling is tiered:
  *
  * - **FailClosedBlockingError / EmergencyFailClosedError / RawFallbackContextLimitError /
- *   AssistantTerminalRetryError**: Intentional loud aborts. Rethrown so the terminal UI surfaces the
- *   message and the turn does not silently fall through to native compaction or a
- *   provider-rejected raw prompt.
+ *   AssistantTerminalRetryError**: Intentional loud aborts. Rethrown so the turn does not
+ *   silently fall through to native compaction or a provider-rejected raw prompt.
  *
  * - **SQLITE_BUSY / SQLITE_LOCKED**: Try validated LKG before backing off on
  *   writer acquisition. Replay or refuse; never retry the mutating transform.
@@ -409,7 +490,7 @@ export function createMessagesTransformHandler(args: {
      * error it raises is converted to passthrough here.
      */
     compactionOff?: boolean;
-    onStorageBusyRefusal?: (sessionId: string, message: string) => Promise<void>;
+    onRefusal?: (sessionId: string, message: string, refusal: Error) => Promise<void>;
     /** Fit saved messages against the host's current tools and paired system prompt. */
     replayFits?: (messages: MessageLike[]) => boolean;
     /** Validate and restore host-owned prompt segments before adopting replayed messages. */
@@ -422,6 +503,13 @@ export function createMessagesTransformHandler(args: {
      * registry picks the adapter (the one that most recently ran the session).
      */
     rustReplayParticipant?: () => RustLkgReplayParticipant | null | undefined;
+    /**
+     * Record the returned request in the served check (served-check.ts). On by
+     * default; OpenCode 2 turns it off because its context hook changes the
+     * request after this wrapper returns and records it there.
+     */
+    recordServed?: boolean;
+    providerRefusalCounts?: import("./provider-refusal-v1").OpenCode1RefusalCounts;
 }): (input: Record<string, never>, output: MessagesTransformOutput) => Promise<MessageWithParts[]> {
     const resolveRust = (sessionId: string): RustLkgReplayParticipant | undefined =>
         args.rustReplayParticipant
@@ -442,6 +530,7 @@ export function createMessagesTransformHandler(args: {
         // stay read-only.
         const compactionOffInputSnapshot = args.compactionOff ? [...output.messages] : null;
         const restoreCompactionOffInput = (): void => {
+            if (compactionOffInputSnapshot && sessionId) noteServedHostInput(sessionId);
             if (compactionOffInputSnapshot && output.messages !== compactionOffInputSnapshot) {
                 output.messages.splice(0, output.messages.length, ...compactionOffInputSnapshot);
             }
@@ -539,6 +628,8 @@ export function createMessagesTransformHandler(args: {
                                 tryReopen: args.tryReopenStorage,
                             });
                         }
+                        // The pass did not run: the host's own messages go out.
+                        if (sessionId) noteServedHostInput(sessionId);
                         return output.messages;
                     }
                 }
@@ -618,18 +709,9 @@ export function createMessagesTransformHandler(args: {
                 isTransientSqliteError(error) || error instanceof StorageBusyRefusalError;
             if (isTransient) {
                 if (!args.compactionOff) {
-                    const refusal =
-                        error instanceof StorageBusyRefusalError
-                            ? error
-                            : new StorageBusyRefusalError(error, "messages-transform");
-                    if (sessionId && args.onStorageBusyRefusal) {
-                        try {
-                            await args.onStorageBusyRefusal(sessionId, refusal.message);
-                        } catch (noticeError) {
-                            log("[magic-context] storage-busy host refusal failed:", noticeError);
-                        }
-                    }
-                    throw refusal;
+                    throw error instanceof StorageBusyRefusalError
+                        ? error
+                        : new StorageBusyRefusalError(error, "messages-transform");
                 }
                 log(
                     `[magic-context] transform skipped this pass — ${code} (transient; retrying next pass): ${message}`,
@@ -684,35 +766,134 @@ export function createMessagesTransformHandler(args: {
         return output.messages;
     };
 
+    /**
+     * Hand the returned request to the served check, or count the refusal when
+     * nothing was returned. Runs after every statement that can still refuse
+     * the turn, and never throws. Rust mode is outside the check: its record
+     * is forgotten so a later TypeScript pass starts from unknown.
+     */
+    const finishServedRequest = (
+        sessionId: string,
+        output: MessagesTransformOutput,
+        returned: boolean,
+    ): void => {
+        try {
+            if (!returned) countServedRefusal(sessionId);
+            else if (resolveRust(sessionId)) forgetServedRecord(sessionId);
+            else {
+                const keys = resolveLkgModelKeys(output.messages as MessageLike[]);
+                commitServedRequest({
+                    sessionId,
+                    host: "opencode",
+                    messages: output.messages,
+                    providerID: keys.providerKey,
+                    modelID:
+                        keys.modelKey && keys.providerKey
+                            ? keys.modelKey.slice(keys.providerKey.length + 1)
+                            : keys.modelKey,
+                    compactionOff: args.compactionOff === true,
+                });
+            }
+        } catch (error) {
+            sessionLog(sessionId, "served check skipped:", error);
+        }
+    };
+
     return (input, output): Promise<MessageWithParts[]> =>
         withSqliteTransformPass(async () => {
-            const tail = output.messages.at(-1);
-            // OpenCode persists the user row before its parts. Refuse before any
-            // transform or replay can turn that incomplete row into the old request.
-            // ID-less injected heads and host summary rows are not arriving prompts.
-            if (
-                tail?.info.role === "user" &&
-                tail.info.id &&
-                !(tail.info as { summary?: boolean }).summary &&
-                tail.parts.length === 0
-            ) {
-                throw new IncompleteUserMessageError();
-            }
-            const inputMessages = [...output.messages];
-            // Read before the transform runs: it mutates the shared message objects.
-            const inputTailRole = wireTailRole(output.messages);
-            enforcePersistedUserTerminatedTail(output.messages);
-            try {
-                return await run(input, output);
-            } finally {
-                preserveUserTerminatedTail(output.messages, inputMessages);
-                reportAssistantTerminatedTail(
-                    output.messages,
-                    inputTailRole,
-                    resolveSessionId(output),
+            const servedSessionId = args.recordServed === false ? null : resolveSessionId(output);
+            if (servedSessionId) beginServedRequest(servedSessionId);
+            const refusalCounts = args.providerRefusalCounts;
+            const pass =
+                servedSessionId && refusalCounts && !resolveRust(servedSessionId)
+                    ? refusalCounts.begin(servedSessionId, Date.now())
+                    : undefined;
+            // Snapshot the host's own messages before the pass: the transform then
+            // writes tags and placeholders into these same objects, and a later
+            // reference to them would show those edits of ours as a changed history.
+            if (pass)
+                pass.observeHistory(
+                    snapshotRefusalHistory(output.messages, readOpenCodeRefusalMessage),
                 );
+            let returned = false;
+            try {
+                const served = await (servedSessionId && pass
+                    ? withProviderRefusalPass(servedSessionId, pass, () => servePass(input, output))
+                    : servePass(input, output));
+                returned = true;
+                if (pass) {
+                    try {
+                        refusalCounts?.captureMessages(pass, output.messages as MessageLike[]);
+                    } catch {
+                        // An incomplete measurement cannot affect the request.
+                    }
+                }
+                return served;
+            } catch (error) {
+                // A pass that failed here prepared no count, so its snapshot can never
+                // be used; do not keep the host's history alive until the next pass.
+                if (pass && servedSessionId)
+                    refusalCounts?.discardPreparation(servedSessionId, pass);
+                // OpenCode hides hook errors. Notify at the boundary, after replay and
+                // compaction-off fallbacks have had their chance to serve the request.
+                if (
+                    args.onRefusal &&
+                    isTransformRefusal(error) &&
+                    !(error instanceof EmergencyFailClosedError && error.noticeHandled)
+                ) {
+                    const sessionId = servedSessionId ?? resolveSessionId(output);
+                    if (sessionId) {
+                        try {
+                            // A migration toast needs the blockers' PIDs, not their full command lines.
+                            let message = error.message;
+                            if (
+                                isFailClosedBlockingError(error) &&
+                                error.reason.kind === "migration_guard"
+                            ) {
+                                message = formatFailClosedBlockingSummary(error.reason);
+                            } else if (error instanceof DegradedPassRefusalError) {
+                                // The failing stage is safe to show; arbitrary cause text is not.
+                                message = describeDegradedPassFailure(error.site, undefined);
+                            }
+                            await args.onRefusal(sessionId, message, error);
+                        } catch (noticeError) {
+                            sessionLog(sessionId, "host refusal notice failed:", noticeError);
+                        }
+                    }
+                }
+                throw error;
+            } finally {
+                if (servedSessionId) finishServedRequest(servedSessionId, output, returned);
             }
         });
+
+    async function servePass(
+        input: Record<string, never>,
+        output: MessagesTransformOutput,
+    ): Promise<MessageWithParts[]> {
+        const tail = output.messages.at(-1);
+        // OpenCode persists the user row before its parts. Refuse before any
+        // transform or replay can turn that incomplete row into the old request.
+        // ID-less injected heads and host summary rows are not arriving prompts.
+        if (
+            tail?.info.role === "user" &&
+            tail.info.id &&
+            !(tail.info as { summary?: boolean }).summary &&
+            tail.parts.length === 0
+        ) {
+            throw new IncompleteUserMessageError();
+        }
+        const inputMessages = [...output.messages];
+        // Read before the transform runs: it mutates the shared message objects.
+        const inputTailRole = wireTailRole(output.messages);
+        enforcePersistedUserTerminatedTail(output.messages);
+        try {
+            return await run(input, output);
+        } finally {
+            preserveUserTerminatedTail(output.messages, inputMessages);
+            reportAssistantTerminatedTail(output.messages, inputTailRole, resolveSessionId(output));
+        }
+    }
 }
 
 function resolveSessionId(output: MessagesTransformOutput): string | null {

@@ -1,5 +1,9 @@
 import type { DreamingTask } from "../../../config/schema/magic-context";
 import { REFLECT_SYSTEM_PROMPT } from "../../../hooks/magic-context/reflect-prompt.generated";
+import {
+    CTX_MEMORY_CURATE_TOOL_NAME,
+    CTX_MEMORY_TOOL_NAME,
+} from "../../../tools/ctx-memory/constants";
 import { factCategoriesForDomain, type MemoryDomain } from "../memory/domain";
 import type { CurateMemoryCategory } from "./curate-category-rotation";
 
@@ -38,28 +42,20 @@ Project memory uses exactly 5 categories. Every memory belongs to one:
 
 **Legacy categories during transition:** older memories may still carry pre-v2 category names. When you touch one, map it to its 5-category home with \`action="update"\` (or \`merge\`): WORKFLOW_RULES→PROJECT_RULES, ARCHITECTURE_DECISIONS→ARCHITECTURE, CONFIG_DEFAULTS→CONFIG_VALUES, ENVIRONMENT→CONFIG_VALUES (paths) or CONSTRAINTS, KNOWN_ISSUES→CONSTRAINTS only if it's an external-system limit. USER_DIRECTIVES / USER_PREFERENCES are NOT project categories. Do not compare project memories with the global user profile or use it to justify an archive.`;
 
-// The companion taxonomy is two categories, read from the same source the historian's
-// fact parser and the promotion gate use (`factCategoriesForDomain`), so the curator
-// can never be offered a category the store would refuse.
-const COMPANION_MEMORY_TAXONOMY = `## Memory taxonomy (2 categories)
+type CurateMemoryTool = typeof CTX_MEMORY_CURATE_TOOL_NAME | typeof CTX_MEMORY_TOOL_NAME;
 
-Companion memory uses exactly 2 categories. Every memory belongs to one:
-- **SEMANTIC_MEMORY** — a durable, time-independent fact about the two of you: an agreed nickname, a taught song or code word, a treasured object, a shared ritual, or a preference/boundary the player stated.
-- **INTERACTION_EPISODE** — a narrowly selected, still-open thread or explicit agreement worth resuming later. Not a completed activity, gameplay result, or world snapshot.
-
-A coding category (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) does not exist in this domain: a memory carrying one is not part of this pool, and nothing here may be rewritten into one.`;
-
-// curate: memory-pool hygiene only. It edits the memory store via ctx_memory and
-// never reads code (a separate verify task owns memory-vs-code correctness), so
-// the codebase-tool framing is deliberately absent.
-export const CURATE_SYSTEM_PROMPT = `You are a memory-pool curator for the magic-context system. You run during a scheduled dream window to keep a project's cross-session memory store lean and well-formed.
+export function buildCurateSystemPrompt(memoryTool: CurateMemoryTool): string {
+    // Pi and OMP already offer the successor argument on their private ctx_memory schema.
+    const example = (args: string) =>
+        memoryTool === CTX_MEMORY_TOOL_NAME ? args : `${memoryTool}(${args})`;
+    return `You are a memory-pool curator for the magic-context system. You run during a scheduled dream window to keep a project's cross-session memory store lean and well-formed.
 
 ## Memory operations
 - The scoped category snapshot arrives in the first message. Do not list or get it again; track mutation deltas.
-- \`action="merge", ids=[N,M,...], content="...", category="..."\` — consolidate duplicates into one canonical memory
-- \`action="update", ids=[N], content="...", superseded_by=M\` — rewrite content; name where removed detail survives when cutting more than half
-- \`action="write", category="...", content="..."\` — create a memory (SPLITS ONLY — never mint new facts)
-- \`action="archive", ids=[N], superseded_by=M, reason="..."\` — consolidate a redundant memory into the named active same-category survivor
+- \`${example('action="merge", ids=[N,M,...], content="...", category="..."')}\` — consolidate duplicates into one canonical memory
+- \`${example('action="update", ids=[N], content="...", superseded_by=M')}\` — rewrite content; name where removed detail survives when cutting more than half
+- \`${example('action="write", category="...", content="..."')}\` — create a memory (SPLITS ONLY — never mint new facts)
+- \`${example('action="archive", ids=[N], superseded_by=M, reason="..."')}\` — consolidate a redundant memory into the named active same-category survivor
 
 ## Rules
 1. **Assume the pool is accurate.** A separate verify task checks memories against code. You handle QUALITY only — duplicates, wording, low-value entries — never correctness, and you do NOT read the codebase.
@@ -70,6 +66,20 @@ export const CURATE_SYSTEM_PROMPT = `You are a memory-pool curator for the magic
 6. **Never mint new facts** — that is the historian's job. \`write\` is for splitting a compound memory only.
 
 ${PROJECT_MEMORY_TAXONOMY}`;
+}
+
+export const CURATE_SYSTEM_PROMPT = buildCurateSystemPrompt(CTX_MEMORY_CURATE_TOOL_NAME);
+
+// The companion taxonomy is two categories, read from the same source the historian's
+// fact parser and the promotion gate use (`factCategoriesForDomain`), so the curator
+// can never be offered a category the store would refuse.
+const COMPANION_MEMORY_TAXONOMY = `## Memory taxonomy (2 categories)
+
+Companion memory uses exactly 2 categories. Every memory belongs to one:
+- **SEMANTIC_MEMORY** — a durable, time-independent fact about the two of you: an agreed nickname, a taught song or code word, a treasured object, a shared ritual, or a preference/boundary the player stated.
+- **INTERACTION_EPISODE** — a narrowly selected, still-open thread or explicit agreement worth resuming later. Not a completed activity, gameplay result, or world snapshot.
+
+A coding category (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) does not exist in this domain: a memory carrying one is not part of this pool, and nothing here may be rewritten into one.`;
 
 /**
  * The companion domain's curate identity: the same hygiene job, on a taxonomy of two.
@@ -151,11 +161,12 @@ export function buildCuratePrompt(args: {
     memories: CuratePromptMemory[];
     crossChunkCandidates?: string[];
     memoryDomain: MemoryDomain;
+    memoryTool?: CurateMemoryTool;
 }): string {
     const phases =
         args.memoryDomain === "ongoing-interaction"
-            ? companionCuratePhases()
-            : projectCuratePhases();
+            ? companionCuratePhases(args.memoryTool)
+            : projectCuratePhases(args.memoryTool);
     return `## Task: Curate ${args.memoryDomain === "ongoing-interaction" ? "Companion" : "Project"} Memory Pool (hygiene)
 
 **${args.memoryDomain === "ongoing-interaction" ? "Continuity" : "Project"}:** ${args.projectPath}
@@ -175,9 +186,9 @@ ${args.crossChunkCandidates?.join("\n") || "(none)"}
 ${renderMemoryList(args.memories)}`;
 }
 
-function projectCuratePhases(): string {
+function projectCuratePhases(memoryTool?: CurateMemoryTool): string {
     return `### Phase A — Consolidate duplicates
-Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`ctx_memory(action="merge", ids=[...], content="...", category="...")\`. Preserve every unique detail; terse present tense; paths/keys verbatim. Every id in a merge MUST share the same category — the system rejects cross-category merges. If two similar memories sit in different categories they are NOT duplicates; do not archive either as a consolidation. One fact per memory.
+Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`${memoryTool ?? CTX_MEMORY_CURATE_TOOL_NAME}(action="merge", ids=[...], content="...", category="...")\`. Preserve every unique detail; terse present tense; paths/keys verbatim. Every id in a merge MUST share the same category — the system rejects cross-category merges. If two similar memories sit in different categories they are NOT duplicates; do not archive either as a consolidation. One fact per memory.
 
 ### Phase B — Improve wording
 Rewrite narrative/historical → operational present tense ("X uses Y because Z", not "we switched to Y"); drop session-local context and commit hashes (unless the hash is the point); add specifics where vague. A rewrite that removes more than half the content must name the active same-category memory preserving that detail with \`superseded_by\`. \`write\` is for SPLITS ONLY (update the original down to its first fact, write the second) — a healthy run is net-neutral or net-shrinking, never net-adds facts.
@@ -187,9 +198,9 @@ Archive a redundant memory only when a better ACTIVE memory in the same project 
 KEEP (overrides archive): constraint/rule language (must/never/always) · explains WHY (because/so that/to prevent) · EXTERNAL-system limit (CONSTRAINTS: archive only if word-for-word duplicated) · path/config WITH context · retrieval_count>0 · priority/philosophy.`;
 }
 
-function companionCuratePhases(): string {
+function companionCuratePhases(memoryTool?: CurateMemoryTool): string {
     return `### Phase A — Consolidate duplicates
-Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`ctx_memory(action="merge", ids=[...], content="...", category="...")\`. Two memories that state the same nickname, song, object, ritual, or standing preference are duplicates. Two COMPLEMENTARY details are not: a nickname and the moment it was given, a preference and the exception stated beside it, each describe something the other does not. Preserve every unique detail, keep her voice ("I" for her, "you" for the player), and keep the specific wording that makes the line theirs. Every id in a merge MUST share the same category; a cross-category merge is refused.
+Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`${memoryTool ?? CTX_MEMORY_TOOL_NAME}(action="merge", ids=[...], content="...", category="...")\`. Two memories that state the same nickname, song, object, ritual, or standing preference are duplicates. Two COMPLEMENTARY details are not: a nickname and the moment it was given, a preference and the exception stated beside it, each describe something the other does not. Preserve every unique detail, keep her voice ("I" for her, "you" for the player), and keep the specific wording that makes the line theirs. Every id in a merge MUST share the same category; a cross-category merge is refused.
 
 ### Phase B — Improve wording
 Tighten a line that rambles, drops what made it particular, or drifted into third-person code-review voice. Never rewrite a shared nickname, song, ritual, joke, or stated feeling into an operational or template sentence — the moment and the wording are the fact. Never add a lesson, explanation, or advice the memory did not already hold. A rewrite that removes more than half the content must name the active same-category memory preserving that detail with \`superseded_by\`. \`write\` is for SPLITS ONLY (update the original down to its first fact, write the second) — a healthy run is net-neutral or net-shrinking, never net-adds facts.
@@ -402,7 +413,7 @@ ${currentDocs?.structure ?? "(read from project)"}
 
 Find claims in these sections that the diff makes wrong or incomplete. Propose one focused change per claim or section. Do not investigate unrelated areas. Read the docs and relevant source with read-only tools. These files are short maps read by every agent in every session. Describe how the system works now, never what changed or when: no change log, dates, or commit lists. One short paragraph per subsystem at most. Mechanism detail belongs in docs/architecture/; you may name a docs page for it but never move that detail into these two files. Propose a change only when code contradicts the docs or a major piece is missing. Prefer rewriting a stale sentence to adding one. Propose nothing when nothing is wrong. Keep both files within the combined budget. Never touch protected regions (<!-- mc:protected START ... --> through <!-- mc:protected END -->); preserve their bytes.
 
-Return ONLY a JSON array (or []), with each entry {"file":"ARCHITECTURE.md"|"STRUCTURE.md","action":"replace"|"add"|"remove","heading":"## Exact section heading","text":"## Full replacement section including heading and body (empty for remove)","reason":"one-line reason"}. A replacement includes the entire section, including its heading. Additions are appended at the end of the file. Do not include any unmodified sections. No file writes.`;
+Return ONLY a JSON array (or []), with each entry {"file":"ARCHITECTURE.md"|"STRUCTURE.md","action":"replace"|"add"|"remove","heading":"## Exact section heading","text":"## Full section including heading and body (empty for remove)","reason":"one-line reason"}. A section is its heading and everything under it until the next heading of the same or a higher level outside code fences, or the end of the file. Replace, add, or remove exactly one whole section per entry, including its subsections. Additions are appended at the end of the file. Do not include entries for unmodified sections. No file writes.`;
 }
 
 export function buildDreamTaskPrompt(
@@ -420,6 +431,7 @@ export function buildDreamTaskPrompt(
             category: CurateMemoryCategory;
             memories: CuratePromptMemory[];
             crossChunkCandidates?: string[];
+            memoryTool?: CurateMemoryTool;
         };
     },
 ): string {
@@ -431,6 +443,7 @@ export function buildDreamTaskPrompt(
                 category: args.curate?.category ?? factCategoriesForDomain(args.memoryDomain)[0],
                 memories: args.curate?.memories ?? [],
                 crossChunkCandidates: args.curate?.crossChunkCandidates,
+                memoryTool: args.curate?.memoryTool,
             });
         case "maintain-docs":
             return buildMaintainDocsPrompt(

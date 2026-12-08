@@ -21,6 +21,7 @@ import {
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
+import { withQueryEmbeddingDeadline } from "@magic-context/core/features/magic-context/memory/embedding-query-deadline";
 import {
 	directoryHasGitMetadata,
 	resolveProjectIdentityForSession,
@@ -121,6 +122,8 @@ export interface CtxSearchToolDeps {
 	embeddingEnabled?: boolean;
 	gitCommitsEnabled?: boolean;
 	memoryDomain?: MemoryDomain;
+	rerankConnectionFile?: string;
+	rerankConfig?: import("@magic-context/core/config/schema/magic-context").RerankConfig;
 	/** Resolve a directory's project identity, allowing home only when user-level configuration enables it. */
 	resolveProjectIdentity?: (directory: string) => string | undefined;
 }
@@ -143,7 +146,7 @@ export function createCtxSearchTool(
 		async execute(
 			_toolCallId,
 			params: CtxSearchParams,
-			_signal,
+			signal,
 			_onUpdate,
 			ctx,
 		) {
@@ -207,20 +210,12 @@ export function createCtxSearchTool(
 					? false
 					: (snapshot?.gitCommitEnabled ?? deps.gitCommitsEnabled ?? false);
 
-			// Only search message history up to the last compartment boundary —
-			// anything after that (the live tail, including the current turn) is
-			// still in context and already visible to the agent. When NO compartment
-			// exists yet, the historian hasn't scrolled anything out of context, so
-			// the boundary is 0: every indexed message (ordinals are 1-based) is in
-			// the live tail and must be excluded. A negative sentinel here would mean
-			// "search everything" and leak the current prompt back to the agent — the
-			// exact opposite of the intent (issue #131).
-			const lastCompartmentEnd = getLastCompartmentEndMessage(
-				deps.db,
-				sessionId,
+			// Start the live tail at ordinal 1 if nothing has been summarized.
+			// Search only saved drops there, not the current prompt.
+			const messageOrdinalCutoff = Math.max(
+				0,
+				getLastCompartmentEndMessage(deps.db, sessionId),
 			);
-			const messageOrdinalCutoff =
-				lastCompartmentEnd >= 0 ? lastCompartmentEnd : 0;
 
 			// Hard-filter memories already rendered in <session-history>.
 			const visibleMemoryIds = getVisibleMemoryIds(deps.db, sessionId);
@@ -263,6 +258,7 @@ export function createCtxSearchTool(
 				}
 			}
 
+			let rerankSkipped = "";
 			const results = await unifiedSearch(
 				deps.db,
 				sessionId,
@@ -273,16 +269,21 @@ export function createCtxSearchTool(
 					memoryEnabled,
 					embeddingEnabled,
 					embedQuery: async (text, signal) => {
-						const result = await embedTextForProject(
-							projectIdentity,
-							text,
+						const result = await withQueryEmbeddingDeadline(
+							(embeddingSignal) =>
+								embedTextForProject(
+									projectIdentity,
+									text,
+									embeddingSignal,
+									"query",
+								),
 							signal,
-							"query",
 						);
 						return result?.vector ?? null;
 					},
 					isEmbeddingRuntimeEnabled: () => embeddingEnabled === true,
 					maxMessageOrdinal: messageOrdinalCutoff,
+					includeDroppedTailMessages: true,
 					gitCommitsEnabled,
 					sources: normalizeSources(params.sources),
 					visibleMemoryIds,
@@ -292,6 +293,14 @@ export function createCtxSearchTool(
 					// (parity with OpenCode's ctx_search). Pi auto-search leaves
 					// this off to protect its latency budget.
 					explicitSearch: true,
+					rerankConnectionFile: deps.rerankConnectionFile,
+					rerankConfig: deps.rerankConfig,
+					// A cancelled call stops building the history-chunk pool
+					// between batches instead of finishing it for nobody.
+					signal,
+					onRerankSkipped: (line) => {
+						rerankSkipped = line;
+					},
 					...dateRange,
 				},
 			);
@@ -300,7 +309,9 @@ export function createCtxSearchTool(
 				content: [
 					{
 						type: "text",
-						text: formatSearchResults(query, results, sessionId, diagnostics),
+						text:
+							formatSearchResults(query, results, sessionId, diagnostics) +
+							(rerankSkipped ? `\n${rerankSkipped}` : ""),
 					},
 				],
 				details: undefined,

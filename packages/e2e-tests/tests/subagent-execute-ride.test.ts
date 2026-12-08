@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
+import { openTestDb } from "../src/test-db";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import type { MockResponse, MockUsage } from "../src/mock-provider/server";
 const bytes = (value: unknown) =>
     JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item));
 
-test("issue 619 task subagent drops ride execute once and replay the provider prefix", async () => {
+hostTest("issue 619 task subagent drops ride execute once and replay the provider prefix", async () => {
     const previousTmp = process.env.TMPDIR;
     const taskRoot = join(tmpdir(), "magic-context", "issue-619");
     mkdirSync(taskRoot, { recursive: true });
@@ -242,7 +243,7 @@ test("issue 619 task subagent drops ride execute once and replay the provider pr
             .contextDb()
             .query("SELECT session_id FROM session_meta WHERE is_subagent = 1")
             .get() as { session_id: string };
-        const hostDb = new Database(join(h.dataDir, "opencode", "opencode.db"), { readonly: true });
+        const hostDb = openTestDb(join(h.dataDir, "opencode", "opencode.db"), { readonly: true });
         let meters: Array<{ read: number; write: number }>;
         try {
             meters = (
@@ -277,7 +278,9 @@ test("issue 619 task subagent drops ride execute once and replay the provider pr
             ),
         );
         expect(passes).toHaveLength(11);
-        expect(passes.slice(2).every((pass) => pass.decision === "execute")).toBe(true);
+        // The fourth provider request returns the first explicit drop, which is
+        // queued after that request. Require execute from the next request onward.
+        expect(passes.slice(4).every((pass) => pass.decision === "execute")).toBe(true);
         expect(passes[4].prefixChanged).toBe(true);
         expect(passes[4].requestBytes).toBeLessThan(passes[3].requestBytes - 20_000);
         expect(bytes(passes[4].messages)).not.toContain("SPENT-A");

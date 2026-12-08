@@ -18,6 +18,7 @@ export function createPiHistorianClient(args: {
 	systemPrompt: string;
 	fallbackModels?: readonly ModelInput[];
 	timeoutMs?: number;
+	maxOutputTokens?: number;
 	thinkingLevel?: string;
 	directory: string;
 	accountingSessionId: string;
@@ -43,17 +44,23 @@ export function createPiHistorianClient(args: {
 		// fallbackModels: undefined for override attempts. If we ignored body.model
 		// and always ran args.model, every "fallback" attempt would silently re-run
 		// the SAME primary — so an empty/invalid-but-200 primary could never
-		// escalate to the configured fallbacks or the session model. When an
+		// escalate to the configured fallbacks. When an
 		// override is present, let the override own the model and disable the
 		// runner-level chain for this call (the shared layer owns iteration).
 		const modelOverride = readBodyModel(body);
+		const cacheTail =
+			input && typeof input === "object" && "cacheTail" in input
+				? input.cacheTail
+				: undefined;
 		const result = await args.runner.run({
 			agent: "magic-context-historian",
 			systemPrompt: args.systemPrompt,
 			userMessage: promptText,
+			...(cacheTail === "write" || cacheTail === "skip" ? { cacheTail } : {}),
 			model: modelOverride?.model ?? args.model,
 			fallbackModels: modelOverride ? undefined : args.fallbackModels,
 			timeoutMs: args.timeoutMs,
+			maxOutputTokens: args.maxOutputTokens,
 			cwd: args.directory,
 			// An override is one active attempt. Its missing qualifier deliberately
 			// clears the primary level rather than inheriting it on a bare fallback.

@@ -12,6 +12,7 @@ import {
     resetNoteNudgeCooldownOnly,
 } from "../../../hooks/magic-context/note-nudger";
 import { Database } from "../../../shared/sqlite";
+import { isolatedTestGitEnv } from "../../../shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
@@ -87,6 +88,17 @@ function output(url: string): string {
         check_cron: "0 * * * *",
     });
 }
+function cronOutput(checkCron: string): string {
+    return JSON.stringify({
+        compiled_check: "function check() { return { met: false }; }",
+        manifest: { capabilities: [] },
+        check_cron: checkCron,
+    });
+}
+function sparseCron(): string {
+    const moreThanOneDayOut = new Date(Date.now() + 48 * 60 * 60 * 1000);
+    return `${moreThanOneDayOut.getMinutes()} ${moreThanOneDayOut.getHours()} ${moreThanOneDayOut.getDate()} ${moreThanOneDayOut.getMonth() + 1} *`;
+}
 function compile(
     condition: string,
     capabilities: SmartNoteCapabilityApi,
@@ -152,19 +164,39 @@ test("oversized repair failure stops after two compiler calls", async () => {
     expect(transport.requests).toHaveLength(2);
 });
 
+test("sparse check_cron recompiles with correction and succeeds with a frequent cron", async () => {
+    const transport = carrier([cronOutput(sparseCron()), cronOutput("0 * * * *")]);
+    const result = await compile("wait until a future date", emptyCapabilities, transport.executor);
+
+    expect(result).toMatchObject({ ok: true, checkCron: "0 * * * *" });
+    expect(transport.requests).toHaveLength(2);
+    expect(transport.requests[1]).toContain(
+        "check_cron must fire at least once every 24 hours; put date conditions inside compiled_check",
+    );
+});
+
+test("sparse check_cron repair fails with the scheduling ceiling error", async () => {
+    const transport = carrier([cronOutput(sparseCron())]);
+    const result = await compile("wait until a future date", emptyCapabilities, transport.executor);
+
+    expect(result).toMatchObject({
+        ok: false,
+        error: "check_cron has no occurrence within the scheduling ceiling",
+    });
+    expect(transport.requests).toHaveLength(2);
+});
+
 const original =
     "a tag on cortexkit/insula that isn't an ancestor of master, or a tag other than v0.1.0/v0.1.1 exists";
 function tagRepository() {
     const dir = tempDirectory();
     const git = (...args: string[]) =>
-        // Fixture commits must not invoke inherited hooks, signing agents or
-        // user configuration: these can contact services or wait for input.
-        execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-C", dir, ...args], {
+        execFileSync("git", ["-C", dir, ...args], {
             encoding: "utf8",
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,
             timeout: 5_000,
-            env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+            env: isolatedTestGitEnv(),
         }).trim();
     git("init", "-b", "master");
     git("config", "user.name", "Fixture");

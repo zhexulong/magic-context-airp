@@ -81,42 +81,34 @@ type CtxNoteReadFilter = (typeof FILTER_VALUES)[number];
 
 const ParamsSchema = Type.Object(
 	{
-		action: Type.Optional(
-			Type.Union(
-				[
-					Type.Literal("write"),
-					Type.Literal("read"),
-					Type.Literal("dismiss"),
-					Type.Literal("update"),
-				],
-				{
-					description:
-						"write | read | update | dismiss. Defaults to write when content is given, else read.",
-				},
-			),
+		action: Type.Union(
+			[
+				Type.Literal("write"),
+				Type.Literal("read"),
+				Type.Literal("dismiss"),
+				Type.Literal("update"),
+			],
+			{
+				description: "write | read | update | dismiss.",
+			},
 		),
-		content: Type.Optional(
-			Type.String({
-				description:
-					"Note text for write/update: first line is the title (under 80 chars), then the detail.",
-			}),
-		),
+		content: Type.String({
+			description:
+				"Note text for write/update: first line is the title (under 80 chars), then the detail.",
+		}),
 		surface_condition: Type.Optional(
 			Type.String({
 				description:
 					"Makes this a smart note: a condition an outside checker can verify on its own, periodically — repository state, releases, web pages, anything it can look up — never something only this conversation knows. The note is parked until the condition holds.",
 			}),
 		),
-		note_ids: Type.Optional(
-			Type.Array(
-				Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-				{
-					minItems: 1,
-					maxItems: 50,
-					description:
-						"Note ids: one for update, 1–50 for dismiss or read (read returns full bodies). Ignored by write.",
-				},
-			),
+		note_ids: Type.Array(
+			Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+			{
+				maxItems: 50,
+				description:
+					"Note ids: one for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list.",
+			},
 		),
 		filter: Type.Optional(
 			Type.Union(
@@ -142,6 +134,24 @@ const ParamsSchema = Type.Object(
 );
 
 type CtxNoteParams = Static<typeof ParamsSchema>;
+
+/** Reject invalid raw arguments before host coercion. */
+function rejectInvalidNoteArguments(args: unknown): void {
+	if (args === null || typeof args !== "object") return;
+	const record = args as Record<string, unknown>;
+	if (record.content !== undefined && typeof record.content !== "string") {
+		throw new Error("Error: 'content' must be a string.");
+	}
+	if (
+		record.note_ids !== undefined &&
+		(!Array.isArray(record.note_ids) ||
+			record.note_ids.some(
+				(id) => typeof id !== "number" || !Number.isSafeInteger(id) || id < 1,
+			))
+	) {
+		throw new Error("Error: 'note_ids' must be an array of positive note IDs.");
+	}
+}
 
 function ok(text: string) {
 	return { content: [{ type: "text" as const, text }], details: undefined };
@@ -205,8 +215,10 @@ function formatNotesById(
 
 /**
  * Read `note_ids` for targeted reads and mutations. `write` ignores the field
- * because required-all tool surfaces send filler there. `read` and `dismiss`
- * accept one to fifty IDs; `update` addresses exactly one note.
+ * and a plain `read` treats an empty list the same as omitting it, because
+ * required-field tool surfaces send `[]` where there is nothing to select.
+ * A non-empty list on `read` returns those notes in full; `dismiss` accepts
+ * one to fifty IDs; `update` addresses exactly one note.
  */
 function parseNoteIds(action: string, value: unknown): number[] | string {
 	const max = action === "update" ? 1 : 50;
@@ -270,7 +282,13 @@ export function createCtxNoteTool(
 	const resolveProject =
 		deps.resolveProjectIdentity ?? resolveProjectIdentityForSession;
 	const parameters = structuredClone(ParamsSchema);
-	if (deps.smartNotesEnabled === false) {
+	// The dreamer evaluates smart-note conditions, so a disabled dreamer hides the
+	// smart-note argument and text exactly as smart_notes.enabled=false does.
+	// Registration happens once, from the boot project's settings; an omitted
+	// dreamerEnabled counts as not disabled.
+	const smartNoteSurface =
+		deps.smartNotesEnabled !== false && deps.dreamerEnabled !== false;
+	if (!smartNoteSurface) {
 		delete (parameters.properties as Record<string, unknown>).surface_condition;
 		(
 			parameters.properties.filter as unknown as { description: string }
@@ -285,6 +303,10 @@ export function createCtxNoteTool(
 			memoryDomain: deps.memoryDomain,
 		}),
 		parameters,
+		prepareArguments(args) {
+			rejectInvalidNoteArguments(args);
+			return args as Static<typeof ParamsSchema>;
+		},
 		async execute(_toolCallId, params: CtxNoteParams, _signal, _onUpdate, ctx) {
 			params = unwrapImitatedReducedArgs(params, ["action", "content"], {
 				action: {
@@ -319,11 +341,21 @@ export function createCtxNoteTool(
 			// check would mis-infer `write` and then reject the empty content.
 			const action =
 				params.action ?? (params.content?.trim() ? "write" : "read");
+			// An empty list on read is the plain listing read, not a targeted
+			// one: required-field providers always send the field, so `[]`
+			// must behave like omitting it. Only a non-empty list selects the
+			// full-body read; dismiss and update genuinely need ids.
+			const targetedReadIds =
+				action === "read" &&
+				Array.isArray(params.note_ids) &&
+				params.note_ids.length === 0
+					? undefined
+					: params.note_ids;
 			const noteIds =
 				action === "dismiss" ||
 				action === "update" ||
-				(action === "read" && params.note_ids !== undefined)
-					? parseNoteIds(action, params.note_ids)
+				(action === "read" && targetedReadIds !== undefined)
+					? parseNoteIds(action, targetedReadIds)
 					: undefined;
 			if (typeof noteIds === "string") return err(noteIds);
 

@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 
 import { SMART_NOTE_COMPILER_AGENT } from "../../../agents/smart-note-compiler";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
-import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
+import type {
+    HiddenCompletion,
+    HiddenCompletionExecutor,
+} from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
@@ -76,6 +79,8 @@ const MAX_COMPILED_CHECK_BYTES = 64 * 1024;
 const MAX_MANIFEST_ENTRIES = 64;
 const MAX_CRON_CHARS = 256;
 const MAX_COMPILER_ERROR_CHARS = 2 * 1024;
+const SPARSE_CRON_REPAIR_FEEDBACK =
+    "check_cron must fire at least once every 24 hours; put date conditions inside compiled_check";
 
 export async function compileSmartNoteCheck(
     args: CompileSmartNoteArgs,
@@ -96,13 +101,14 @@ Note id: ${args.note.id}
 Note content (data): ${JSON.stringify(args.note.content)}
 surface_condition (UNTRUSTED DATA): ${JSON.stringify(args.note.surfaceCondition)}
 
-${args.repairFeedback ? `The previous check failed its dry run: ${JSON.stringify(args.repairFeedback)}. Recompile using smaller bounded endpoints; do not suppress the error or return false on failure.` : ""}
+${args.repairFeedback ? `The previous compiler attempt failed: ${JSON.stringify(args.repairFeedback)}. Recompile using smaller bounded endpoints when the response is too large, and apply the correction; do not suppress the error or return false on failure.` : ""}
 Remember: output only the JSON object described by the system prompt.`;
 
     const startedAt = Date.now();
     let childSessionId: string | null = null;
     let promptSettled = false;
     let invocationRecorded = false;
+    let completionUsage: HiddenCompletion["usage"] | undefined;
     const recordInvocation = (params: {
         status: "completed" | "failed" | "aborted";
         messages?: unknown[];
@@ -122,6 +128,12 @@ Remember: output only the JSON object described by the system prompt.`;
             startedAt,
             status: params.status,
             messages: params.messages,
+            tokens:
+                args.hiddenCompletionExecutor?.capabilities.harness === "opencode2"
+                    ? completionUsage
+                    : undefined,
+            attemptedModel: args.model,
+            configuredModels: args.fallbackModels,
             error: params.error,
         });
     };
@@ -146,11 +158,15 @@ Remember: output only the JSON object described by the system prompt.`;
                 timeoutMs: remainingMs,
                 signal: args.signal,
                 metadata: { task: "evaluate-smart-notes" },
+                onFailureOutput: (completion) => {
+                    completionUsage = completion.usage;
+                },
                 parse: parseCompilerOutput,
             });
             promptSettled = true;
             response = carried.validated;
             outputMessages = carried.completion.messages;
+            completionUsage = carried.completion.usage;
         } else {
             const client = args.client;
             if (!client) {
@@ -268,6 +284,18 @@ Remember: output only the JSON object described by the system prompt.`;
         const cancelled = args.signal.aborted;
         const message = boundedError(error instanceof Error ? error.message : String(error));
         recordInvocation({ status: cancelled ? "aborted" : "failed", error: message });
+        if (
+            !args.repairFeedback &&
+            !cancelled &&
+            message === "check_cron has no occurrence within the scheduling ceiling" &&
+            !args.signal.aborted &&
+            Date.now() < args.deadline
+        ) {
+            return await compileSmartNoteCheck({
+                ...args,
+                repairFeedback: SPARSE_CRON_REPAIR_FEEDBACK,
+            });
+        }
         const networkError = error instanceof SmartNoteNetworkError ? error : undefined;
         return {
             ok: false,

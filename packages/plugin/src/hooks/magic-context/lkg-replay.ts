@@ -1,4 +1,11 @@
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
+import {
+    hostInstructionRowID,
+    isCoveredInstructionRow,
+    isRetiredInstructionRow,
+    markCoveredInstructionRow,
+    markHostInstructionRow,
+} from "./host-served-rows";
 import { claimLkgRequestIdentity, noteCapturedLkgRequest } from "./lkg-measured-request";
 import {
     captureSlot,
@@ -10,6 +17,7 @@ import {
     type LkgEntryNote,
     type LkgSlot,
     lkgContentDigest,
+    lkgInputIdentity,
     noteEntry,
     sharedLkgEntryDigests,
 } from "./lkg-slot";
@@ -61,6 +69,8 @@ export interface LkgEntryProjection {
     hasIncompleteTool: boolean;
     /** Immutable entry digest, exposed non-enumerably without retaining the live message. */
     contentDigest?: () => string | null;
+    /** Digest for this input row with empty parts; usable only when its matching store row is retired. */
+    retiredContentDigest?: () => string | null;
 }
 
 export function projectLkgEntry(messages: MessageLike[]): LkgEntryProjection[] {
@@ -147,11 +157,23 @@ function projectEntryWithDigests(
             value: () => contentDigest,
             enumerable: false,
         });
+        if (isCoveredInstructionRow(message.info)) markCoveredInstructionRow(projection);
+        const instructionID = hostInstructionRowID(message.info);
+        if (instructionID) {
+            markHostInstructionRow(projection, { id: instructionID });
+            const retiredDigest = lkgContentDigest({ ...message, parts: [] });
+            Object.defineProperty(projection, "retiredContentDigest", {
+                value: () => retiredDigest,
+                enumerable: false,
+            });
+        }
         return projection;
     });
 }
 
 export interface LkgCaptureInput {
+    /** Certify the complete returned array, not just an early stable anchor. */
+    completeOutput?: boolean;
     sessionId: string;
     input: LkgEntryProjection[] | MessageLike[];
     output: MessageLike[];
@@ -267,6 +289,7 @@ function outputMessageIsPostAnchor(
     message: MessageLike,
     inputIndexById: Map<string, number>,
     anchorIndex: number,
+    systemIndices: Map<MessageLike, number>,
 ): boolean | null {
     const id = messageId(message);
     if (id !== null) {
@@ -283,6 +306,13 @@ function outputMessageIsPostAnchor(
         }
         return false;
     }
+    // A covered OpenCode 2 instruction row put back by postprocess has no id but
+    // always comes before every retained row, so it belongs to the saved prefix.
+    if (isCoveredInstructionRow(message.info)) return false;
+    if (messageRole(message) === "system") {
+        const index = systemIndices.get(message);
+        return index === undefined ? null : index > anchorIndex;
+    }
     if (!isSyntheticOutput(message)) return null;
     const linked = ["sourceMessageId", "ownerMessageId", "anchorMessageId"]
         .map((key) => recordValue(message.info, key))
@@ -290,6 +320,14 @@ function outputMessageIsPostAnchor(
     if (typeof linked !== "string") return false;
     const linkedIndex = inputIndexById.get(linked);
     return linkedIndex === undefined ? null : linkedIndex > anchorIndex;
+}
+
+function canCountWithoutToJSON(value: object): boolean {
+    try {
+        return !("toJSON" in value);
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -302,38 +340,113 @@ function outputMessageIsPostAnchor(
 export function buildLkgPrefix(
     input: LkgEntryProjection[] | MessageLike[],
     output: MessageLike[],
+    completeOutput = false,
 ): {
     anchorIndex: number;
     anchorMessageId: string;
     inputIdSeq: string[];
     inputContentDigests: string[];
     jsonPrefix: string;
+    prefixCount: number | undefined;
 } | null {
     const projected = asEntryProjection(input);
-    const anchorIndex = findLkgAnchor(projected);
+    let anchorIndex =
+        completeOutput && projected.length > 0 ? projected.length - 1 : findLkgAnchor(projected);
     if (anchorIndex === null) return null;
-    const ids = projected.map((message) => message.id);
+    const ids = projected.map((message, index) =>
+        lkgInputIdentity(message.id, message.role, index),
+    );
     if (ids.some((id) => id === null)) return null;
     const validIds = ids as string[];
     if (new Set(validIds).size !== validIds.length) return null;
+    const inputIndexById = new Map(validIds.map((id, index) => [id, index]));
+    const systemIndices = new Map<MessageLike, number>();
+    if (!completeOutput) {
+        const inputSystems = projected.flatMap((message, index) =>
+            message.id === null && message.role === "system" && !isCoveredInstructionRow(message)
+                ? [{ message, index }]
+                : [],
+        );
+        const outputSystems = output.filter(
+            (message) => messageId(message) === null && messageRole(message) === "system",
+        );
+        // Require the ordinary instruction sequence, including post-anchor rows:
+        // a missing duplicate must not move another occurrence across the seam.
+        // Covered input rows are already digest-bound; legacy sessions can omit
+        // them. If served, they precede the ordinary sequence. Trimming can also
+        // newly mark an ordinary input row as covered without changing its bytes.
+        const restoredCount = outputSystems.length - inputSystems.length;
+        if (
+            restoredCount < 0 ||
+            outputSystems
+                .slice(0, restoredCount)
+                .some((message) => !isCoveredInstructionRow(message.info))
+        )
+            return null;
+        let retirementAnchor = anchorIndex;
+        let retirementExtensionValid = true;
+        for (let index = 0; index < inputSystems.length; index += 1) {
+            const source = inputSystems[index];
+            const message = outputSystems[index + restoredCount];
+            const digest = source.message.contentDigest?.();
+            const servedDigest = lkgContentDigest(message);
+            const sourceID = hostInstructionRowID(source.message);
+            const expectedDigest = isRetiredInstructionRow(message.info)
+                ? sourceID && hostInstructionRowID(message.info) === sourceID
+                    ? source.message.retiredContentDigest?.()
+                    : undefined
+                : digest;
+            if (!digest) return null;
+            if (!expectedDigest || servedDigest !== expectedDigest) {
+                if (!isRetiredInstructionRow(message.info) || source.index <= anchorIndex)
+                    return null;
+                // An unproven retired shape may stay outside the saved prefix.
+                // Keep the ordinary anchor and replay its pristine tail instead.
+                retirementExtensionValid = false;
+            } else if (isRetiredInstructionRow(message.info)) {
+                retirementAnchor = Math.max(retirementAnchor, source.index);
+            }
+            if (isCoveredInstructionRow(message.info) && source.index > anchorIndex) return null;
+            systemIndices.set(message, source.index);
+        }
+        // Include validated retirements after the ordinary anchor; otherwise a
+        // saved-prefix replay would restore those retired system rows from its pristine tail.
+        if (retirementExtensionValid) anchorIndex = retirementAnchor;
+    }
     const anchorMessageId = validIds[anchorIndex];
     const inputContentDigests = projected
         .slice(0, anchorIndex + 1)
         .map((message) => message.contentDigest?.() ?? null);
     if (inputContentDigests.some((digest) => digest === null)) return null;
-    const inputIndexById = new Map(validIds.map((id, index) => [id, index]));
     const prefix: MessageLike[] = [];
+    let canCountFromArray = canCountWithoutToJSON(prefix);
     for (const message of output) {
-        const postAnchor = outputMessageIsPostAnchor(message, inputIndexById, anchorIndex);
+        const postAnchor = completeOutput
+            ? false
+            : outputMessageIsPostAnchor(message, inputIndexById, anchorIndex, systemIndices);
         if (postAnchor === null) return null;
+        // The payload bridge omits durable empty instruction rows. Their raw
+        // coordinates still bind the prefix, but an empty system message is not
+        // part of the request the provider received.
+        if (
+            isRetiredInstructionRow(message.info) &&
+            messageRole(message) === "system" &&
+            messageParts(message).length === 0
+        )
+            continue;
         // Store only what the provider receives (see provider-visible-parts.ts).
         // The hosts build the request from the replayed array through conversions
         // that read none of the removed tool-state fields, so a replay sends the
         // same request; tool metadata such as workspace diagnostics made the
         // snapshot hundreds of MiB, too large to keep, and serializing it cost
         // every pass.
-        if (!postAnchor) prefix.push(providerVisibleMessage(message));
+        if (!postAnchor) {
+            const visible = providerVisibleMessage(message);
+            canCountFromArray &&= canCountWithoutToJSON(visible);
+            prefix.push(visible);
+        }
     }
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     let jsonPrefix: string;
     try {
         jsonPrefix = JSON.stringify(prefix);
@@ -341,17 +454,21 @@ export function buildLkgPrefix(
     } catch {
         return null;
     }
+    // Code can add a root hook after the first check. The hook can remove itself before this check.
+    // The array count is a fast path. The parsed JSON gives the correct count.
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     return {
         anchorIndex,
         anchorMessageId,
         inputIdSeq: validIds.slice(0, anchorIndex + 1),
         inputContentDigests: inputContentDigests as string[],
         jsonPrefix,
+        prefixCount: canCountFromArray ? prefix.length : undefined,
     };
 }
 
 export function captureLkgSlot(args: LkgCaptureInput): boolean {
-    const built = buildLkgPrefix(args.input, args.output);
+    const built = buildLkgPrefix(args.input, args.output, args.completeOutput);
     if (!built) return false;
     const modelKeys = canonicalLkgModelKeys(args.modelKey, args.providerKey);
     const slot: LkgSlot = {
@@ -368,6 +485,7 @@ export function captureLkgSlot(args: LkgCaptureInput): boolean {
         noteCapturedLkgRequest({
             sessionId: args.sessionId,
             slot,
+            prefixCount: built.prefixCount,
             // In TypeScript mode the saved last-known-good copy can stop before the
             // tool calls still running at the end of the request. Such a partial copy
             // is not what the provider measured, so it gets no usage identity.
@@ -584,6 +702,19 @@ export function validateLkgSeam(
     return true;
 }
 
+type LkgReplayStage = "savedRequestLoad" | "identityCheck" | "replayRebuild";
+
+function observeReplayStage(
+    onStage: ((stage: LkgReplayStage) => void) | undefined,
+    stage: LkgReplayStage,
+) {
+    try {
+        onStage?.(stage);
+    } catch {
+        // Observation cannot change whether a saved request is safe to replay.
+    }
+}
+
 export function replayLkg(args: {
     sessionId: string;
     messages: MessageLike[];
@@ -593,9 +724,12 @@ export function replayLkg(args: {
     skipSeamValidation?: boolean;
     /** Reapply persisted thinking-strip decisions before validating the candidate's wire shape. */
     prepareReplay?: (messages: MessageLike[]) => void;
+    onStage?: (stage: LkgReplayStage) => void;
 }): { ok: true; messages: MessageLike[] } | { ok: false; reason: LkgValidationFailure } {
+    if (args.onStage) observeReplayStage(args.onStage, "savedRequestLoad");
     const slot = getSlot(args.sessionId);
     if (!slot) return { ok: false, reason: "lkg_invalidated_reshape" };
+    if (args.onStage) observeReplayStage(args.onStage, "identityCheck");
     const requestedModelKeys = canonicalLkgModelKeys(args.modelKey, args.providerKey);
     const capturedModelKeys = canonicalLkgModelKeys(slot.modelKey, slot.providerKey);
     if (
@@ -618,6 +752,7 @@ export function replayLkg(args: {
         dropSlot(args.sessionId, "lkg_content_mismatch");
         return { ok: false, reason: "lkg_content_mismatch" };
     }
+    if (args.onStage) observeReplayStage(args.onStage, "replayRebuild");
     let prefix: MessageLike[];
     try {
         const parsed = JSON.parse(slot.jsonPrefix) as unknown;

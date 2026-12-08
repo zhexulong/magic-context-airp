@@ -23,7 +23,11 @@ import {
 	releaseWrapupInProgress,
 	updateWrapupInProgress,
 } from "@magic-context/core/features/magic-context/storage";
-import { resolveExecuteThreshold } from "@magic-context/core/hooks/magic-context/event-resolvers";
+import {
+	readPersistedWrapupWindow,
+	resolveExecuteThreshold,
+	WRAPUP_WINDOW_UNAVAILABLE,
+} from "@magic-context/core/hooks/magic-context/event-resolvers";
 import {
 	describeBoundaryDiagnostics,
 	hasRunnableCompartmentWindow,
@@ -37,15 +41,22 @@ import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
 	signalPiDeferredHistoryRefresh,
 	signalPiDeferredMaterialization,
+	signalPiPendingMaterialization,
 } from "../context-handler";
 import { ensureProjectRegisteredFromPiDirectory } from "../embedding-bootstrap";
-import { resolvePiUsableContextLimit } from "../pi-context-limit";
+import { repairPiHistoryBoundary } from "../history-boundary-repair-pi";
+import {
+	resolvePiUsableContextLimit,
+	resolvePiWindowGeometry,
+} from "../pi-context-limit";
 import { runPiHistorian } from "../pi-historian-runner";
 import {
 	isPiOrdinalAlignmentUnanchored,
 	piRawOrdinalOffsetSource,
 	resolvePiOrdinalAlignmentForContext,
 } from "../pi-ordinal-alignment";
+import { piPressureEvidenceLimit } from "../pi-pressure";
+import { resolvePiProvenInputFloor } from "../pi-proven-floor";
 import { isPiRecompInFlight } from "../pi-recomp-runner";
 import {
 	readPiSessionMessagePage,
@@ -61,11 +72,15 @@ export interface RegisterCtxWrapupDeps {
 	historianChunkTokens: number;
 	historianFallbacks?: readonly ModelInput[];
 	historianTimeoutMs?: number;
+	historianMaxOutputTokens?: number;
 	historianThinkingLevel?: string;
 	language?: string;
 	memoryEnabled: boolean;
+	memoryInjectionBudgetTokens?: number;
 	autoPromote: boolean;
 	userMemoriesEnabled?: boolean;
+	/** False when the dreamer is not runnable; the historian then skips user observations. */
+	userObservationsRequested?: boolean;
 	executeThresholdPercentage?:
 		| number
 		| { default: number; [modelKey: string]: number };
@@ -217,6 +232,7 @@ export async function runPiWrapup(
 		return "## Magic Wrapup — Skipped\n\nA recomp or upgrade is already running for this session. Wait for it to finish, then try `/ctx-wrapup` again.";
 	}
 
+	repairPiHistoryBoundary(deps.db, sessionId, ctx);
 	const ordinalAlignment = resolvePiOrdinalAlignmentForContext(
 		deps.db,
 		sessionId,
@@ -244,10 +260,11 @@ export async function runPiWrapup(
 	const unregister = setRawMessageProvider(sessionId, provider);
 	let holderId = "";
 	try {
-		const contextLimit = resolvePiContextLimit(ctx, deps.db, sessionId);
-		const modelKey = ctx.model
-			? `${ctx.model.provider}/${ctx.model.id}`
-			: undefined;
+		const window = resolvePiWrapupWindow(ctx, deps.db, sessionId);
+		if (!window)
+			return `## Magic Wrapup — Skipped\n\n${WRAPUP_WINDOW_UNAVAILABLE}`;
+
+		const { contextLimit, modelKey } = window;
 		const executeThresholdPercentage = resolveExecuteThreshold(
 			deps.executeThresholdPercentage ?? 65,
 			modelKey,
@@ -318,19 +335,24 @@ export async function runPiWrapup(
 			}
 			return true;
 		};
-		const renewal = setInterval(() => {
-			try {
-				renewWrapupMarker({
-					lastCompartmentEnd: getLastCompartmentEndMessage(deps.db, sessionId),
-				});
-			} catch (err) {
-				// A missed renewal is safe because the wrapup marker has a five-minute TTL.
-				sessionLog(
-					sessionId,
-					`[pi] /ctx-wrapup marker renewal failed: ${err instanceof Error ? err.message : String(err)}`,
-				);
-			}
-		}, 60_000);
+		const renewal = inRootAsyncContext(() =>
+			setInterval(() => {
+				try {
+					renewWrapupMarker({
+						lastCompartmentEnd: getLastCompartmentEndMessage(
+							deps.db,
+							sessionId,
+						),
+					});
+				} catch (err) {
+					// A missed renewal is safe because the wrapup marker has a five-minute TTL.
+					sessionLog(
+						sessionId,
+						`[pi] /ctx-wrapup marker renewal failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				}
+			}, 60_000),
+		);
 		const stopRenewal = () => clearInterval(renewal);
 		deps.shutdownSignal?.addEventListener("abort", stopRenewal, { once: true });
 		try {
@@ -438,17 +460,19 @@ export async function runPiWrapup(
 					break;
 				}
 				const leaseHolder = leaseResult.holderId;
-				const leaseRenewal = setInterval(() => {
-					try {
-						renewCompartmentLease(deps.db, sessionId, leaseHolder);
-					} catch (err) {
-						// A missed renewal is safe because the compartment lease has a five-minute TTL.
-						sessionLog(
-							sessionId,
-							`[pi] /ctx-wrapup compartment lease renewal failed: ${err instanceof Error ? err.message : String(err)}`,
-						);
-					}
-				}, COMPARTMENT_LEASE_RENEWAL_MS);
+				const leaseRenewal = inRootAsyncContext(() =>
+					setInterval(() => {
+						try {
+							renewCompartmentLease(deps.db, sessionId, leaseHolder);
+						} catch (err) {
+							// A missed renewal is safe because the compartment lease has a five-minute TTL.
+							sessionLog(
+								sessionId,
+								`[pi] /ctx-wrapup compartment lease renewal failed: ${err instanceof Error ? err.message : String(err)}`,
+							);
+						}
+					}, COMPARTMENT_LEASE_RENEWAL_MS),
+				);
 				const stopLeaseRenewal = () => clearInterval(leaseRenewal);
 				deps.shutdownSignal?.addEventListener("abort", stopLeaseRenewal, {
 					once: true,
@@ -483,10 +507,13 @@ export async function runPiWrapup(
 							}).snapshot,
 						currentContextLimit: contextLimit,
 						historianTimeoutMs: deps.historianTimeoutMs,
+						maxOutputTokens: deps.historianMaxOutputTokens,
 						thinkingLevel: deps.historianThinkingLevel,
 						memoryEnabled: deps.memoryEnabled,
+						memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
 						autoPromote: deps.autoPromote,
 						userMemoriesEnabled: deps.userMemoriesEnabled,
+						userObservationsRequested: deps.userObservationsRequested,
 						language: deps.language,
 						compartmentLeaseHolderId: leaseHolder,
 						readBranchEntries: () => readPiWrapupBranchEntries(ctx),
@@ -547,7 +574,13 @@ export async function runPiWrapup(
 			} catch {
 				// Best-effort: normal historian recovery disarm remains the backstop.
 			}
-			return `## Magic Wrapup\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments. The compacted history is queued and materializes on your next message.`;
+			let message = `## Magic Wrapup\n\nWrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments.`;
+			if (compartmentsCreated > 0) {
+				signalPiPendingMaterialization(sessionId, "user_wrapup");
+				message +=
+					" The compacted history applies on your next message, or on the next rebuild if the host restarts first.";
+			}
+			return message;
 		} finally {
 			clearInterval(renewal);
 			deps.shutdownSignal?.removeEventListener("abort", stopRenewal);
@@ -558,27 +591,35 @@ export async function runPiWrapup(
 	}
 }
 
-function resolvePiContextLimit(
+function resolvePiWrapupWindow(
 	ctx: ExtensionCommandContext,
 	db: ContextDatabase,
 	sessionId: string,
-): number {
-	const usage = ctx.getContextUsage?.();
-	let detectedContextLimit: number | undefined;
-	try {
-		const detected = getOverflowState(db, sessionId).detectedContextLimit;
-		if (detected > 0) detectedContextLimit = detected;
-	} catch {
-		// Wrap-up can continue with the runtime model window.
-	}
-	return (
-		resolvePiUsableContextLimit({
-			rawContextWindow: usage?.contextWindow ?? ctx.model?.contextWindow,
-			rawContextWindowSource: "catalog",
-			model: ctx.model,
-			detectedContextLimit,
-		}) ?? 128_000
-	);
+): { contextLimit: number; modelKey: string } | undefined {
+	const model = ctx.model;
+	if (!model) return readPersistedWrapupWindow(db, sessionId);
+	const modelKey = `${model.provider}/${model.id}`;
+	const overflow = getOverflowState(db, sessionId, modelKey);
+	const window = {
+		model,
+		detectedContextLimit: overflow.detectedContextLimit,
+	};
+	const provenInputTokens = resolvePiProvenInputFloor({
+		db,
+		sessionId,
+		modelKey,
+		readBranch: () => ctx.sessionManager.getBranch(),
+		providerInputLimit: piPressureEvidenceLimit(
+			resolvePiWindowGeometry(window),
+		),
+	});
+	const contextLimit = resolvePiUsableContextLimit({
+		...window,
+		provenInputTokens: provenInputTokens || undefined,
+	});
+	return contextLimit === undefined
+		? readPersistedWrapupWindow(db, sessionId, modelKey)
+		: { contextLimit, modelKey };
 }
 
 async function acquireCompartmentLeaseEventually(
@@ -646,3 +687,5 @@ export function readPiWrapupBranchEntries(
 		return [];
 	}
 }
+
+import { inRootAsyncContext } from "@magic-context/core/shared/sqlite";

@@ -1,13 +1,15 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readRawSessionMessageOrdinalByIdFromDb } from "../../hooks/magic-context/read-session-raw";
 import * as logger from "../../shared/logger";
 import { Database, withSqliteTransformPass } from "../../shared/sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { OPENCODE1_MESSAGE_PART_SCHEMA } from "./__tests__/opencode1-query-fixture";
 import {
@@ -16,6 +18,7 @@ import {
     generateMessageId,
     injectCompactionMarker,
     isOpenCodeGapHistorianAbsent,
+    prepareCompactionMarkerCandidates,
     removeCompactionMarker,
     removeForeignCompactionMarker,
     removeMcOwnedCompactionMarkers,
@@ -52,40 +55,22 @@ function insertMessage(
     ).run(id, timeCreated, timeCreated, JSON.stringify({ role, ...data }));
 }
 
-/** A real independent writer outlives publication's 250ms acquisition budget. */
-async function whileWriterIsLocked<T>(dbPath: string, operation: () => T): Promise<T> {
-    const child = Bun.spawn(
-        [
-            "timeout",
-            "10s",
-            process.execPath,
-            "-e",
-            `import { Database } from "bun:sqlite";
-         const db = new Database(process.env.OPENCODE_DB);
-         db.exec("BEGIN IMMEDIATE");
-         console.log("locked");
-         await Bun.sleep(1200);
-         db.exec("ROLLBACK"); db.close();`,
-        ],
-        {
-            env: { ...process.env, OPENCODE_DB: dbPath },
-            stdout: "pipe",
-            stderr: "pipe",
-            windowsHide: true,
-        },
-    );
-    const reader = child.stdout.getReader();
-    try {
-        const signal = await reader.read();
-        expect(new TextDecoder().decode(signal.value)).toContain("locked");
-        return operation();
-    } finally {
-        reader.releaseLock();
-        expect(await child.exited).toBe(0);
-    }
+function observeMarkerBegin() {
+    return observeSqliteBusy((sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE");
 }
 
+const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
+
 describe("marker removal acquisition isolation", () => {
+    let clock: ReturnType<typeof startSqliteRetryClock>;
+    // The controlled clock stops the discovery watchdog, so candidate
+    // discovery can only finish with its worker's reply and never by a
+    // timeout. These tests are about the writer allowance after discovery.
+    beforeEach(() => {
+        clock = startSqliteRetryClock();
+    });
+    afterEach(() => clock.restore());
+
     for (const removal of ["owned", "foreign", "compaction-off"] as const) {
         it(`keeps ${removal} removal on the long wait inside a foreground transform`, async () => {
             const dataHome = useTempDataHome(`marker-removal-${removal}-`);
@@ -99,49 +84,63 @@ describe("marker removal acquisition isolation", () => {
                 directory: dataHome,
                 resolvedBoundary: { id: "msg_user", timeCreated: 100 },
             };
+            const probe = observeMarkerBegin();
+            expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
             const marker = injectCompactionMarker(args);
             if (!marker) throw new Error("expected marker fixture");
-            const result = await whileWriterIsLocked(
-                join(dataHome, "opencode", "opencode.db"),
-                () => {
-                    const startedAt = performance.now();
-                    const removed = withSqliteTransformPass(() => {
-                        if (removal === "owned") return removeCompactionMarker(marker);
-                        if (removal === "foreign")
-                            return removeForeignCompactionMarker(
-                                "ses-1",
-                                {
-                                    compactionPartId: marker.compactionPartId,
-                                    boundaryMessageId: marker.boundaryMessageId,
-                                    summaryMessageIds: [marker.summaryMessageId],
-                                },
-                                null,
-                            );
-                        return removeMcOwnedCompactionMarkers("ses-1", args.summaryText);
-                    });
-                    expect(performance.now() - startedAt).toBeGreaterThan(500);
-                    return removed;
-                },
-            );
-            if (removal === "compaction-off") {
-                expect(result).toMatchObject({
-                    verified: true,
-                    removedLineages: 1,
-                    removedRows: 3,
+            probe.timeouts.length = 0;
+            const locker = await startGatedSqliteWriteLocker(db.filename);
+            const remove = () =>
+                withSqliteTransformPass(() => {
+                    if (removal === "owned") return removeCompactionMarker(marker);
+                    if (removal === "foreign")
+                        return removeForeignCompactionMarker(
+                            "ses-1",
+                            {
+                                compactionPartId: marker.compactionPartId,
+                                boundaryMessageId: marker.boundaryMessageId,
+                                summaryMessageIds: [marker.summaryMessageId],
+                            },
+                            null,
+                        );
+                    return removeMcOwnedCompactionMarkers("ses-1", args.summaryText);
                 });
-            } else expect(result).toBe(true);
-            expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
-            expect(db.prepare("SELECT id FROM message ORDER BY id").all()).toEqual([
-                { id: "msg_user" },
-            ]);
-            closeQuietly(db);
-        }, 10_000);
+            try {
+                if (removal === "compaction-off") expect(remove).toThrow(busy);
+                else expect(remove()).toBe(false);
+                expect(probe.timeouts).toEqual([5000]);
+                expect(probe.errors).toEqual([busy]);
+                expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 2 });
+                expect(db.prepare("SELECT count(*) AS n FROM message").get()).toEqual({ n: 2 });
+                locker.release();
+                expect(await locker.exited).toBe(0);
+
+                const result = remove();
+                if (removal === "compaction-off") {
+                    expect(result).toMatchObject({
+                        verified: true,
+                        removedLineages: 1,
+                        removedRows: 3,
+                    });
+                } else expect(result).toBe(true);
+                expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
+                expect(db.prepare("SELECT id FROM message ORDER BY id").all()).toEqual([
+                    { id: "msg_user" },
+                ]);
+            } finally {
+                locker.release();
+                await locker.exited;
+                closeQuietly(db);
+                probe.restore();
+            }
+        });
     }
 
     it("keeps injection and replacement short after warming the removal connection", async () => {
         const dataHome = useTempDataHome("marker-removal-publication-isolation-");
         const db = createOpenCodeDb(dataHome);
         insertMessage(db, "msg_user", "user", 100);
+        const probe = observeMarkerBegin();
         // Open the removal handle before publication ever opens its own handle.
         expect(removeMcOwnedCompactionMarkers("ses-1", "summary placeholder").verified).toBe(true);
         const args = {
@@ -152,18 +151,30 @@ describe("marker removal acquisition isolation", () => {
             directory: dataHome,
             resolvedBoundary: { id: "msg_user", timeCreated: 100 },
         };
-        await whileWriterIsLocked(join(dataHome, "opencode", "opencode.db"), () => {
-            const startedAt = performance.now();
+        // Otherwise both paths can defer for missing candidates without reaching SQLite.
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
+        probe.timeouts.length = 0;
+        const locker = await startGatedSqliteWriteLocker(db.filename);
+        try {
             expect(injectCompactionMarker(args)).toBeNull();
-            expect(performance.now() - startedAt).toBeLessThan(1000);
-            const replacementStartedAt = performance.now();
             expect(replaceCompactionMarker(null, args).kind).toBe("definitely-no-cut");
-            expect(performance.now() - replacementStartedAt).toBeLessThan(1000);
-        });
-        expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
-        expect(injectCompactionMarker(args)).not.toBeNull();
-        closeQuietly(db);
-    }, 10_000);
+            expect(probe.timeouts).toEqual([250, 250]);
+            expect(probe.errors).toEqual([busy, busy]);
+            expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
+            const marker = injectCompactionMarker(args);
+            expect(marker).not.toBeNull();
+            expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
+            expect(replaceCompactionMarker(marker, args).kind).toBe("committed");
+        } finally {
+            locker.release();
+            await locker.exited;
+            closeQuietly(db);
+            probe.restore();
+        }
+    });
 });
 
 afterEach(() => {
@@ -335,13 +346,16 @@ describe("findBoundaryUserMessage", () => {
 });
 
 describe("injectCompactionMarker", () => {
-    it("logs marker acquire, hold, work and transaction-end time separately", () => {
+    it("logs marker acquire, hold, work and transaction-end time separately", async () => {
         const dataHome = useTempDataHome("marker-writer-timing-");
         const db = createOpenCodeDb(dataHome);
         insertMessage(db, "msg_user", "user", 100);
         closeQuietly(db);
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
         const logged = spyOn(logger, "log").mockImplementation(() => {});
-        const times = [0, 70, 370, 390];
+        // The SQLite wrapper records its own timestamp just after BEGIN. Reserve
+        // that clock sample before the marker's acquisition, work and commit samples.
+        const times = [0, 0, 70, 370, 390];
         const clock = spyOn(performance, "now").mockImplementation(() => times.shift() ?? 390);
         try {
             expect(
@@ -367,7 +381,7 @@ describe("injectCompactionMarker", () => {
             logged.mockRestore();
         }
     });
-    it("makes an in-place summary rewrite visible to canonical ordinals on other connections", () => {
+    it("makes an in-place summary rewrite visible to canonical ordinals on other connections", async () => {
         const dataHome = useTempDataHome("marker-inject-ordinal-");
         const db = createOpenCodeDb(dataHome);
         insertMessage(db, "msg_user", "user", 100);
@@ -377,6 +391,7 @@ describe("injectCompactionMarker", () => {
         insertMessage(db, summaryId, "assistant", 101, { finish: "stop" });
         insertMessage(db, "msg_later", "user", 200);
         expect(readRawSessionMessageOrdinalByIdFromDb(db, "ses-1", "msg_later")).toBe(3);
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
         const marker = injectCompactionMarker({
             sessionId: "ses-1",
             endOrdinal: 1,
@@ -392,13 +407,14 @@ describe("injectCompactionMarker", () => {
             closeQuietly(db);
         }
     });
-    it("writes a completed summary timestamp for OpenCode 2 conversion", () => {
+    it("writes a completed summary timestamp for OpenCode 2 conversion", async () => {
         const dataHome = useTempDataHome("marker-inject-completed-");
         const db = createOpenCodeDb(dataHome);
         insertMessage(db, "msg_001_user", "user", 100);
         insertMessage(db, "msg_002_target", "assistant", 200);
         closeQuietly(db);
 
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
         const result = injectCompactionMarker({
             sessionId: "ses-1",
             endOrdinal: 2,
@@ -415,7 +431,7 @@ describe("injectCompactionMarker", () => {
         closeQuietly(inspection);
     });
 
-    it("keeps deterministic marker ids in OpenCode's lexicographic row order", () => {
+    it("keeps deterministic marker ids in OpenCode's lexicographic row order", async () => {
         const dataHome = useTempDataHome("marker-inject-id-order-");
         const db = createOpenCodeDb(dataHome);
         const boundaryId = generateMessageId(1_000, 0n, "boundary");
@@ -424,6 +440,7 @@ describe("injectCompactionMarker", () => {
         insertMessage(db, retainedId, "assistant", 1_002);
         closeQuietly(db);
 
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
         const result = injectCompactionMarker({
             sessionId: "ses-1",
             endOrdinal: 2,
@@ -461,7 +478,7 @@ describe("injectCompactionMarker", () => {
         closeQuietly(inspection);
     });
 
-    it("preserves the deterministic boundary in the healthy no-deletion case", () => {
+    it("preserves the deterministic boundary in the healthy no-deletion case", async () => {
         const dataHome = useTempDataHome("marker-inject-healthy-");
         const db = createOpenCodeDb(dataHome);
         insertMessage(db, "msg_001_user", "user", 100);
@@ -469,6 +486,7 @@ describe("injectCompactionMarker", () => {
         insertMessage(db, "msg_003_target", "assistant", 300);
         closeQuietly(db);
 
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
         const result = injectCompactionMarker({
             sessionId: "ses-1",
             endOrdinal: 3,
@@ -480,6 +498,7 @@ describe("injectCompactionMarker", () => {
         expect(result?.boundaryMessageId).toBe("msg_001_user");
         expect(result?.summaryMessageId).toMatch(/^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
 
+        expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
         const retry = injectCompactionMarker({
             sessionId: "ses-1",
             endOrdinal: 3,

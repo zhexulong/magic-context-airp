@@ -50,6 +50,9 @@ function rustPassLogDecisions(
         const timestampMs = Date.parse(match[1]);
         if (!Number.isFinite(timestampMs)) return [];
         const reason = match[4] === "none" ? null : match[4];
+        const release = reason?.startsWith("lkg_frozen_release:")
+            ? reason.slice("lkg_frozen_release:".length).split(";materialize_reason=")[0]
+            : undefined;
         const identityDelta = /\bidentity_delta=([^ ]+)/.exec(line)?.[1]
             ?.split(",")
             .filter(Boolean);
@@ -59,19 +62,33 @@ function rustPassLogDecisions(
             canonicalDecision: match[3],
             materialized: reason !== null,
             materializeReason: reason,
+            lkgFrozenReleaseReason: release,
             emergency: false,
             droppedTokens: 0,
             droppedCount: 0,
             inputTokens: 0,
             inputCount: Number(match[5]),
             identityDelta,
-            flush: reason === "explicit_flush",
+            flush: reason === "explicit_flush" || reason === "user_flush",
             source: "rust pass log",
         }];
     });
 }
 
 const LOG_PREFIX = /^\[([^\]]+)\] \[magic-context\]\[([^\]]+)\] (.*)$/;
+
+/** Removal logs are host evidence, not transform passes, so they never claim a pass join. */
+export function messageRemovalLogMarkers(text: string, sessionId: string): CacheBustDecisionAttribution[] {
+    return text.split("\n").flatMap((line) => {
+        const match = LOG_PREFIX.exec(line);
+        if (!match || match[2] !== sessionId || !match[3].startsWith("event message.removed:")) return [];
+        const timestampMs = Date.parse(match[1]);
+        if (!Number.isFinite(timestampMs)) return [];
+        return [{ timestampMs, decision: "host_event", materialized: false, materializeReason: null,
+            emergency: false, droppedTokens: 0, droppedCount: 0, inputTokens: 0, flush: false,
+            source: "host message removal log", disruption: "host_messages_removed" }];
+    });
+}
 
 /**
  * Name the disruption a Rust adapter log line records, if any. These explain an
@@ -131,5 +148,5 @@ export function withSchedulerLogFallback(
         const next = logged[index + 1]?.timestampMs ?? Number.POSITIVE_INFINITY;
         return !decisions.some(row => row.timestampMs >= pass.timestampMs && row.timestampMs < next && row.timestampMs - pass.timestampMs <= 30_000);
     });
-    return [...decisions, ...fallback, ...rustPasses, ...disruptionLogMarkers(text, sessionId)];
+    return [...decisions, ...fallback, ...rustPasses, ...disruptionLogMarkers(text, sessionId), ...messageRemovalLogMarkers(text, sessionId)];
 }

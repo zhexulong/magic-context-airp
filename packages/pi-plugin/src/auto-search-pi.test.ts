@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	jest,
+	spyOn,
+} from "bun:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -10,18 +18,27 @@ import {
 	appendAutoSearchHintDecision,
 	getAutoSearchHintDecisions,
 } from "@magic-context/core/features/magic-context/storage";
+import { AUTO_SEARCH_TIMEOUT_MS } from "@magic-context/core/hooks/magic-context/auto-search-deadline";
+import {
+	createAutoSearchReplayFixture,
+	replayHint,
+	replayPrompt,
+	replayScenarios,
+} from "@magic-context/core/hooks/magic-context/auto-search-replay.fixture";
 import { autoSearchTestSnapshot } from "@magic-context/core/hooks/magic-context/auto-search-snapshot.fixture";
 import * as searchModule from "@magic-context/core/hooks/magic-context/auto-search-worker-client";
 import { indexMessagesAfterOrdinal } from "@magic-context/core/features/magic-context/message-index";
+import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-search-lifecycle";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	clearAutoSearchForPiSession,
 	isReunionGreeting,
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
+import { injectM0M1Pi, materializeM0Pi } from "./inject-compartments-pi";
 import {
-	registerMemoryRecallObserver,
 	type MemoryRecallObservation,
+	registerMemoryRecallObserver,
 } from "./tavern-narrative-gate-marker";
 import { PiContextBudget, PiContextDeadlineError } from "./pi-context-budget";
 import {
@@ -55,7 +72,155 @@ function memoryResult(
 	};
 }
 
+it("review exception CAS failure still freezes served omission pi", async () => {
+	const fixture = createAutoSearchReplayFixture("pi", "failed-omission-save");
+	const { sessionId, projectPath } = fixture;
+	const snapshot = spyOn(
+		embeddingModule,
+		"getProjectEmbeddingSnapshot",
+	).mockReturnValue(autoSearchTestSnapshot(projectPath));
+	const search = spyOn(searchModule, "searchAutoHint")
+		.mockResolvedValue([replayHint])
+		.mockImplementationOnce(async () => {
+			throw new Error("transient search failure");
+		});
+	const invoke = async (database = fixture.db, id = "served") => {
+		const messages = [userMessage(replayPrompt, 1)];
+		await runAutoSearchHintForPi({
+			db: database,
+			sessionId,
+			messages,
+			entryIds: [id],
+			options: { ...baseOptions, projectPath },
+		});
+		return JSON.stringify(messages[0]);
+	};
+	try {
+		fixture.db.exec(
+			`CREATE TRIGGER review_fail_cas BEFORE UPDATE OF auto_search_hint_decisions ON session_meta BEGIN SELECT RAISE(IGNORE); END;`,
+		);
+		const first = await invoke();
+		expect(first).not.toContain("<ctx-search-hint>");
+		expect(getAutoSearchHintDecisions(fixture.db, sessionId)).toEqual([]);
+		clearAutoSearchForPiSession(sessionId);
+		fixture.db.exec("DROP TRIGGER review_fail_cas");
+		fixture.reopen(true);
+		expect(await invoke()).toBe(first);
+		expect(search).toHaveBeenCalledTimes(1);
+		expect(getAutoSearchHintDecisions(fixture.db, sessionId)).toEqual([
+			{ messageId: "served", decision: "no-hint", reason: "error" },
+		]);
+		expect(getUnpublishedAutoSearchNoHint(sessionId, "served")).toBeUndefined();
+		fixture.db.exec(
+			`CREATE TRIGGER review_fail_cas BEFORE UPDATE OF auto_search_hint_decisions ON session_meta BEGIN SELECT RAISE(IGNORE); END;`,
+		);
+		const failedHintSave = await invoke(fixture.db, "hint-save-failed");
+		expect(failedHintSave).not.toContain("<ctx-search-hint>");
+		expect(await invoke(fixture.db, "hint-save-failed")).toBe(failedHintSave);
+		expect(search).toHaveBeenCalledTimes(2);
+		expect(getUnpublishedAutoSearchNoHint(sessionId, "hint-save-failed")).toBe(
+			"error",
+		);
+		fixture.db.exec("DROP TRIGGER review_fail_cas");
+		expect(await invoke(fixture.db, "hint-save-failed")).toBe(failedHintSave);
+		expect(
+			getUnpublishedAutoSearchNoHint(sessionId, "hint-save-failed"),
+		).toBeUndefined();
+		expect(await invoke(fixture.db, "new-user")).toContain(
+			"Independent search-only hint",
+		);
+		expect(search).toHaveBeenCalledTimes(3);
+	} finally {
+		search.mockRestore();
+		snapshot.mockRestore();
+		fixture.close();
+	}
+});
+
+for (const scenario of replayScenarios) {
+	it(`pi search exception preserves served user bytes after ${scenario}`, async () => {
+		const fixture = createAutoSearchReplayFixture("pi", scenario);
+		const { sessionId, projectPath } = fixture;
+		const snapshot = spyOn(
+			embeddingModule,
+			"getProjectEmbeddingSnapshot",
+		).mockReturnValue(autoSearchTestSnapshot(projectPath));
+		const search = spyOn(searchModule, "searchAutoHint")
+			.mockResolvedValue([replayHint])
+			.mockImplementationOnce(async () => {
+				throw new Error("transient search failure");
+			});
+		const state = (modelKey = "anthropic/claude") => ({
+			sessionId,
+			projectIdentity: projectPath,
+			projectDirectory: fixture.directory,
+			injectDocs: false,
+			injectionBudgetTokens: 8000,
+			historyBudgetTokens: 60000,
+			hardSignals: fixture.renderOptions(modelKey).hardSignals,
+		});
+		const pair = () => {
+			const messages: Parameters<typeof injectM0M1Pi>[2] = [];
+			injectM0M1Pi(state(), fixture.db, messages, undefined, false);
+			return messages.map(textOf);
+		};
+		const invoke = async (id: string, answered = false) => {
+			const messages = [userMessage(replayPrompt, 1)];
+			if (answered) messages.push(assistantMessage("Answer", 2));
+			await runAutoSearchHintForPi({
+				db: fixture.db,
+				sessionId,
+				messages,
+				entryIds: answered ? [id, "answer"] : [id],
+				options: { ...baseOptions, projectPath },
+			});
+			return JSON.stringify(messages[0]);
+		};
+		try {
+			materializeM0Pi(state(), fixture.db);
+			const baseline = pair();
+			expect(baseline[0]).toContain("Pair baseline distinct from hint.");
+			const served = await invoke("u1");
+			expect(served).not.toContain("<ctx-search-hint>");
+			expect(pair()).toEqual(baseline);
+			if (scenario === "revert") expect(await invoke("u1", true)).toBe(served);
+			if (scenario === "reopen") {
+				clearAutoSearchForPiSession(sessionId);
+				fixture.reopen();
+			}
+			if (scenario === "model fold") {
+				const fold = materializeM0Pi(state("anthropic/other"), fixture.db);
+				expect(fold.snapshotMarkers.modelKey).toBe("anthropic/other");
+			}
+			expect(await invoke("u1")).toBe(served);
+			expect(search).toHaveBeenCalledTimes(1);
+			expect(getAutoSearchHintDecisions(fixture.db, sessionId)).toEqual([
+				{ messageId: "u1", decision: "no-hint", reason: "error" },
+			]);
+			expect(await invoke("u2")).toContain("Independent search-only hint");
+			expect(search).toHaveBeenCalledTimes(2);
+		} finally {
+			search.mockRestore();
+			snapshot.mockRestore();
+			clearAutoSearchForPiSession(sessionId);
+			fixture.close();
+		}
+	});
+}
+
 describe("runAutoSearchHintForPi", () => {
+	let clock: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
+	function useSearchClock() {
+		jest.useFakeTimers({ doNotFake: ["setImmediate", "performance"] });
+		const started = Date.now();
+		clock = spyOn(performance, "now").mockImplementation(
+			() => Date.now() - started,
+		);
+	}
+
+	const flushSearch = () =>
+		new Promise<void>((resolve) => setImmediate(resolve));
+
 	let snapshotSpy: ReturnType<
 		typeof spyOn<typeof embeddingModule, "getProjectEmbeddingSnapshot">
 	>;
@@ -66,6 +231,9 @@ describe("runAutoSearchHintForPi", () => {
 		).mockReturnValue(autoSearchTestSnapshot(baseOptions.projectPath));
 	});
 	afterEach(() => {
+		clock?.mockRestore();
+		clock = undefined;
+		jest.useRealTimers();
 		snapshotSpy.mockRestore();
 		clearAutoSearchForPiSession("ses-auto");
 		clearAutoSearchForPiSession("ses-auto-2");
@@ -624,14 +792,16 @@ describe("runAutoSearchHintForPi", () => {
 			expect(
 				createHash("sha256").update(JSON.stringify(secondPass)).digest("hex"),
 			).toBe(beforeHash);
-			expect(getAutoSearchHintDecisions(db, "ses-auto")).toHaveLength(0);
+			expect(getAutoSearchHintDecisions(db, "ses-auto")).toEqual([
+				{ messageId: "entry-user", decision: "no-hint", reason: "error" },
+			]);
 		} finally {
 			spy.mockRestore();
 			closeQuietly(db);
 		}
 	});
 
-	it("does not persist no-hint decisions for retryable search errors", async () => {
+	it("freezes a no-hint decision when a search error serves the user message", async () => {
 		const db = createTestDb();
 		const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(
 			async () => {
@@ -654,8 +824,14 @@ describe("runAutoSearchHintForPi", () => {
 				options: baseOptions,
 			});
 
-			expect(spy).toHaveBeenCalledTimes(2);
-			expect(getAutoSearchHintDecisions(db, "ses-auto")).toHaveLength(0);
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(getAutoSearchHintDecisions(db, "ses-auto")).toEqual([
+				{
+					messageId: "test-entry-0:1",
+					decision: "no-hint",
+					reason: "error",
+				},
+			]);
 			expect(textOf(messages[0])).not.toContain("<ctx-search-hint>");
 		} finally {
 			spy.mockRestore();
@@ -665,21 +841,32 @@ describe("runAutoSearchHintForPi", () => {
 
 	it("persists a sticky no-hint decision after serving a deadline skip", async () => {
 		const db = createTestDb();
-		const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(
-			() => new Promise<UnifiedSearchResult[]>(() => undefined),
-		);
+		useSearchClock();
+		const entered = Promise.withResolvers<void>();
+		const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(() => {
+			entered.resolve();
+			return new Promise<UnifiedSearchResult[]>(() => undefined);
+		});
 		try {
 			const messages = [userMessage("explain the historian cache wiring", 1)];
-			const started = Date.now();
-			await runAutoSearchHintForPi({
+			let done = false;
+			const pending = runAutoSearchHintForPi({
 				sessionId: "ses-auto",
 				db,
 				messages,
 				options: baseOptions,
+			}).then(() => {
+				done = true;
 			});
-			const elapsed = Date.now() - started;
-
-			expect(elapsed).toBeLessThan(4_000);
+			await Promise.race([entered.promise, pending]);
+			expect(spy).toHaveBeenCalledTimes(1);
+			jest.advanceTimersByTime(999);
+			await flushSearch();
+			expect(done).toBe(false);
+			jest.advanceTimersByTime(1);
+			await flushSearch();
+			expect(done).toBe(true);
+			await pending;
 			expect(getAutoSearchHintDecisions(db, "ses-auto")[0]?.reason).toBe(
 				"timeout",
 			);
@@ -700,9 +887,15 @@ describe("runAutoSearchHintForPi", () => {
 
 	it("does not serve a synchronous search result after the whole-operation deadline", async () => {
 		const db = createTestDb();
+		useSearchClock();
+		let searchSignal: AbortSignal | undefined;
 		const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(
-			async () => {
-				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3100);
+			async (_db, _session, _project, _prompt, options) => {
+				searchSignal = options?.signal;
+				expect(searchSignal?.aborted).toBe(false);
+				// A synchronous search can overrun without letting the timer callback run.
+				jest.setSystemTime(Date.now() + 1_000);
+				expect(searchSignal?.aborted).toBe(false);
 				return [memoryResult()];
 			},
 		);
@@ -715,9 +908,8 @@ describe("runAutoSearchHintForPi", () => {
 				messages,
 				entryIds: ["user"],
 				options: baseOptions,
-				ensureProjectRegistered: () =>
-					new Promise((resolve) => setTimeout(resolve, 2900)),
 			});
+			expect(searchSignal?.aborted).toBe(true);
 			expect(JSON.stringify(messages)).toBe(before);
 			expect(getAutoSearchHintDecisions(db, "ses-auto")[0]?.reason).toBe(
 				"timeout",
@@ -731,16 +923,23 @@ describe("runAutoSearchHintForPi", () => {
 
 	it("aborts at the embedding checkpoint before an overdue search can scan vectors", async () => {
 		const db = createTestDb();
+		useSearchClock();
 		let observedAborted = false;
 		const embed = spyOn(
 			embeddingModule,
 			"embedTextForProject",
-		).mockImplementation(async () => {
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3100);
+		).mockImplementation(async (_project, _text, signal) => {
+			expect(signal?.aborted).toBe(false);
+			// Simulate synchronous embedding reaching the original deadline without
+			// running its timer; the checkpoint must abort before search resumes.
+			jest.setSystemTime(Date.now() + 1);
+			expect(signal?.aborted).toBe(false);
 			return null;
 		});
 		const search = spyOn(searchModule, "searchAutoHint").mockImplementation(
 			async (_db, _session, _project, prompt, options) => {
+				jest.setSystemTime(Date.now() + AUTO_SEARCH_TIMEOUT_MS - 1);
+				expect(options?.signal?.aborted).toBe(false);
 				await options?.embedQuery?.(prompt, options.signal);
 				observedAborted = options?.signal?.aborted ?? false;
 				return [memoryResult()];
@@ -755,9 +954,8 @@ describe("runAutoSearchHintForPi", () => {
 				messages,
 				entryIds: ["user"],
 				options: baseOptions,
-				ensureProjectRegistered: () =>
-					new Promise((resolve) => setTimeout(resolve, 2900)),
 			});
+			expect(embed).toHaveBeenCalledTimes(1);
 			expect(observedAborted).toBe(true);
 			expect(JSON.stringify(messages)).toBe(before);
 			expect(getAutoSearchHintDecisions(db, "ses-auto")[0]?.reason).toBe(
@@ -773,14 +971,12 @@ describe("runAutoSearchHintForPi", () => {
 	it("cold preparation is deferred and a later registered turn can hint", async () => {
 		snapshotSpy.mockReturnValue(null);
 		const db = createTestDb();
+		useSearchClock();
 		const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(
 			async () => [memoryResult()],
 		);
-		let release: (() => void) | undefined;
-		const preparation = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		let watchdog: ReturnType<typeof setTimeout> | undefined;
+		const preparation = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
 		try {
 			const messages = [userMessage("What's the current status ?", 1)];
 			const before = JSON.stringify(messages);
@@ -790,22 +986,24 @@ describe("runAutoSearchHintForPi", () => {
 				messages,
 				entryIds: ["user"],
 				options: baseOptions,
-				ensureProjectRegistered: () => preparation,
+				ensureProjectRegistered: () => {
+					entered.resolve();
+					return preparation.promise;
+				},
 			});
 			const result = await Promise.race([
 				pass.then(() => "served"),
-				new Promise<string>((resolve) => {
-					watchdog = setTimeout(() => resolve("watchdog"), 3500);
-				}),
+				flushSearch().then(() => "still waiting for registration"),
 			]);
 			expect(result).toBe("served");
 			expect(JSON.stringify(messages)).toBe(before);
 			expect(getAutoSearchHintDecisions(db, "ses-auto")[0]?.reason).toBe(
 				"empty",
 			);
-			release?.();
-			await pass;
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			jest.runOnlyPendingTimers();
+			await entered.promise;
+			preparation.resolve();
+			await flushSearch();
 			expect(spy).toHaveBeenCalledTimes(0);
 			snapshotSpy.mockReturnValue(
 				autoSearchTestSnapshot(baseOptions.projectPath),
@@ -826,8 +1024,7 @@ describe("runAutoSearchHintForPi", () => {
 			expect(textOf(next[2])).toContain("<ctx-search-hint>");
 			expect(spy).toHaveBeenCalledTimes(1);
 		} finally {
-			release?.();
-			if (watchdog) clearTimeout(watchdog);
+			preparation.resolve();
 			spy.mockRestore();
 			closeQuietly(db);
 		}

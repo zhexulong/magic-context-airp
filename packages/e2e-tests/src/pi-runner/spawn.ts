@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { __test as subagentRunnerTest } from "../../../pi-plugin/src/subagent-runner";
 import { hostExtractCache } from '../host-extract-cache';
 import { assertMockEndpoint, pinMockAgents } from "../mock-routing";
+import { seedModelsCatalog } from "../models-catalog";
 
 export const REPO_ROOT = resolve(import.meta.dir, "../../../..");
 export const PI_PLUGIN_ROOT = join(REPO_ROOT, "packages/pi-plugin");
@@ -29,6 +30,10 @@ const HOST_PACKAGES: Record<PiRunnerHost, string> = {
   omp: "@oh-my-pi/pi-coding-agent",
 };
 
+export function expectedPiHostVersion(): string {
+  return process.env.MC_E2E_PI_VERSION ?? "0.87.1";
+}
+
 export function resolvePiPackageJson(host: PiRunnerHost = "pi"): string {
   const packageName = HOST_PACKAGES[host];
   // Host-version comparisons (for example a control run on an older Pi) pin
@@ -38,8 +43,19 @@ export function resolvePiPackageJson(host: PiRunnerHost = "pi"): string {
     ? process.env.MC_E2E_PI_PACKAGE_JSON
     : process.env.MC_E2E_OMP_PACKAGE_JSON;
   if (explicitPackageJson) return explicitPackageJson;
+  if (host === "omp" && process.env.MC_E2E_OMP_VERSION !== undefined) {
+    // Historical fixtures supply their own manifest above. Normal lane runs
+    // must use the exact installed host, rather than fall back to the workspace.
+    const expected = process.env.MC_E2E_OMP_VERSION;
+    const manifest = process.env.MC_E2E_OMP_MATRIX_PACKAGE_JSON;
+    if (!manifest || !existsSync(manifest)) throw new Error(`MC_E2E_OMP_VERSION=${expected} is not installed`);
+    const { version } = JSON.parse(readFileSync(manifest, "utf8"));
+    if (version !== expected) throw new Error(`MC_E2E_OMP_VERSION=${expected} resolved ${version} in ${manifest}`);
+    return manifest;
+  }
   if (host === "pi") {
-    const pinnedVersion = process.env.MC_E2E_PI_VERSION;
+    // Adding an alias must not silently change the default host.
+    const pinnedVersion = expectedPiHostVersion();
     if (pinnedVersion) {
       const bunModules = join(REPO_ROOT, "node_modules/.bun");
       const prefix = `${packageName.replace("/", "+")}@${pinnedVersion}+`;
@@ -123,11 +139,67 @@ export interface PiRunnerOptions {
   modelContextLimit?: number;
   extensionsBeforeMagicContext?: string[];
   extensionsAfterMagicContext?: string[];
+  /**
+   * Register this provider/model on the mock (plain Pi only) and pin the historian
+   * to it, while the session keeps the default model. `api` is Pi's wire format.
+   */
+  historianModel?: PiMockModel;
+  /** Path of a models.dev catalogue to copy into this run's private cache directory, where Pi children read it. */
+  modelsCatalog?: string;
+  /** Extra host CLI arguments, placed before the model selection (for example OMP's `--plan-yolo`). */
+  hostArgs?: string[];
+  /**
+   * Declare the session model as accepting images. OMP's mock model is
+   * text-only by default, and OMP turns image tool output into a text
+   * description for a text-only model.
+   */
+  imageInput?: boolean;
+  /** Use Responses instead of the default Anthropic wire format for Oh My Pi's mock model. */
+  ompMockApi?: OmpMockApi;
+  /** Override the mock provider's models for a scenario. The first is selected at startup. */
+  ompMockModels?: readonly [OmpMockModel, ...OmpMockModel[]];
+  /**
+   * Extra files under Oh My Pi's agent directory, written before the host
+   * starts (for example agents/<name>.md or skills/<name>/SKILL.md). Files
+   * under skills/ also turn on the skill discovery the harness otherwise
+   * disables.
+   */
+  ompAgentFiles?: Record<string, string>;
   /** Compatibility option from the old spawn-per-turn runner. RPC sessions persist naturally. */
   continueSession?: boolean;
 }
 
 export type PiSpawnOptions = PiRunnerOptions;
+
+export interface PiMockModel {
+  provider: string;
+  id: string;
+  api: string;
+}
+
+export interface OmpMockModel {
+  id: string;
+  name: string;
+  compat?: Record<string, unknown>;
+}
+
+const defaultOmpMockModel: OmpMockModel = { id: "mock-model", name: "Mock Model" };
+
+export type OmpMockApi = "openai-responses" | "openai-codex-responses";
+
+/**
+ * The Codex provider reads the ChatGPT account id from its key, a JWT. This
+ * unsigned token carries a fake id; requests go only to the loopback mock.
+ */
+const CODEX_MOCK_KEY = `eyJhbGciOiJub25lIn0.${Buffer.from(
+  JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "mock-account-not-real" } }),
+).toString("base64url")}.not-a-signature`;
+
+export function piMockModelRef(opts: PiRunnerOptions): string {
+  return opts.host === "omp"
+    ? `mock/${opts.ompMockModels?.[0].id ?? defaultOmpMockModel.id}`
+    : "anthropic/claude-haiku-4-5";
+}
 
 export function createPiIsolatedEnv(
   sharedDataDir?: string,
@@ -177,15 +249,22 @@ export function ensurePluginAvailable(env: PiIsolatedEnv): void {
 export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
   ensurePluginAvailable(env);
   const host = opts.host ?? "pi";
-  const modelRef = host === "omp" ? "mock/mock-model" : "anthropic/claude-haiku-4-5";
+  const modelRef = piMockModelRef(opts);
+  if (opts.historianModel && host !== "pi") throw new Error("historianModel is wired for plain Pi only");
+  const historianRef = opts.historianModel
+    ? `${opts.historianModel.provider}/${opts.historianModel.id}`
+    : undefined;
+  if (opts.modelsCatalog) seedModelsCatalog(env.cacheDir, opts.modelsCatalog);
 
   const settings = {
     packages: [env.pluginDir],
-    // Scripted provider replies call tools directly, not through OMP's xd:// transport.
-    ...(host === "omp" ? { tools: { xdev: false, intentTracing: false } } : {}),
+    // Scripted replies use direct calls. OMP renamed the shell transport setting from xdev to commands.
+    ...(host === "omp" ? { tools: { xdev: false, commands: false, intentTracing: false } } : {}),
     defaultProvider: host === "omp" ? "mock" : "anthropic",
-    defaultModel: host === "omp" ? "mock-model" : "claude-haiku-4-5",
-    enabledModels: [modelRef],
+    defaultModel: modelRef.slice(modelRef.indexOf("/") + 1),
+    enabledModels: host === "omp" && opts.ompMockModels
+      ? opts.ompMockModels.map(({ id }) => `mock/${id}`)
+      : historianRef ? [modelRef, historianRef] : [modelRef],
     compaction: { enabled: false },
     retry: { enabled: false },
     quietStartup: true,
@@ -200,20 +279,17 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
     ? {
         providers: {
           mock: {
-            api: "anthropic-messages",
+            api: opts.ompMockApi ?? "anthropic-messages",
             baseUrl: opts.mockProviderURL,
-            apiKey: "test-key-not-real",
-            models: [
-              {
-                id: "mock-model",
-                name: "Mock Model",
-                input: ["text"],
+            apiKey: opts.ompMockApi === "openai-codex-responses" ? CODEX_MOCK_KEY : "test-key-not-real",
+            models: (opts.ompMockModels ?? [defaultOmpMockModel]).map((mockModel) => ({
+                ...mockModel,
+                input: opts.imageInput ? ["text", "image"] : ["text"],
                 contextWindow: opts.modelContextLimit ?? 200000,
                 maxTokens: 8192,
-                reasoning: false,
+                reasoning: opts.ompMockApi !== undefined,
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              },
-            ],
+            })),
           },
         },
       }
@@ -232,9 +308,36 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
           },
         },
       };
-  const provider = models.providers[host === "omp" ? "mock" : "anthropic"]!;
-  assertMockEndpoint(provider.baseUrl, opts.mockProviderURL);
+  if (opts.historianModel) {
+    if (models.providers[opts.historianModel.provider])
+      throw new Error(`historianModel provider ${opts.historianModel.provider} would replace the session provider`);
+    models.providers[opts.historianModel.provider] = {
+      api: opts.historianModel.api,
+      baseUrl: opts.mockProviderURL,
+      apiKey: "test-key-not-real",
+      models: [
+        {
+          id: opts.historianModel.id,
+          name: opts.historianModel.id,
+          input: ["text"],
+          contextWindow: opts.modelContextLimit ?? 200000,
+          maxTokens: 8192,
+          reasoning: false,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+    };
+  }
+  for (const provider of Object.values(models.providers))
+    assertMockEndpoint(provider.baseUrl, opts.mockProviderURL);
   writeFileSync(join(env.agentDir, "models.json"), JSON.stringify(models, null, 2));
+  for (const [path, content] of Object.entries(opts.ompAgentFiles ?? {})) {
+    if (host !== "omp") throw new Error("ompAgentFiles is wired for Oh My Pi only");
+    const target = resolve(env.agentDir, path);
+    if (!target.startsWith(`${env.agentDir}/`)) throw new Error(`ompAgentFiles path leaves the agent directory: ${path}`);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
 
   const magicContext = {
     $schema:
@@ -250,9 +353,14 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
       git_commit_indexing: { enabled: false },
     },
     embedding: { provider: "off" },
-    historian: { model: modelRef },
+    historian: { model: historianRef ?? modelRef },
     dreamer: { disable: true },
-    ...pinMockAgents(opts.magicContextConfig, modelRef, host),
+    ...pinMockAgents(
+      opts.magicContextConfig,
+      modelRef,
+      host,
+      historianRef ? { historian: historianRef } : {},
+    ),
   };
   // Store Magic Context settings under XDG_CONFIG_HOME/cortexkit, the shared
   // user-level location both hosts load instead of Pi's legacy agent directory.
@@ -280,6 +388,7 @@ export function childEnv(env: PiIsolatedEnv): Record<string, string> {
   result.XDG_RUNTIME_DIR = join(env.baseDir, "runtime");
   result.OPENCODE_DB = join(env.dataDir, "opencode", "opencode.db");
   result.MAGIC_CONTEXT_STORAGE_DIR = join(env.dataDir, "cortexkit", "magic-context");
+  result.MAGIC_CONTEXT_LOG_SYNC = "1";
   for (const dir of [result.XDG_STATE_HOME, result.XDG_RUNTIME_DIR, result.MAGIC_CONTEXT_STORAGE_DIR]) mkdirSync(dir, { recursive: true });
   result.ANTHROPIC_API_KEY = "test-key-not-real";
   result.PI_OFFLINE = "1";

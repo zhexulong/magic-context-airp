@@ -7,6 +7,7 @@ import {
 } from "../../features/magic-context/dreamer/curate-category-rotation";
 import {
     assessCurateMutationSafety,
+    curateSafetyRefusalsForMemory,
     recordCurateSafetyRefusal,
 } from "../../features/magic-context/dreamer/curate-memory-safety";
 import {
@@ -50,6 +51,7 @@ import {
 import { sessionLog } from "../../shared/logger";
 import { unwrapImitatedReducedArgs } from "../unwrap-imitated-reduced-args";
 import {
+    CTX_MEMORY_CURATE_TOOL_NAME,
     CTX_MEMORY_DESCRIPTION,
     CTX_MEMORY_LIST_DESCRIPTION,
     CTX_MEMORY_LIST_TOOL_NAME,
@@ -99,7 +101,10 @@ function normalizeCategory(category?: string): string | undefined {
     return trimmed ? trimmed : undefined;
 }
 
-function formatMemoryList(memories: Memory[]): string {
+function formatMemoryList(
+    memories: Memory[],
+    dateField: "createdAt" | "updatedAt" = "updatedAt",
+): string {
     if (memories.length === 0) {
         return "No active memories found.";
     }
@@ -109,7 +114,7 @@ function formatMemoryList(memories: Memory[]): string {
         category: memory.category,
         status: memory.status,
         verification: memory.verificationStatus,
-        updated: new Date(memory.updatedAt).toISOString(),
+        timestamp: new Date(memory[dateField]).toISOString(),
         content: memory.content.replace(/\s+/g, " ").trim(),
     }));
     const headers = {
@@ -117,7 +122,7 @@ function formatMemoryList(memories: Memory[]): string {
         category: "CATEGORY",
         status: "STATUS",
         verification: "VERIFY",
-        updated: "UPDATED",
+        timestamp: dateField === "createdAt" ? "CREATED" : "UPDATED",
         content: "CONTENT",
     };
     const widths = {
@@ -128,7 +133,7 @@ function formatMemoryList(memories: Memory[]): string {
             headers.verification.length,
             ...rows.map((row) => row.verification.length),
         ),
-        updated: Math.max(headers.updated.length, ...rows.map((row) => row.updated.length)),
+        timestamp: Math.max(headers.timestamp.length, ...rows.map((row) => row.timestamp.length)),
     };
     const formatRow = (row: (typeof rows)[number] | typeof headers) =>
         [
@@ -136,7 +141,7 @@ function formatMemoryList(memories: Memory[]): string {
             row.category.padEnd(widths.category),
             row.status.padEnd(widths.status),
             row.verification.padEnd(widths.verification),
-            row.updated.padEnd(widths.updated),
+            row.timestamp.padEnd(widths.timestamp),
             row.content,
         ].join(" | ");
 
@@ -152,7 +157,7 @@ function formatMemoryList(memories: Memory[]): string {
             "-".repeat(widths.category),
             "-".repeat(widths.status),
             "-".repeat(widths.verification),
-            "-".repeat(widths.updated),
+            "-".repeat(widths.timestamp),
             "-------",
         ].join("-+-"),
         ...rows.map(formatRow),
@@ -173,15 +178,19 @@ function formatGetOutput(args: {
     requestedIds: number[];
     memoriesById: Map<number, Memory>;
 }): string {
-    const parts: string[] = [];
+    // One table for every memory found, in the order asked, so the count line
+    // and the header appear once and not once per id. Ids that gave nothing
+    // follow the table, one per line.
+    const found: Memory[] = [];
+    const missing: string[] = [];
     for (const id of args.requestedIds) {
         const memory = args.memoriesById.get(id);
-        if (!memory) {
-            parts.push(GET_NOT_VISIBLE_MESSAGE(id));
-        } else {
-            parts.push(formatMemoryList([memory]));
-        }
+        if (memory) found.push(memory);
+        else missing.push(GET_NOT_VISIBLE_MESSAGE(id));
     }
+    const parts: string[] = [];
+    if (found.length > 0) parts.push(formatMemoryList(found, "createdAt"));
+    if (missing.length > 0) parts.push(missing.join("\n"));
     return parts.join("\n\n");
 }
 
@@ -279,6 +288,7 @@ function preflightCurateMutation(args: {
     db: CtxMemoryToolDeps["db"];
     params: CtxMemoryArgs;
     sessionId: string;
+    toolName: string;
 }): { skip: string | null; successor: Memory | null } {
     const { params } = args;
     if (params.action !== "archive" && params.action !== "update") {
@@ -320,13 +330,36 @@ function preflightCurateMutation(args: {
     if (refusals.length === 0) return { skip: null, successor };
 
     let refused = 0;
+    let steer = false;
+    const leaveAlone: number[] = [];
     for (const refusal of refusals) {
         refused = recordCurateSafetyRefusal(args.sessionId, refusal);
+        if (curateSafetyRefusalsForMemory(args.sessionId, refusal.memoryId) >= 3) {
+            leaveAlone.push(refusal.memoryId);
+        } else if (
+            args.toolName === CTX_MEMORY_TOOL_NAME &&
+            params.superseded_by === undefined &&
+            (refusal.reason === "missing-active-same-category-successor" ||
+                refusal.reason === "content-loss")
+        ) {
+            steer = true;
+        }
     }
     const memoryIds = refusals.map((refusal) => refusal.memoryId).join(", ");
     const reasons = [...new Set(refusals.map((refusal) => refusal.reason))].join(",");
+    const guidance = [
+        ...(steer
+            ? [`Use ${CTX_MEMORY_CURATE_TOOL_NAME} to name the survivor with superseded_by.`]
+            : []),
+        ...leaveAlone.map(
+            (id) => `Memory [ID: ${id}] is left as it is for this run. Do not try it again.`,
+        ),
+    ];
     return {
-        skip: `Skipped ${params.action} for memory [ID: ${memoryIds}]: curate safety refusal (${reasons}); refused=${refused}.`,
+        skip: [
+            `Skipped ${params.action} for memory [ID: ${memoryIds}]: curate safety refusal (${reasons}); refused=${refused}.`,
+            ...guidance,
+        ].join("\n"),
         successor,
     };
 }
@@ -389,23 +422,21 @@ const ctxMemoryArgsShape = {
     // callers compatible without publishing that action here.
     action: tool.schema
         .enum([...CTX_MEMORY_ACTIONS])
-        .optional()
         .describe("write | update | archive | merge | get"),
     content: tool.schema
         .string()
-        .optional()
-        .describe("The memory text — one standalone fact (write, update, merge)."),
+        .describe(
+            "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
+        ),
     category: tool.schema
         .enum([...V2_MEMORY_CATEGORIES])
-        .optional()
         .describe(
-            "Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
+            "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
         ),
     ids: tool.schema
         .array(tool.schema.number())
-        .optional()
         .describe(
-            "Memory ids from <project-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get.",
+            "Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
         ),
     reason: tool.schema.string().optional().describe("Why it is being archived (optional)."),
 };
@@ -413,19 +444,26 @@ const ctxMemoryListArgsShape = {
     category: tool.schema
         .enum([...V2_MEMORY_CATEGORIES])
         .optional()
-        .describe(
-            "Kind of fact (required for write; on update/merge optional, omitted keeps the current category).",
-        ),
+        .describe("Filter listed memories to this category (optional)."),
     limit: tool.schema.number().optional().describe("Max results for list (default 10)."),
+};
+
+// The host gives all agents the same schema for a tool id. Curate has a
+// separate id so it can name a successor without changing primary tools.
+const ctxMemoryCurateArgsShape = {
+    ...ctxMemoryArgsShape,
+    superseded_by: tool.schema
+        .number()
+        .optional()
+        .describe(
+            "ID of the active memory in the same project and category that keeps the information.",
+        ),
 };
 
 const ctxMemoryArgsSchema = tool.schema
     .object({
         ...ctxMemoryArgsShape,
-        // The scheduled Curate integration is the only caller that uses this
-        // field. Exclude it from the standard provider schema, but validate its
-        // type when Curate sends it.
-        superseded_by: tool.schema.number().optional(),
+        superseded_by: ctxMemoryCurateArgsShape.superseded_by,
         // `limit` only sizes the internal list action, which primary agents cannot
         // run; ctx_memory_list advertises it. It stays validated here so the list
         // tool's forwarded value and older calls that still carry it keep parsing.
@@ -433,7 +471,10 @@ const ctxMemoryArgsSchema = tool.schema
     })
     .passthrough();
 
-function createCtxMemoryTool(deps: CtxMemoryToolDeps): ToolDefinition {
+function createCtxMemoryTool(
+    deps: CtxMemoryToolDeps,
+    toolName = CTX_MEMORY_TOOL_NAME,
+): ToolDefinition {
     const allowedActions = getAllowedActions(deps);
 
     return tool({
@@ -509,6 +550,7 @@ function createCtxMemoryTool(deps: CtxMemoryToolDeps): ToolDefinition {
                           db: deps.db,
                           params: args,
                           sessionId: toolContext.sessionID,
+                          toolName,
                       })
                     : { skip: null, successor: null };
             if (curatePreflight.skip) return curatePreflight.skip;
@@ -535,7 +577,7 @@ function createCtxMemoryTool(deps: CtxMemoryToolDeps): ToolDefinition {
                     ? !embeddingSnapshot.features.memoryEnabled
                     : deps.memoryEnabled === false
             ) {
-                return getDisabledMessage();
+                return embeddingSnapshot?.memoryDisabledReason ?? getDisabledMessage();
             }
 
             if (args.action === "write") {
@@ -1035,5 +1077,22 @@ export function createCtxMemoryTools(deps: CtxMemoryToolDeps): Record<string, To
 export function createCtxMemoryListTools(deps: CtxMemoryToolDeps): Record<string, ToolDefinition> {
     return {
         [CTX_MEMORY_LIST_TOOL_NAME]: createCtxMemoryListTool(deps),
+    };
+}
+
+export function createDreamerMemoryTools(deps: CtxMemoryToolDeps): Record<string, ToolDefinition> {
+    const memoryTool = createCtxMemoryTool(deps, CTX_MEMORY_CURATE_TOOL_NAME);
+    return {
+        ...createCtxMemoryListTools(deps),
+        [CTX_MEMORY_CURATE_TOOL_NAME]: tool({
+            description: "Maintain the project memory pool during Curate.",
+            args: ctxMemoryCurateArgsShape,
+            async execute(args, toolContext) {
+                if (toolContext.agent !== DREAMER_AGENT) {
+                    return `Error: ${CTX_MEMORY_CURATE_TOOL_NAME} is only available to the dreamer agent.`;
+                }
+                return memoryTool.execute(args, toolContext);
+            },
+        }),
     };
 }

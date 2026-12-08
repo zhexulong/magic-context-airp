@@ -13,8 +13,8 @@ export const TOKEN_BUDGET_FINALIZE_MESSAGE =
 export const TOKEN_BUDGET_TOOL_REFUSAL =
     "Out of token budget: no more tool calls. Output your result now.";
 
-/** Count only provider-reported prompt tokens. Output and reasoning do not replay
- * the accumulated context and must not be added to this cost guard. */
+/** Count prompt tokens only, estimated locally if usage is unavailable.
+ * Output and reasoning are not charges for the current request. */
 export interface DreamTokenBudgetState {
     readonly budget: number;
     readonly spent: number;
@@ -24,14 +24,29 @@ export interface DreamTokenBudgetState {
     readonly hardStopped: boolean;
 }
 
-const finalizingChildren = new Map<string, ReturnType<typeof createDreamTokenBudget>>();
+interface FinalizingChild {
+    budget: ReturnType<typeof createDreamTokenBudget>;
+    refusedBeforeSubmission: Set<string>;
+    inFlightAtAbort?: Set<string>;
+}
 
-/** The tool hook runs in the OpenCode plugin process, alongside child polling. */
+const finalizingChildren = new Map<string, FinalizingChild>();
+
+/**
+ * OpenCode 1's `tool.execute.before` hook always refuses while finalizing.
+ * Refusals start counting when the poller installs the in-flight set just
+ * before it submits the finalize prompt.
+ */
 export function registerBudgetFinalizeChild(
     sessionId: string,
-    guard: ReturnType<typeof createDreamTokenBudget>,
-): void {
-    finalizingChildren.set(sessionId, guard);
+    budget: ReturnType<typeof createDreamTokenBudget>,
+): (inFlightAtAbort: Set<string>) => void {
+    const child: FinalizingChild = { budget, refusedBeforeSubmission: new Set() };
+    finalizingChildren.set(sessionId, child);
+    return (inFlightAtAbort) => {
+        for (const id of child.refusedBeforeSubmission) inFlightAtAbort.delete(id);
+        child.inFlightAtAbort = inFlightAtAbort;
+    };
 }
 
 export function releaseBudgetFinalizeChild(sessionId: string): void {
@@ -40,8 +55,27 @@ export function releaseBudgetFinalizeChild(sessionId: string): void {
 
 export function refuseBudgetedToolCall(
     sessionId: string,
-): { message: string; hardStopped: boolean } | null {
-    return finalizingChildren.get(sessionId)?.refuseTool() ?? null;
+    callId?: string,
+): { message: string; hardStopped: boolean; spared?: "before-submission" | "in-flight" } | null {
+    const child = finalizingChildren.get(sessionId);
+    if (!child) return null;
+    const inFlight = child.inFlightAtAbort;
+    if (inFlight === undefined) {
+        if (callId) child.refusedBeforeSubmission.add(callId);
+        return {
+            message: TOKEN_BUDGET_TOOL_REFUSAL,
+            hardStopped: child.budget.snapshot().hardStopped,
+            spared: "before-submission",
+        };
+    }
+    if (callId && inFlight.delete(callId)) {
+        return {
+            message: TOKEN_BUDGET_TOOL_REFUSAL,
+            hardStopped: child.budget.snapshot().hardStopped,
+            spared: "in-flight",
+        };
+    }
+    return child.budget.refuseTool();
 }
 
 export function createDreamTokenBudget(budget: number) {
@@ -93,6 +127,7 @@ export function createDreamTokenBudget(budget: number) {
         },
         refuseTool(): { message: string; hardStopped: boolean } | null {
             if (!finalizeFired && !snapshot().hardStopped) return null;
+            // Only refusals counted toward the stop belong in the budget state.
             refusedCalls += 1;
             return { message: TOKEN_BUDGET_TOOL_REFUSAL, hardStopped: snapshot().hardStopped };
         },

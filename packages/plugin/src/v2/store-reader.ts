@@ -9,7 +9,9 @@ import {
     resolveOpenCodeDbPath,
     sourceOpenCodeDatabaseFilename,
 } from "../shared/opencode-db-path";
+import { sameProjectDirectory } from "../shared/project-directory-key";
 import { Database } from "../shared/sqlite";
+import { readCheckpointInstructionEstimate } from "./checkpoint-instruction-status";
 
 /** Compatibility export; shared/opencode-db-path.ts is the single filename authority. */
 export function sourceDatabaseFilename(
@@ -59,7 +61,7 @@ export const V2_MESSAGE_PAGE_SQL = `WITH bounds AS (
             SELECT seq FROM session_message
             WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
             ORDER BY seq ASC LIMIT 1 OFFSET ?
-        ), -1) END AS after_seq,
+        ), (SELECT MAX(seq) FROM session_message WHERE session_id = ?), -1) END AS after_seq,
         COALESCE((
             SELECT seq FROM session_message
             WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
@@ -145,6 +147,11 @@ export interface V2MessageOrdinalEntry extends V2MessageOrdinalAnchor {
 }
 
 /** Where an OpenCode 2 fork was cut from its parent (`session_v2.fork_boundary`). */
+export interface V2RevertSuffix {
+    predecessor: { id: string; seq: number };
+    messageIDs: string[];
+}
+
 export interface V2ForkOrigin {
     parentSessionID: string;
     /** `before`: rows strictly before the message were copied; `through`: up to and including it. */
@@ -173,12 +180,10 @@ const QUERY_STATEMENTS: Readonly<Record<string, string>> = {
         "SELECT id, session_id, type, seq, time_created, data FROM session_message WHERE session_id = ? AND id = ? AND type IN (?) LIMIT 1",
     messageExistsById:
         "SELECT 1 FROM session_message WHERE id = ? AND session_id = ? AND type IN (?) LIMIT 1",
-    messageOrdinalById: `WITH target AS (
-    SELECT seq FROM session_message WHERE session_id = ? AND id = ? AND type IN (?) LIMIT 1
-)
-SELECT (SELECT COUNT(*) FROM session_message WHERE session_id = ? AND type IN (?) AND seq <= target.seq) AS ordinal FROM target`,
+    messageOrdinalById:
+        "SELECT seq FROM session_message WHERE session_id = ? AND id = ? AND type IN (?) LIMIT 1",
     messageIdOrdinals:
-        "SELECT id FROM session_message WHERE session_id = ? AND type IN (?) ORDER BY seq ASC LIMIT ? OFFSET ?",
+        "SELECT id FROM session_message WHERE session_id = ? AND seq >= ? AND type IN (?) ORDER BY seq ASC LIMIT ?",
     messageOrdinalPage:
         "SELECT id, type, seq, json_valid(data) AS valid FROM session_message WHERE session_id = ? AND seq > ? ORDER BY seq ASC, id ASC LIMIT ?",
     rawRowsThrough:
@@ -294,23 +299,64 @@ interface ReaderConnection {
     identity: string;
     leases: number;
     retired: boolean;
+    ordinalVersion?: number;
+    ordinalSequences: Map<string, number[]>;
+    /** Whether this database has OpenCode's `session_part` table (2.2.2 and later). */
+    partTable?: boolean;
+    /** Whether this database has OpenCode's media `blob` table (2.3 and later). */
+    blobTable?: boolean;
 }
 
-function connect(path: string, identity = ""): ReaderConnection {
+function fileIdentity(path: string): string {
     const stat = statSync(path);
-    const acquiredIdentity = identity || `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    // A remount can change the device number without replacing the file.
+    return `${stat.ino}:${stat.birthtimeMs}`;
+}
+
+function openConfirmed(path: string, identity: string): Database | undefined {
     const db = new Database(path, { readonly: true, fileMustExist: true });
     try {
-        assertOpenCodeStoreGeneration(db, "v2", path);
+        // The SQLite bindings don't expose descriptor identity. Path stats detect
+        // a rename during open, but not a swap away and back or an in-place
+        // overwrite that keeps the inode (copying a backup over the file). They
+        // also can't tell whether OpenCode, after a backup was moved over its
+        // path while it runs, still serves drafts from its own connection to
+        // the old, unlinked file.
+        // `hostIdentity()` also includes the machine's host name, read on every
+        // call: a host name that changes while the process runs changes every
+        // identity. That costs a cache rebuild (or one refused turn if it lands
+        // inside a pass's restore), never a wrong request.
+        if (fileIdentity(path) === identity) {
+            assertOpenCodeStoreGeneration(db, "v2", path);
+            return db;
+        }
     } catch (error) {
         db.close();
         throw error;
+    }
+    db.close();
+    return undefined;
+}
+
+function connect(path: string, identity = fileIdentity(path)): ReaderConnection {
+    let db = openConfirmed(path, identity);
+    if (!db) {
+        identity = fileIdentity(path);
+        db = openConfirmed(path, identity);
+        if (!db) throw new Error("OpenCode database file changed during reader open");
     }
     const counters = debugCounters();
     counters.openReaders += 1;
     counters.readersOpened += 1;
     counters.maxOpenReaders = Math.max(counters.maxOpenReaders, counters.openReaders);
-    return { db, statements: new Map(), identity: acquiredIdentity, leases: 0, retired: false };
+    return {
+        db,
+        statements: new Map(),
+        identity,
+        leases: 0,
+        retired: false,
+        ordinalSequences: new Map(),
+    };
 }
 
 function closeConnection(connection: ReaderConnection): void {
@@ -325,11 +371,20 @@ function closeConnection(connection: ReaderConnection): void {
 }
 
 /** Boot-scoped read-only handles. Each lease still closes in the caller's finally block.
- * Statements, not results, are cached: WAL updates are visible on the next query.
- * A replaced/missing file cannot reuse the old inode, and disposal releases all handles. */
+ * Statements and revision-checked ordinal anchors are cached; WAL commits invalidate anchors.
+ * A replaced/missing file cannot reuse the old inode, and disposal releases all handles.
+ *
+ * Work that opens readers over a long time (a hidden run polls the store for its whole
+ * lifetime) takes a `hold()`. Closing the pool while a hold is outstanding only marks it
+ * closing: readers can still be opened, and the pool closes when the last hold is
+ * released. Without that, disposing the plugin instance mid-run made the run's next poll
+ * fail with "Store reader pool is closed". */
 export class V2StoreReaderPool {
     private readonly connections = new Map<string, ReaderConnection>();
     private closed = false;
+    private closing = false;
+    private holds = 0;
+    private readonly idleWaiters = new Set<() => void>();
 
     constructor(private readonly capacity = 4) {
         if (!Number.isSafeInteger(capacity) || capacity < 1)
@@ -343,8 +398,7 @@ export class V2StoreReaderPool {
     acquire(path: string): ReaderConnection {
         if (this.closed) throw new Error("Store reader pool is closed");
         const key = resolve(path);
-        const stat = statSync(key);
-        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+        const identity = fileIdentity(key);
         let connection = this.connections.get(key);
         if (connection && connection.identity !== identity) {
             this.connections.delete(key);
@@ -374,13 +428,95 @@ export class V2StoreReaderPool {
         if (connection.leases === 0) closeConnection(connection);
     }
 
+    /**
+     * Keep the pool open until the returned release is called. Refused once the pool is
+     * closing or closed, so a close always finishes once the existing holders are done.
+     */
+    hold(): () => void {
+        if (this.closed || this.closing) throw new Error("Store reader pool is closed");
+        this.holds++;
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            this.holds--;
+            if (this.holds === 0 && this.closing) this.finishClose();
+        };
+    }
+
+    /** True once every handle is closed and no further reader can be opened. */
+    isClosed(): boolean {
+        return this.closed;
+    }
+
+    /** Number of outstanding holds. */
+    holdCount(): number {
+        return this.holds;
+    }
+
+    /** Close now when nothing holds the pool; otherwise close after the last hold is released. */
     close(): void {
+        if (this.closed || this.closing) return;
+        this.closing = true;
+        if (this.holds === 0) this.finishClose();
+    }
+
+    /**
+     * `close()`, then wait at most `timeoutMs` for the pool to actually close. Resolves
+     * true when it closed within the wait. On false the pool is still closing and will
+     * close when its last hold is released; the caller is not kept waiting for that.
+     */
+    async closeWhenIdle(timeoutMs: number): Promise<boolean> {
+        this.close();
+        if (this.closed) return true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let waiter: (() => void) | undefined;
+        try {
+            await new Promise<void>((resolve) => {
+                waiter = resolve;
+                this.idleWaiters.add(resolve);
+                timer = setTimeout(resolve, Math.max(0, timeoutMs));
+            });
+        } finally {
+            if (timer) clearTimeout(timer);
+            if (waiter) this.idleWaiters.delete(waiter);
+        }
+        return this.closed;
+    }
+
+    private finishClose(): void {
         if (this.closed) return;
         this.closed = true;
         for (const connection of this.connections.values()) this.retire(connection);
         this.connections.clear();
+        for (const resolve of this.idleWaiters) resolve();
+        this.idleWaiters.clear();
     }
 }
+
+/**
+ * The stored-times read for `count` message ids of one session. The ids are
+ * looked up through the primary key; `+session_id` keeps SQLite from choosing
+ * the host's (session_id, time_created, id) index instead, which walks every
+ * row of the session for each batch of ids. The session is still checked on
+ * each row found.
+ */
+export function messageTimesQuery(count: number, withVersions = false): string {
+    return `SELECT id, COALESCE(time_created, json_extract(data, '$.time.created')) AS created,
+                   json_extract(data, '$.time.completed') AS completed
+                   ${withVersions ? ", type, seq, time_created AS version_created, time_updated AS version_updated" : ""}
+            FROM session_message WHERE +session_id = ? AND id IN (${Array.from({ length: count }, () => "?").join(",")})`;
+}
+
+export interface V2MessageTimeVersion {
+    id: string;
+    type: string;
+    seq: number;
+    created: number | null;
+    updated: number | null;
+}
+
+export const RETROSPECTIVE_SESSION_PAGE_SIZE = 500;
 
 /** Opens an existing store read-only; missing/corrupt stores propagate errors, never an empty history. */
 export class V2StoreReader {
@@ -395,8 +531,8 @@ export class V2StoreReader {
         this.db = this.connection.db;
     }
 
-    /** Identifies the database file this reader's connection actually opened: the
-     * machine's host name, the resolved path, and the file's device, inode and
+    /** Identifies the database file as checked at connection open: the
+     * machine's host name, the resolved path, and the file's inode and
      * creation time recorded when the connection was opened.
      * If OpenCode's database file is later replaced (for example a new file moved
      * over the same path), a connection opened earlier keeps reading the old file.
@@ -407,6 +543,129 @@ export class V2StoreReader {
         return createHash("sha256")
             .update(JSON.stringify([hostname(), resolve(this.path), this.connection.identity]))
             .digest("hex");
+    }
+
+    /** Check the byte limit in the same read snapshot as hydration. */
+    reconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+    ): { row: StoreRow; digest: string; bytes: number } | null | "oversized" | "missing-anchor" {
+        this.db.exec("BEGIN");
+        try {
+            return this.readReconciliationRow(sessionId, after, afterId, maxBytes);
+        } finally {
+            this.db.exec("ROLLBACK");
+        }
+    }
+
+    matchesReconciliationPage(
+        sessionId: string,
+        start: number,
+        anchor: string | undefined,
+        maxBytes: number,
+        fingerprints: readonly string[],
+        short: boolean,
+        current: () => boolean,
+    ): boolean {
+        if (fileIdentity(this.path) !== this.connection.identity) return false;
+        this.db.exec("BEGIN");
+        try {
+            let ordinal = start;
+            let remaining = maxBytes;
+            for (const expected of fingerprints) {
+                if (!current()) return false;
+                const row = this.readReconciliationRow(
+                    sessionId,
+                    ordinal++,
+                    anchor,
+                    remaining,
+                    false,
+                );
+                if (!row || typeof row === "string" || row.digest !== expected) return false;
+                remaining -= row.bytes;
+                anchor = row.id;
+            }
+            return (
+                !short || this.readReconciliationRow(sessionId, ordinal, anchor, -1, false) === null
+            );
+        } finally {
+            this.db.exec("ROLLBACK");
+        }
+    }
+
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate?: true,
+    ):
+        | { id: string; row: StoreRow; digest: string; bytes: number }
+        | null
+        | "oversized"
+        | "missing-anchor";
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate: false,
+    ): { id: string; digest: string; bytes: number } | null | "oversized" | "missing-anchor";
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate = true,
+    ):
+        | { id: string; row?: StoreRow; digest: string; bytes: number }
+        | null
+        | "oversized"
+        | "missing-anchor" {
+        const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
+        if (afterId !== undefined && seq === undefined) return "missing-anchor";
+        const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
+                FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
+                AND seq > ? ORDER BY seq LIMIT 1 OFFSET ?`).get(
+            sessionId,
+            ...RAW_MESSAGE_TYPES,
+            seq ?? -1,
+            seq === undefined ? after : 0,
+        ) as { id: string; type: string; bytes: number } | null;
+        if (!row) return null;
+        if (maxBytes < 0) return "oversized";
+        const parts =
+            row.type === "assistant" && this.hasPartTable()
+                ? (
+                      this.prepare(
+                          "SELECT coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM session_part WHERE message_id = ?",
+                      ).get(row.id) as { bytes: number }
+                  ).bytes
+                : 0;
+        const bytes = row.bytes + parts;
+        if (bytes > maxBytes) return "oversized";
+        const raw = this.prepare(
+            `SELECT id, session_id, type, seq, time_created, data FROM session_message
+                 WHERE session_id = ? AND id = ?`,
+        ).get(sessionId, row.id) as RawRow;
+        const hash = createHash("sha256");
+        hash.update(JSON.stringify([raw.id, raw.session_id, raw.type, raw.seq, raw.time_created]));
+        // Lengths separate the message text and each ordered part without copying the JSON.
+        const append = (data: string) => hash.update(`${Buffer.byteLength(data)}:`).update(data);
+        append(raw.data);
+        if (!hydrate) {
+            if (raw.type === "assistant" && parts > 0) {
+                const rows = this.prepare(
+                    "SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal ASC",
+                ).all(raw.id) as Array<{ data: string }>;
+                for (const part of rows) append(part.data);
+            }
+            return { id: raw.id, digest: hash.digest("hex"), bytes };
+        }
+        const message = this.withParts([decode(raw)], append)[0]!;
+        return { id: raw.id, row: message, digest: hash.digest("hex"), bytes };
     }
 
     private prepare(sql: string): Statement {
@@ -421,6 +680,107 @@ export class V2StoreReader {
         }
         return statement;
     }
+
+    withReadSnapshot<T>(read: () => T): T {
+        return this.db.transaction(read).deferred();
+    }
+
+    /** Whether this database has OpenCode's `session_part` table. Checked once per
+     * connection: the host creates it in a schema migration before plugins load. */
+    private hasPartTable(): boolean {
+        this.connection.partTable ??= Boolean(
+            this.prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part'",
+            ).get(),
+        );
+        return this.connection.partTable;
+    }
+
+    /**
+     * Give assistant rows the content OpenCode itself reads. With
+     * `experimental.part_rows` (OpenCode 2.2.6) an assistant message's content is
+     * stored in `session_part`, one row per part, and its `session_message` row
+     * keeps `content: []`. OpenCode reads a row with part rows as those parts, in
+     * ordinal order, followed by any inline content, or the parts alone when the
+     * row has no content array (`withParts` in `@opencode/core` 2.2.6), so this
+     * reader composes it the same way. A row without part rows is returned
+     * unchanged, so sessions that never used part rows read exactly the bytes
+     * they did before.
+     */
+    private withParts(rows: StoreRow[], observeText?: (text: string) => void): StoreRow[] {
+        const ids = rows.flatMap((row) => (row.type === "assistant" ? [row.id] : []));
+        if (ids.length === 0 || !this.hasPartTable()) return rows;
+        const parts = new Map<string, unknown[]>();
+        for (let offset = 0; offset < ids.length; offset += 500) {
+            const chunk = ids.slice(offset, offset + 500);
+            const partRows = this.prepare(
+                `SELECT message_id, ordinal, data FROM session_part
+                     WHERE message_id IN (${chunk.map(() => "?").join(", ")})
+                     ORDER BY message_id ASC, ordinal ASC`,
+            ).all(...chunk) as Array<{ message_id: string; ordinal: number; data: string }>;
+            for (const part of partRows) {
+                observeText?.(part.data);
+                let data: unknown;
+                try {
+                    data = JSON.parse(part.data);
+                } catch {
+                    throw new Error(
+                        `Invalid session_part data for ${part.message_id} at ordinal ${part.ordinal}`,
+                    );
+                }
+                const list = parts.get(part.message_id);
+                if (list) list.push(data);
+                else parts.set(part.message_id, [data]);
+            }
+        }
+        if (parts.size === 0) return rows;
+        return rows.map((row) => {
+            const content = parts.get(row.id);
+            if (!content) return row;
+            const inline = (row.data as { content?: unknown }).content;
+            return {
+                ...row,
+                data: {
+                    ...row.data,
+                    content: (Array.isArray(inline)
+                        ? [...content, ...inline]
+                        : content) as MessageData["content"],
+                },
+            };
+        });
+    }
+    /**
+     * The bytes of an attachment OpenCode stored in its media `blob` table, base64-encoded
+     * the way the host's own history loader encodes them. With `experimental.media_blob`
+     * (OpenCode 2.3 and later) a message row keeps only `uri: "media:<hash>"` for an
+     * attachment, and the host reads the bytes back by hash before it renders the row.
+     *
+     * Returns null when the table has no row for the hash, and undefined when this
+     * database has no blob table at all (OpenCode 2.0 and 2.1, which never write such a
+     * reference). Whether the table exists is checked once per connection; the row itself
+     * is read from this store on every call, so the answer is always what the host would
+     * read now. Read errors propagate: a store that cannot be read fails the pass like any
+     * other read of it.
+     */
+    mediaBlob(hash: string): string | null | undefined {
+        this.connection.blobTable ??= Boolean(
+            this.prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blob'",
+            ).get(),
+        );
+        if (!this.connection.blobTable) return undefined;
+        const row = this.prepare("SELECT data FROM blob WHERE hash = ?").get(hash) as
+            | { data: unknown }
+            | null
+            | undefined;
+        if (!row) return null;
+        if (!(row.data instanceof Uint8Array))
+            throw new Error(`media blob ${hash} is not stored as bytes`);
+        return Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).toString(
+            "base64",
+        );
+    }
+
     close(): void {
         if (this.closed) return;
         this.closed = true;
@@ -436,6 +796,7 @@ export class V2StoreReader {
             through?: number;
             limit?: number;
             type?: MessageType;
+            preferTypeIndex?: boolean;
         } = {},
     ): { rows: StoreRow[]; cursor: number | undefined } {
         return trackDecodeOperation("page", () => {
@@ -446,21 +807,26 @@ export class V2StoreReader {
             if (!Number.isSafeInteger(after)) throw new Error("Invalid seq cursor");
             if (options.through !== undefined && !Number.isSafeInteger(options.through))
                 throw new Error("Invalid seq upper bound");
-            const predicates = ["session_id = ?", "seq > ?"];
+            // The host store has no planner statistics. For a rare type, keep
+            // seq out of index selection so SQLite reads just that type in seq order.
+            const seq = options.type && options.preferTypeIndex ? "+seq" : "seq";
+            const predicates = ["session_id = ?", `${seq} > ?`];
             const parameters: Array<string | number> = [sessionID, after];
             if (options.through !== undefined) {
-                predicates.push("seq <= ?");
+                predicates.push(`${seq} <= ?`);
                 parameters.push(options.through);
             }
             if (options.type) {
                 predicates.push("type = ?");
                 parameters.push(options.type);
             }
-            const rows = (
-                this.prepare(`SELECT id, session_id, type, seq, time_created, data FROM session_message
+            const rows = this.withParts(
+                (
+                    this.prepare(`SELECT id, session_id, type, seq, time_created, data FROM session_message
                         WHERE ${predicates.join(" AND ")}
                         ORDER BY seq ASC LIMIT ?`).all(...parameters, limit) as RawRow[]
-            ).map(decode);
+                ).map(decode),
+            );
             return { rows, cursor: rows.at(-1)?.seq };
         });
     }
@@ -493,24 +859,29 @@ export class V2StoreReader {
                     "SELECT seq FROM session_message WHERE session_id = ? AND id = ?",
                 ).get(sessionID, after.id) as { seq: number } | undefined;
                 if (anchor) {
-                    return (
-                        this.prepare(`SELECT id, session_id, type, seq, time_created, data
+                    return this.withParts(
+                        (
+                            this.prepare(`SELECT id, session_id, type, seq, time_created, data
                         FROM session_message WHERE session_id = ? AND seq > ?
                         AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS}) ORDER BY seq ASC LIMIT ?`).all(
-                            sessionID,
-                            anchor.seq,
-                            ...RAW_MESSAGE_TYPES,
-                            pageSize,
-                        ) as RawRow[]
-                    ).map(decode);
+                                sessionID,
+                                anchor.seq,
+                                ...RAW_MESSAGE_TYPES,
+                                pageSize,
+                            ) as RawRow[]
+                        ).map(decode),
+                    );
                 }
             }
             const maximumSeq = Number.MAX_SAFE_INTEGER;
+            // A cursor past the last ordinal must stay after the session's rows;
+            // falling back to -1 would replay the first message under that ordinal.
             const rows = this.prepare(V2_MESSAGE_PAGE_SQL).all(
                 afterOrdinal,
                 sessionID,
                 ...RAW_MESSAGE_TYPES,
                 Math.max(0, afterOrdinal - 1),
+                sessionID,
                 sessionID,
                 ...RAW_MESSAGE_TYPES,
                 finalWatermark - 1,
@@ -519,7 +890,7 @@ export class V2StoreReader {
                 ...RAW_MESSAGE_TYPES,
                 pageSize,
             ) as RawRow[];
-            return rows.map(decode);
+            return this.withParts(rows.map(decode));
         });
     }
 
@@ -532,6 +903,16 @@ export class V2StoreReader {
             ).get(sessionID, ...RAW_MESSAGE_TYPES) as { count?: number } | undefined;
             return typeof row?.count === "number" ? row.count : 0;
         });
+    }
+
+    /** Count only appended conversational rows, using the host's session/sequence index. */
+    messageCountAfterSequence(sessionID: string, after: number, through: number): number {
+        const rawTypes = RAW_MESSAGE_TYPES.map(() => "?").join(", ");
+        const row = this.prepare(
+            `SELECT COUNT(*) AS count FROM session_message
+             WHERE session_id = ? AND seq > ? AND seq <= ? AND type IN (${rawTypes})`,
+        ).get(sessionID, after, through, ...RAW_MESSAGE_TYPES) as { count?: number } | undefined;
+        return typeof row?.count === "number" ? row.count : 0;
     }
 
     /**
@@ -568,11 +949,16 @@ export class V2StoreReader {
 
     /**
      * The most recently updated top-level user session the host created in
-     * `directory`, or undefined when there is none. Children, Magic Context's
-     * own hidden runs and archived sessions are never returned. The directory
-     * must match exactly: OpenCode 2 puts a child session in its parent's
-     * location, and only the plugin context of that location recognises the
-     * child, so a parent from a sibling checkout would strand the run.
+     * `directory`, or undefined when there is none. Exclude children, archived
+     * sessions, and Magic Context's internal runs and holders. The timer borrows
+     * a user session in this directory for task context and model selection, not
+     * as the parent of a hidden child.
+     *
+     * The directory is compared by `sameProjectDirectory`, not by SQL equality.
+     * OpenCode 2 on Windows stores `D:/work/app` while the plugin's location is
+     * `D:\work\app`; an exact match found no session there, and every scheduled
+     * task that needs a child session was skipped. Roots are read newest first,
+     * a page at a time, and the first one in this directory wins.
      */
     latestRootSessionInDirectory(directory: string): string | undefined {
         const columns = new Set(
@@ -582,28 +968,40 @@ export class V2StoreReader {
         );
         const archived = columns.has("time_archived") ? " AND time_archived IS NULL" : "";
         const order = columns.has("time_updated") ? "time_updated DESC, id DESC" : "id DESC";
-        const row = this.prepare(
-            `SELECT id FROM session_v2
-                 WHERE directory = ? AND parent_id IS NULL${archived}
-                   AND COALESCE(json_extract(metadata, '$.magic_context'), '') <> 'hidden-run'
-                 ORDER BY ${order} LIMIT 1`,
-        ).get(directory) as { id: string } | undefined;
-        return row?.id;
+        const page = this.prepare(
+            `SELECT id, COALESCE(directory, '') AS directory FROM session_v2
+                 WHERE parent_id IS NULL${archived}
+                   AND COALESCE(json_extract(metadata, '$.magic_context'), '') NOT IN ('hidden-run', 'background-holder')
+                 ORDER BY ${order} LIMIT ? OFFSET ?`,
+        );
+        const pageSize = 500;
+        for (let offset = 0; ; offset += pageSize) {
+            const rows = page.all(pageSize, offset) as Array<{ id: string; directory: string }>;
+            const match = rows.find((row) => sameProjectDirectory(row.directory, directory));
+            if (match) return match.id;
+            if (rows.length < pageSize) return undefined;
+        }
     }
 
-    /** Native user activity on root sessions; internal children must never become
-     * retrospective input. Activity is read from the source, not project-binding
-     * times or optional activity keys in Magic Context's store. */
+    /** When the user was last active in each top-level session. The nightly task
+     * that learns from recent user sessions picks them by this, so Magic Context's
+     * own background runs and their holder sessions are left out. The time comes
+     * from the host's messages, not from project-binding times or optional
+     * activity keys in Magic Context's store. */
     rootSessionActivity(sessionIDs: readonly string[]): Map<string, number> {
         const roots = new Map<string, number>();
-        for (let offset = 0; offset < sessionIDs.length; offset += 500) {
-            const chunk = sessionIDs.slice(offset, offset + 500);
+        for (
+            let offset = 0;
+            offset < sessionIDs.length;
+            offset += RETROSPECTIVE_SESSION_PAGE_SIZE
+        ) {
+            const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
             const rows = this.prepare(`SELECT id, (
                     SELECT MAX(time_created) FROM session_message
                     WHERE session_id = session_v2.id AND type = 'user'
                 ) AS time FROM session_v2
                 WHERE parent_id IS NULL
-                  AND COALESCE(json_extract(metadata, '$.magic_context'), '') <> 'hidden-run'
+                  AND COALESCE(json_extract(metadata, '$.magic_context'), '') NOT IN ('hidden-run', 'background-holder')
                   AND id IN (${chunk.map(() => "?").join(",")})`).all(...chunk) as Array<{
                 id: string;
                 time: number | null;
@@ -618,8 +1016,12 @@ export class V2StoreReader {
         sinceMs: number,
     ): Map<string, number> {
         const result = new Map<string, number>();
-        for (let offset = 0; offset < sessionIDs.length; offset += 500) {
-            const chunk = sessionIDs.slice(offset, offset + 500);
+        for (
+            let offset = 0;
+            offset < sessionIDs.length;
+            offset += RETROSPECTIVE_SESSION_PAGE_SIZE
+        ) {
+            const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
             const rows =
                 this.prepare(`SELECT session_id, MIN(time_created) AS time FROM session_message
                 WHERE type = 'user' AND time_created > ? AND session_id IN (${chunk.map(() => "?").join(",")})
@@ -643,7 +1045,12 @@ export class V2StoreReader {
             maxChars: number;
             truncationMarker: string;
         },
-    ): Array<{ seq: number; time_created: number; text: string }> {
+    ): Array<{
+        seq: number;
+        time_created: number;
+        text: string;
+        follows_assistant_reply: number;
+    }> {
         const { boundaryMs, before, limit, maxChars, truncationMarker } = options;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000)
             throw new Error("Invalid page limit");
@@ -653,11 +1060,12 @@ export class V2StoreReader {
         const head = Math.floor((maxChars - truncationMarker.length) / 2);
         const tail = maxChars - truncationMarker.length - head;
         return this.prepare(`WITH users AS (
-            SELECT seq, time_created, data FROM session_message
-            WHERE session_id = ? AND type = 'user' AND time_created ${before ? "<=" : ">"} ?
+            SELECT session_id, seq, time_created, data FROM session_message
+            WHERE session_id = ? AND type = 'user' AND time_created ${before ? "<=" : ">"}
+                ?
             ORDER BY time_created ${direction}, seq ${direction} LIMIT ?
         ), texts AS (
-            SELECT seq, time_created, CASE
+            SELECT session_id, seq, time_created, CASE
                 WHEN json_extract(data, '$.synthetic') = 1 OR json_extract(data, '$.ignored') = 1 THEN ''
                 WHEN json_type(data, '$.text') = 'text' THEN json_extract(data, '$.text')
                 ELSE COALESCE((SELECT group_concat(json_extract(value, '$.text'), char(10))
@@ -667,7 +1075,19 @@ export class V2StoreReader {
                       AND COALESCE(json_extract(value, '$.ignored'), 0) <> 1), '') END AS text
             FROM users WHERE json_valid(data)
         ) SELECT seq, time_created, CASE WHEN length(text) > ?
-            THEN substr(text, 1, ?) || ? || substr(text, -?) ELSE text END AS text
+            THEN substr(text, 1, ?) || ? || substr(text, -?) ELSE text END AS text,
+            EXISTS (
+                SELECT 1 FROM session_message assistant_reply
+                 WHERE assistant_reply.session_id = texts.session_id
+                   AND assistant_reply.type = 'assistant'
+                   AND assistant_reply.seq < texts.seq
+                   AND EXISTS (
+                       SELECT 1 FROM session_message prior_user
+                        WHERE prior_user.session_id = texts.session_id
+                          AND prior_user.type = 'user'
+                          AND prior_user.seq < assistant_reply.seq
+                   )
+            ) AS follows_assistant_reply
           FROM texts ORDER BY time_created ${direction}, seq ${direction}`).all(
             sessionID,
             boundaryMs,
@@ -680,6 +1100,7 @@ export class V2StoreReader {
             seq: number;
             time_created: number;
             text: string;
+            follows_assistant_reply: number;
         }>;
     }
 
@@ -711,8 +1132,86 @@ export class V2StoreReader {
                 `SELECT id, session_id, type, seq, time_created, data FROM session_message
                      WHERE session_id = ? AND id = ? AND type IN (${rawTypes}) LIMIT 1`,
             ).get(sessionID, id, ...RAW_MESSAGE_TYPES) as RawRow | undefined;
-            return row ? decode(row) : null;
+            return row ? (this.withParts([decode(row)])[0] ?? null) : null;
         });
+    }
+
+    /** Check membership and row revisions without loading or parsing message data. */
+    messageTimeVersions(
+        sessionID: string,
+        ids: readonly string[],
+        span?: { first: number; last: number },
+    ): Map<string, V2MessageTimeVersion> {
+        const versions = new Map<string, V2MessageTimeVersion>();
+        // A dense retained window is cheaper to read in sequence order than as
+        // thousands of primary-key probes. Sparse anchor reads still use ids.
+        if (ids.length > 0 && span && span.last - span.first < ids.length * 2) {
+            const wanted = new Set(ids);
+            const rows =
+                this.prepare(`SELECT id, type, seq, time_created AS created, time_updated AS updated
+                FROM session_message WHERE session_id = ? AND seq >= ? AND seq <= ?`).all(
+                    sessionID,
+                    span.first,
+                    span.last,
+                ) as V2MessageTimeVersion[];
+            for (const row of rows) if (wanted.has(row.id)) versions.set(row.id, row);
+            for (const [id, version] of this.messageTimeVersions(
+                sessionID,
+                ids.filter((id) => !versions.has(id)),
+            ))
+                versions.set(id, version);
+            return versions;
+        }
+        for (let offset = 0; offset < ids.length; offset += 500) {
+            const batch = ids.slice(offset, offset + 500);
+            const rows =
+                this.prepare(`SELECT id, type, seq, time_created AS created, time_updated AS updated
+                FROM session_message WHERE +session_id = ? AND id IN (${batch.map(() => "?").join(",")})`).all(
+                    sessionID,
+                    ...batch,
+                ) as V2MessageTimeVersion[];
+            for (const row of rows) versions.set(row.id, row);
+        }
+        return versions;
+    }
+
+    messageTimes(
+        sessionID: string,
+        ids: readonly string[],
+        versions?: Map<string, V2MessageTimeVersion>,
+    ): Map<string, { created?: number; completed?: number }> {
+        const times = new Map<string, { created?: number; completed?: number }>();
+        // Read only timing metadata for the served draft, not full stored content
+        // or the session's archived history. Bound each query's parameter count.
+        for (let offset = 0; offset < ids.length; offset += 500) {
+            const batch = ids.slice(offset, offset + 500);
+            const rows = this.prepare(messageTimesQuery(batch.length, versions !== undefined)).all(
+                sessionID,
+                ...batch,
+            ) as Array<{
+                id: string;
+                created: number | null;
+                completed: number | null;
+                type: string;
+                seq: number;
+                version_created: number | null;
+                version_updated: number | null;
+            }>;
+            for (const row of rows) {
+                times.set(row.id, {
+                    created: typeof row.created === "number" ? row.created : undefined,
+                    completed: typeof row.completed === "number" ? row.completed : undefined,
+                });
+                versions?.set(row.id, {
+                    id: row.id,
+                    type: row.type,
+                    seq: row.seq,
+                    created: row.version_created,
+                    updated: row.version_updated,
+                });
+            }
+        }
+        return times;
     }
 
     messageExistsById(sessionID: string, id: string): boolean {
@@ -726,27 +1225,61 @@ export class V2StoreReader {
         });
     }
 
+    /** Keep exact seq anchors on the read-only connection. Any external commit,
+     * including a revert or a type edit with an unchanged tail, drops the memo.
+     * A read transaction pins the revision and both lookups to the same snapshot.
+     * Cold construction reads seq only; warm ranges never walk an earlier prefix. */
+    private withOrdinalSequences<T>(sessionID: string, read: (sequences: number[]) => T): T {
+        return this.db
+            .transaction(() => {
+                // Establish the snapshot before reading its data_version.
+                this.prepare(
+                    "SELECT seq FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+                ).get(sessionID);
+                const { data_version: version } = this.prepare("PRAGMA data_version").get() as {
+                    data_version: number;
+                };
+                if (version !== this.connection.ordinalVersion) {
+                    this.connection.ordinalSequences.clear();
+                    this.connection.ordinalVersion = version;
+                }
+                let sequences = this.connection.ordinalSequences.get(sessionID);
+                if (!sequences) {
+                    const rows = this.prepare(`SELECT seq FROM session_message
+                    WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS}) ORDER BY seq ASC`).all(
+                        sessionID,
+                        ...RAW_MESSAGE_TYPES,
+                    ) as { seq: number }[];
+                    sequences = rows.map((row) => row.seq);
+                    if (this.connection.ordinalSequences.size >= 8)
+                        this.connection.ordinalSequences.clear();
+                    this.connection.ordinalSequences.set(sessionID, sequences);
+                }
+                return read(sequences);
+            })
+            .deferred();
+    }
+
     messageOrdinalById(sessionID: string, id: string): number | null {
-        return trackDecodeOperation("messageOrdinalById", () => {
-            const rawTypes = RAW_MESSAGE_TYPES.map(() => "?").join(", ");
-            const row = this.prepare(
-                `WITH target AS (
-                        SELECT seq FROM session_message
-                        WHERE session_id = ? AND id = ? AND type IN (${rawTypes})
-                        LIMIT 1
-                    )
-                    SELECT (
-                        SELECT COUNT(*) FROM session_message
-                        WHERE session_id = ?
-                          AND type IN (${rawTypes})
-                          AND seq <= target.seq
-                    ) AS ordinal
-                    FROM target`,
-            ).get(sessionID, id, ...RAW_MESSAGE_TYPES, sessionID, ...RAW_MESSAGE_TYPES) as
-                | { ordinal?: number }
-                | undefined;
-            return typeof row?.ordinal === "number" ? row.ordinal : null;
-        });
+        return trackDecodeOperation("messageOrdinalById", () =>
+            this.withOrdinalSequences(sessionID, (sequences) => {
+                const row = this.prepare(`SELECT seq FROM session_message
+                WHERE session_id = ? AND id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS}) LIMIT 1`).get(
+                    sessionID,
+                    id,
+                    ...RAW_MESSAGE_TYPES,
+                ) as { seq: number } | undefined;
+                if (!row) return null;
+                let low = 0;
+                let high = sequences.length;
+                while (low < high) {
+                    const middle = (low + high) >>> 1;
+                    if (sequences[middle] < row.seq) low = middle + 1;
+                    else high = middle;
+                }
+                return sequences[low] === row.seq ? low + 1 : null;
+            }),
+        );
     }
 
     messageIdOrdinals(
@@ -759,18 +1292,19 @@ export class V2StoreReader {
                 throw new Error("Invalid raw-message range start");
             if (!Number.isSafeInteger(toOrdinal) || toOrdinal < fromOrdinal)
                 throw new Error("Invalid raw-message range end");
-            const rawTypes = RAW_MESSAGE_TYPES.map(() => "?").join(", ");
-            const rows = this.prepare(
-                `SELECT id FROM session_message
-                     WHERE session_id = ? AND type IN (${rawTypes})
-                     ORDER BY seq ASC LIMIT ? OFFSET ?`,
-            ).all(
-                sessionID,
-                ...RAW_MESSAGE_TYPES,
-                toOrdinal - fromOrdinal + 1,
-                fromOrdinal - 1,
-            ) as Array<{ id: string }>;
-            return new Map(rows.map((row, index) => [row.id, fromOrdinal + index]));
+            return this.withOrdinalSequences(sessionID, (sequences) => {
+                const anchor = sequences[fromOrdinal - 1];
+                if (anchor === undefined) return new Map<string, number>();
+                const rows = this.prepare(`SELECT id FROM session_message
+                    WHERE session_id = ? AND seq >= ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
+                    ORDER BY seq ASC LIMIT ?`).all(
+                    sessionID,
+                    anchor,
+                    ...RAW_MESSAGE_TYPES,
+                    toOrdinal - fromOrdinal + 1,
+                ) as { id: string }[];
+                return new Map(rows.map((row, index) => [row.id, fromOrdinal + index]));
+            });
         });
     }
 
@@ -818,24 +1352,57 @@ export class V2StoreReader {
      * decoding any row: the row id, its update time and the byte length of its data.
      * A row deleted, added, or rewritten in place to a different size or with a new
      * update time changes its stamp; comparing stamps row by row, not an aggregate,
-     * means two such changes cannot cancel out.
+     * means two such changes cannot cancel out. An assistant whose content OpenCode
+     * keeps in `session_part` (see withParts) also stamps its part rows: their
+     * count, newest update time and total size. An edit to a part rewrites only
+     * its part row, so the message row alone would not show it. Rows without part
+     * rows keep the stamp they had before part rows existed.
      */
     spanRowStamps(sessionID: string, after: number, through: number): Map<number, string> {
         if (!Number.isSafeInteger(after) || !Number.isSafeInteger(through))
             throw new Error("Invalid seq span");
+        const partJoin = this.hasPartTable()
+            ? `LEFT JOIN (SELECT p.message_id AS message_id, COUNT(*) AS parts,
+                       MAX(p.time_updated) AS partsUpdated,
+                       SUM(length(CAST(p.data AS BLOB))) AS partsBytes
+                    FROM session_message s JOIN session_part p ON p.message_id = s.id
+                    WHERE s.session_id = ? AND s.seq > ? AND s.seq <= ?
+                    GROUP BY p.message_id) g ON g.message_id = m.id`
+            : "";
         const rows = this.prepare(
-            `SELECT seq, id, time_updated AS updated, length(CAST(data AS BLOB)) AS bytes
-                 FROM session_message WHERE session_id = ? AND seq > ? AND seq <= ?
-                 ORDER BY seq ASC`,
-        ).all(sessionID, after, through) as Array<{
+            `SELECT m.seq AS seq, m.id AS id, m.time_updated AS updated,
+                    length(CAST(m.data AS BLOB)) AS bytes${
+                        partJoin
+                            ? ", g.parts AS parts, g.partsUpdated AS partsUpdated, g.partsBytes AS partsBytes"
+                            : ""
+                    }
+                 FROM session_message m ${partJoin}
+                 WHERE m.session_id = ? AND m.seq > ? AND m.seq <= ?
+                 ORDER BY m.seq ASC`,
+        ).all(
+            ...(partJoin ? [sessionID, after, through] : []),
+            sessionID,
+            after,
+            through,
+        ) as Array<{
             seq: number;
             id: string;
             updated: number | null;
             bytes: number | null;
+            parts?: number;
+            partsUpdated?: number | null;
+            partsBytes?: number | null;
         }>;
         const stamps = new Map<number, string>();
         for (const row of rows)
-            stamps.set(row.seq, `${row.id}\u0000${row.updated ?? ""}\u0000${row.bytes ?? ""}`);
+            stamps.set(
+                row.seq,
+                `${row.id}\u0000${row.updated ?? ""}\u0000${row.bytes ?? ""}${
+                    row.parts
+                        ? `\u0000${row.parts}\u0000${row.partsUpdated ?? ""}\u0000${row.partsBytes ?? ""}`
+                        : ""
+                }`,
+            );
         return stamps;
     }
 
@@ -846,14 +1413,38 @@ export class V2StoreReader {
             if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000)
                 throw new Error("Invalid page limit");
             const rawTypes = RAW_MESSAGE_TYPES.map(() => "?").join(", ");
+            return this.withParts(
+                (
+                    this.prepare(
+                        `SELECT id, session_id, type, seq, time_created, data FROM session_message
+                         WHERE session_id = ? AND type IN (${rawTypes}) AND seq <= ?
+                         ORDER BY seq DESC LIMIT ?`,
+                    ).all(sessionID, ...RAW_MESSAGE_TYPES, throughSeq, limit) as RawRow[]
+                ).map(decode),
+            );
+        });
+    }
+
+    /**
+     * Instruction-update rows (`type = 'system'`) at or before `throughSeq`,
+     * oldest first. Only these rows are read, so a long session pays for its few
+     * instruction rows rather than for its whole history.
+     */
+    instructionRowsThrough(sessionID: string, throughSeq: number): StoreRow[] {
+        return trackDecodeOperation("instructionRowsThrough", () => {
+            if (!Number.isSafeInteger(throughSeq)) throw new Error("Invalid seq upper bound");
             return (
                 this.prepare(
                     `SELECT id, session_id, type, seq, time_created, data FROM session_message
-                         WHERE session_id = ? AND type IN (${rawTypes}) AND seq <= ?
-                         ORDER BY seq DESC LIMIT ?`,
-                ).all(sessionID, ...RAW_MESSAGE_TYPES, throughSeq, limit) as RawRow[]
+                         WHERE session_id = ? AND type = 'system' AND seq <= ?
+                         ORDER BY seq ASC`,
+                ).all(sessionID, throughSeq) as RawRow[]
             ).map(decode);
         });
+    }
+
+    checkpointInstructionEstimate(sessionID: string) {
+        return readCheckpointInstructionEstimate(this.db, sessionID);
     }
 
     sequenceForId(sessionID: string, id: string | null | undefined): number | undefined {
@@ -862,6 +1453,20 @@ export class V2StoreReader {
             "SELECT seq FROM session_message WHERE session_id = ? AND id = ? LIMIT 1",
         ).get(sessionID, id) as { seq?: number } | undefined;
         return typeof row?.seq === "number" ? row.seq : undefined;
+    }
+
+    sequencesForIds(sessionID: string, ids: readonly string[]): Map<string, number> {
+        const sequences = new Map<string, number>();
+        for (let offset = 0; offset < ids.length; offset += 500) {
+            const batch = ids.slice(offset, offset + 500);
+            const rows = this.prepare(`SELECT id, seq FROM session_message
+                WHERE +session_id = ? AND id IN (${batch.map(() => "?").join(",")})`).all(
+                sessionID,
+                ...batch,
+            ) as { id: string; seq: number }[];
+            for (const row of rows) sequences.set(row.id, row.seq);
+        }
+        return sequences;
     }
 
     /** Native synthetics are user-shaped on the wire; their store kind is unambiguous. */
@@ -911,6 +1516,73 @@ export class V2StoreReader {
         }
     }
 
+    /** Read the cutoff and suffix with one retained row to prove the view after commit. */
+    revertSuffix(sessionID: string, cutoff: string, limit: number): V2RevertSuffix | undefined {
+        const rows = this.prepare(
+            `WITH target AS (SELECT seq FROM session_message WHERE session_id = ? AND id = ?),
+                  preceding AS (SELECT MAX(seq) AS seq FROM session_message
+                                 WHERE session_id = ? AND seq < (SELECT seq FROM target))
+             SELECT id, seq FROM session_message
+             WHERE session_id = ? AND seq >= (SELECT seq FROM preceding)
+             ORDER BY seq ASC LIMIT ?`,
+        ).all(sessionID, cutoff, sessionID, sessionID, limit + 2) as Array<{
+            id: string;
+            seq: number;
+        }>;
+        const [predecessor, boundary] = rows;
+        if (!predecessor || boundary?.id !== cutoff || rows.length > limit + 1) return undefined;
+        return { predecessor, messageIDs: rows.slice(1).map(({ id }) => id) };
+    }
+
+    /**
+     * The `seq` of the last row before `cutoff`: null when `cutoff` is the
+     * session's first row, undefined when the session has no such row.
+     */
+    sequenceBefore(sessionID: string, cutoff: string): number | null | undefined {
+        const row = this.prepare(
+            `WITH target AS (SELECT seq FROM session_message WHERE session_id = ? AND id = ?)
+             SELECT (SELECT seq FROM target) AS target,
+                    (SELECT MAX(seq) FROM session_message
+                      WHERE session_id = ? AND seq < (SELECT seq FROM target)) AS before`,
+        ).get(sessionID, cutoff, sessionID) as
+            | { target: number | null; before: number | null }
+            | undefined;
+        if (typeof row?.target !== "number") return undefined;
+        return typeof row.before === "number" ? row.before : null;
+    }
+
+    /** The highest row `seq` below `seq` in the session, or null when there is none. */
+    highestSequenceBelow(sessionID: string, seq: number): number | null {
+        const row = this.prepare(
+            "SELECT MAX(seq) AS seq FROM session_message WHERE session_id = ? AND seq < ?",
+        ).get(sessionID, seq) as { seq: number | null } | undefined;
+        return typeof row?.seq === "number" ? row.seq : null;
+    }
+
+    /** Check the retained row and missing suffix in one SQLite read snapshot. */
+    removedRevertMessages(sessionID: string, suffix: V2RevertSuffix): Set<string> | undefined {
+        const { predecessor, messageIDs } = suffix;
+        const result = this.prepare(
+            `SELECT CASE WHEN EXISTS (SELECT 1 FROM session_v2 WHERE id = ?)
+                          AND EXISTS (SELECT 1 FROM session_message
+                                      WHERE session_id = ? AND id = ? AND seq = ?)
+                         THEN (SELECT json_group_array(value) FROM json_each(?) AS staged
+                               WHERE NOT EXISTS (SELECT 1 FROM session_message AS retained
+                                                 WHERE retained.session_id = ? AND retained.id = staged.value))
+                    END AS missing`,
+        ).get(
+            sessionID,
+            sessionID,
+            predecessor.id,
+            predecessor.seq,
+            JSON.stringify(messageIDs),
+            sessionID,
+        ) as { missing: string | null };
+        return result.missing === null
+            ? undefined
+            : new Set(JSON.parse(result.missing) as string[]);
+    }
+
     /** Whether the host still has a session row for this id. */
     sessionExists(sessionID: string): boolean {
         return this.prepare("SELECT 1 FROM session_v2 WHERE id = ?").get(sessionID) != null;
@@ -920,11 +1592,64 @@ export class V2StoreReader {
      * Identity columns of every row of a session up to and including `throughSeq`,
      * in seq order, without decoding any message body.
      */
-    rowStampsThrough(sessionID: string, throughSeq: number): V2RowStamp[] {
+    rowStampsThrough(sessionID: string, throughSeq: number, after?: number): V2RowStamp[] {
+        if (after !== undefined)
+            return this.prepare(
+                `SELECT id, type, seq, time_created FROM session_message
+                     WHERE session_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC`,
+            ).all(sessionID, after, throughSeq) as V2RowStamp[];
         return this.prepare(
             `SELECT id, type, seq, time_created FROM session_message
                  WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`,
         ).all(sessionID, throughSeq) as V2RowStamp[];
+    }
+
+    /** Exact body equality for candidate fork pairs, without decoding or returning the bodies. */
+    matchingForkBodies(parentID: string, forkID: string, throughSeq: number): Map<string, string> {
+        // Assistant content may be in a separate host table. Compare both ways:
+        // a missing, changed or extra part makes this pair unfit for inheritance.
+        const matchParts = this.hasPartTable()
+            ? `
+               AND NOT EXISTS (
+                   SELECT ordinal, type, call_id, data FROM session_part WHERE message_id = p.id
+                   EXCEPT SELECT ordinal, type, call_id, data FROM session_part WHERE message_id = f.id
+               ) AND NOT EXISTS (
+                   SELECT ordinal, type, call_id, data FROM session_part WHERE message_id = f.id
+                   EXCEPT SELECT ordinal, type, call_id, data FROM session_part WHERE message_id = p.id
+               )`
+            : "";
+        const rows = this.prepare(
+            `SELECT p.id AS parentId, f.id AS forkId FROM session_message p JOIN session_message f ON f.seq = p.seq
+             WHERE p.session_id = ? AND f.session_id = ? AND p.seq <= ?
+               AND p.type = f.type AND p.time_created = f.time_created AND p.data = f.data${matchParts}`,
+        ).all(parentID, forkID, throughSeq) as { parentId: string; forkId: string }[];
+        return new Map(rows.map(({ parentId, forkId }) => [parentId, forkId]));
+    }
+
+    /** Step through counted rows without reading past the consumer's decision. */
+    *iterateRawMessageRange(sessionID: string, from: number, to: number): Iterable<StoreRow> {
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from)
+            return;
+        // OpenCode 2.0.22 and 2.1.0 report SQLite API misuse when
+        // a consumer stops early and closes a native statement iterator.
+        let anchor: RawMessageOrdinalAnchor | undefined;
+        for (let after = from - 1; after < to; after += 1) {
+            const [row] = this.messagePage(sessionID, after, 1, to, anchor);
+            if (!row) return;
+            anchor = { id: row.id, timeCreated: row.time_created ?? 0 };
+            yield row;
+        }
+    }
+
+    /** Identify suffix replacement without reading any message bodies. */
+    messageCountAndNewestId(sessionID: string): [number, string | null] {
+        const row = this.prepare(`SELECT COUNT(*) AS count, (
+                SELECT id FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT 1
+            ) AS newestId FROM session_message WHERE session_id = ?`).get(sessionID, sessionID) as {
+            count: number;
+            newestId: string | null;
+        };
+        return [row.count, row.newestId];
     }
 
     latestSequenceForIds(sessionID: string, ids: readonly string[]): number {
@@ -993,7 +1718,7 @@ export class V2StoreReader {
                 this.prepare(`SELECT id, session_id, type, seq, time_created, data FROM session_message
                     WHERE session_id = ? AND type = 'assistant' AND seq > ?
                     ORDER BY seq ASC`).all(sessionID, afterSeq) as RawRow[];
-            return rows.map((row) => decode(row) as StoreRow<"assistant">);
+            return this.withParts(rows.map(decode)) as StoreRow<"assistant">[];
         });
     }
 
@@ -1003,7 +1728,7 @@ export class V2StoreReader {
                 this.prepare(`SELECT id, session_id, type, seq, time_created, data FROM session_message
                     WHERE session_id = ? AND type = 'assistant'
                     ORDER BY seq DESC LIMIT 1`).get(sessionID) as RawRow | undefined;
-            return row ? (decode(row) as StoreRow<"assistant">) : undefined;
+            return row ? (this.withParts([decode(row)])[0] as StoreRow<"assistant">) : undefined;
         });
     }
 

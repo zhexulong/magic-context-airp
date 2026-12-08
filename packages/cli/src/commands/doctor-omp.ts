@@ -7,7 +7,10 @@ import {
     getDreamerTickFailure,
 } from "@magic-context/core/features/magic-context/dreamer/tick-failure";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
-import { getMagicContextStorageResolution } from "@magic-context/core/shared/data-path";
+import {
+    getMagicContextStorageResolution,
+    isMagicContextStorageOutsideEngram,
+} from "@magic-context/core/shared/data-path";
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import { parse as parseJsonc, stringify as stringifyJsonc } from "comment-json";
 import { OmpAdapter } from "../adapters/omp";
@@ -23,7 +26,9 @@ import {
     type GhCommandResult,
     submitGithubIssue,
 } from "../lib/github-issue";
-import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lines";
+import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
+import { capBodyToGithubLimit, getLogSessionIds, prepareIssueReport } from "../lib/issue-body";
+import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import {
     detectOmpBinary,
     getOmpSetting,
@@ -33,6 +38,7 @@ import {
     type OmpBinaryInfo,
     runOmpCommand,
 } from "../lib/omp-helpers";
+import { checkOmpHideSecrets, collectHideSecretsSources } from "../lib/omp-hide-secrets";
 import {
     getOmpAgentDir,
     getOmpConfigPath,
@@ -42,14 +48,31 @@ import {
     getOmpSessionsRoot,
     getOmpUserConfigPath,
 } from "../lib/paths";
+import { findPiTokenizerIssues } from "../lib/pi-tokenizer-doctor";
 import { type PromptIO, promptIO } from "../lib/prompts";
-import { sanitizeDiagnosticText } from "../lib/redaction";
+import { compareSemverPrecedence } from "./doctor-opencode2-cache";
 
 const MIN_OMP_VERSION = "17.1.7";
+const MIN_OMP_CODEX_WEBSOCKET_VERSION = "18.4.4";
+/**
+ * First Oh My Pi release whose extension context carries the agent identity
+ * (`ctx.agent`), which Magic Context reads to tell spawned task agents from a
+ * person's session. The host's changelog for 18.3.2 lists the addition of
+ * `ctx.agent`; 18.3.1 and older do not have the field.
+ */
+const MIN_OMP_EXTENSION_AGENT_IDENTITY_VERSION = "18.3.2";
+const OMP_PLUGIN_UPGRADE = `Run \`omp plugin install ${OMP_PLUGIN_PACKAGE}@latest\`, then restart running Oh My Pi sessions.`;
 type Status = "pass" | "warn" | "fail" | "info";
+interface PluginVersions {
+    installedVersion: string;
+    cliVersion: string;
+}
 interface CheckResult {
     status: Status;
     message: string;
+    /** Fixed text with no paths or values, used verbatim by the issue report. */
+    issueMessage?: string;
+    outdatedPlugin?: PluginVersions;
 }
 interface RepairPlan {
     installPlugin: boolean;
@@ -60,6 +83,9 @@ interface RepairPlan {
 interface HealthReport {
     results: CheckResult[];
     repairPlan: RepairPlan;
+    pluginVersion: string | null;
+    ompVersion: string | null;
+    logFiles: ReturnType<DoctorDeps["inspectMagicContextLogs"]>;
     pass: number;
     warn: number;
     fail: number;
@@ -80,6 +106,7 @@ interface DoctorDeps {
 
 export interface RunOmpDoctorOptions {
     force?: boolean;
+    fix?: boolean;
     issue?: boolean;
     /** With `issue`, write the report here without prompting (relative to `cwd`). */
     report?: string;
@@ -115,6 +142,15 @@ function isOlderThan(value: string | null, minimum: string): boolean {
         if (left[index] !== right[index]) return left[index] < right[index];
     }
     return false;
+}
+
+export function isInstalledPluginOutdated(installedVersion: string, cliVersion: string): boolean {
+    const comparison = compareSemverPrecedence(installedVersion, cliVersion);
+    return comparison !== null && comparison < 0;
+}
+
+function outdatedPluginMessage({ installedVersion, cliVersion }: PluginVersions): string {
+    return `${OMP_PLUGIN_PACKAGE} ${installedVersion} is older than Magic Context CLI ${cliVersion}. ${OMP_PLUGIN_UPGRADE}`;
 }
 
 function add(results: CheckResult[], status: Status, message: string): void {
@@ -174,6 +210,8 @@ async function runHealthChecks(options: {
     quiet?: boolean;
 }): Promise<HealthReport> {
     const results: CheckResult[] = [];
+    let pluginVersion: string | null = null;
+    let ompVersion: string | null = null;
     const repairPlan: RepairPlan = {
         installPlugin: false,
         disableCompaction: false,
@@ -185,11 +223,33 @@ async function runHealthChecks(options: {
         add(results, "fail", "OMP binary not found on PATH or in standard user bin directories");
     } else {
         const version = options.deps.getOmpVersion(omp.path);
+        ompVersion = version;
+        if (
+            !isOlderThan(version, MIN_OMP_VERSION) &&
+            isOlderThan(version, MIN_OMP_CODEX_WEBSOCKET_VERSION)
+        ) {
+            add(
+                results,
+                "warn",
+                `Oh My Pi ${version}: Magic Context refuses ChatGPT (Codex) WebSocket follow-ups on this version. Run \`omp update\` or turn off WebSockets with \`omp config set providers.openaiWebsockets off\`.`,
+            );
+        }
+        if (
+            !isOlderThan(version, MIN_OMP_VERSION) &&
+            isOlderThan(version, MIN_OMP_EXTENSION_AGENT_IDENTITY_VERSION)
+        ) {
+            add(
+                results,
+                "warn",
+                `Oh My Pi ${version}: this version does not tell extensions which sessions are spawned task agents, so Magic Context manages every spawned agent as a full session, with its own history summaries and memory. Run \`omp update\` to get ${MIN_OMP_EXTENSION_AGENT_IDENTITY_VERSION} or newer.`,
+            );
+        }
         const plugins = options.deps.listOmpPlugins(omp.path);
         if (!plugins) {
             add(results, "fail", "`omp plugin list --json` failed or returned invalid JSON");
         } else {
             const plugin = plugins.find((entry) => entry.name === OMP_PLUGIN_PACKAGE);
+            pluginVersion = plugin?.version ?? null;
             if (!plugin) {
                 add(
                     results,
@@ -212,7 +272,17 @@ async function runHealthChecks(options: {
                     add(results, "fail", `${OMP_PLUGIN_PACKAGE} is installed but disabled in OMP`);
                     repairPlan.installPlugin = true;
                 } else {
-                    add(results, "pass", `${OMP_PLUGIN_PACKAGE} ${plugin.version} is enabled`);
+                    const cliVersion = selfVersion();
+                    if (isInstalledPluginOutdated(plugin.version, cliVersion)) {
+                        const outdatedPlugin = { installedVersion: plugin.version, cliVersion };
+                        results.push({
+                            status: "warn",
+                            message: outdatedPluginMessage(outdatedPlugin),
+                            outdatedPlugin,
+                        });
+                    } else {
+                        add(results, "pass", `${OMP_PLUGIN_PACKAGE} ${plugin.version} is enabled`);
+                    }
                     const manifest = pluginDeclaresOmp(plugin.path);
                     if (manifest === true)
                         add(results, "pass", "Plugin exposes an OMP/Pi extension manifest");
@@ -220,6 +290,15 @@ async function runHealthChecks(options: {
                         add(results, "fail", "Installed plugin has no OMP/Pi extension manifest");
                     else add(results, "warn", "Could not inspect the installed plugin manifest");
                 }
+
+                if (plugin.path)
+                    results.push(
+                        ...findPiTokenizerIssues([plugin.path], {
+                            cwd: options.cwd,
+                            executablePath: omp.path,
+                            harness: "omp",
+                        }),
+                    );
 
                 const compaction = options.deps.getOmpSetting(omp.path, "compaction.enabled");
                 if (compaction === false) add(results, "pass", "OMP native compaction is disabled");
@@ -243,6 +322,9 @@ async function runHealthChecks(options: {
                     );
                     repairPlan.disableMemory = true;
                 } else add(results, "fail", "Could not read OMP memory.backend");
+
+                for (const check of checkOmpHideSecrets(collectHideSecretsSources(options.cwd)))
+                    results.push(check);
 
                 const nonGlobalSources = getOmpNonGlobalConfigSources(options.cwd);
                 if (
@@ -297,6 +379,13 @@ async function runHealthChecks(options: {
 
     const storage = getMagicContextStorageResolution();
     const dbPath = join(storage.path, "context.db");
+    if (isMagicContextStorageOutsideEngram(storage.path)) {
+        add(
+            results,
+            "warn",
+            `Magic Context storage is at ${storage.path}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
+        );
+    }
     add(results, "info", `Shared storage: ${storage.path} (source: ${storage.source})`);
     if (!existsSync(dbPath)) add(results, "info", `Shared context DB will be created at ${dbPath}`);
     else {
@@ -337,6 +426,13 @@ async function runHealthChecks(options: {
         add(results, "info", `OMP non-global config: ${source}`);
     }
     const logFiles = options.deps.inspectMagicContextLogs("omp");
+    if (omp && pluginVersion !== null) {
+        for (const result of checkHostSqliteRuntimes([
+            { harness: "omp", binaryPath: omp.path, files: logFiles },
+        ])) {
+            add(results, result.status, result.message);
+        }
+    }
     const existingLogFiles = logFiles.filter((file) => file.exists);
     if (existingLogFiles.length === 0) {
         add(
@@ -354,6 +450,9 @@ async function runHealthChecks(options: {
     return {
         results,
         repairPlan,
+        pluginVersion,
+        ompVersion,
+        logFiles,
         pass: results.filter((result) => result.status === "pass").length,
         warn: results.filter((result) => result.status === "warn").length,
         fail: results.filter((result) => result.status === "fail").length,
@@ -420,18 +519,69 @@ function timestamp(date: Date): string {
         .replace(/\.\d{3}Z$/, "Z");
 }
 
-function ompIssueBody(description: string, report: HealthReport): string {
+function ompIssueBody(
+    description: string,
+    report: HealthReport,
+    logLines: string[],
+    sessionFilter: string | null,
+    cwd: string,
+): string {
+    const LOG_TAIL_LINES = 400;
+    const { privacy, recentLog, recentErrorLines } = prepareIssueReport(
+        report,
+        logLines,
+        sessionFilter,
+        [cwd],
+    );
+
     return [
         "## Description",
-        sanitizeDiagnosticText(description),
+        privacy.userText(description),
+        "",
+        privacy.notice,
+        "",
+        "## Environment",
+        `- Magic Context plugin: ${report.pluginVersion ? `v${privacy.report(report.pluginVersion, "pluginVersion")}` : "not installed"}`,
+        `- Oh My Pi: ${report.ompVersion ? privacy.report(report.ompVersion, "ompVersion") : "not detected"}`,
+        `- OS: ${process.platform} ${process.arch}`,
+        `- Runtime: Node.js ${process.version}`,
         "",
         "## OMP diagnostics",
-        `- Magic Context CLI: ${selfVersion()}`,
-        ...report.results.map(
-            (result) =>
-                `- ${result.status.toUpperCase()}: ${sanitizeDiagnosticText(result.message)}`,
-        ),
+        `- Magic Context CLI: v${selfVersion()}`,
+        ...report.results.map((result) => {
+            const message = result.outdatedPlugin
+                ? outdatedPluginMessage(privacy.report(result.outdatedPlugin))
+                : (result.issueMessage ?? privacy.healthMessage(result.message));
+            return `- ${result.status.toUpperCase()}: ${message}`;
+        }),
+        "",
+        "## Recent errors (last 20, sanitized)",
+        recentErrorLines.length === 0
+            ? "_No error-shaped log lines found in recent history._"
+            : ["```", recentErrorLines.join("\n"), "```"].join("\n"),
+        "",
+        `## Log (last ${LOG_TAIL_LINES} lines, sanitized)`,
+        "```",
+        recentLog || "<no log output>",
+        "```",
     ].join("\n");
+}
+
+function writeOmpIssueReport(
+    path: string,
+    fullBodyMarkdown: string,
+): {
+    path: string;
+    bodyMarkdown: string;
+    fullPath?: string;
+    truncated: boolean;
+} {
+    const bodyMarkdown = capBodyToGithubLimit(fullBodyMarkdown);
+    const truncated = bodyMarkdown !== fullBodyMarkdown;
+    writeFileAtomic(path, `${bodyMarkdown}\n`);
+    const fullPath = truncated ? `${path}.full.md` : undefined;
+    if (fullPath) writeFileAtomic(fullPath, `${fullBodyMarkdown}\n`);
+    return { path, bodyMarkdown, ...(fullPath ? { fullPath } : {}), truncated };
 }
 
 function runGhCommandWithDeps(deps: DoctorDeps, args: string[]): GhCommandResult {
@@ -477,11 +627,21 @@ async function runIssueFlow(options: {
         const path = isAbsolute(options.reportPath)
             ? options.reportPath
             : join(options.cwd, options.reportPath);
-        writeFileAtomic(
+        const bundle = writeOmpIssueReport(
             path,
-            `${ompIssueBody("Generated non-interactively by `doctor --issue --report`.", report)}\n`,
+            ompIssueBody(
+                "Generated non-interactively by `doctor --issue --report`.",
+                report,
+                readLogLines(report.logFiles),
+                null,
+                options.cwd,
+            ),
         );
-        options.prompts.log.success(`Sanitized report written to ${path}`);
+        options.prompts.log.success(
+            bundle.fullPath
+                ? `Sanitized report written to ${bundle.path}; full report at ${bundle.fullPath}`
+                : `Sanitized report written to ${bundle.path}`,
+        );
         return 0;
     }
 
@@ -494,21 +654,47 @@ async function runIssueFlow(options: {
         validate: (value) => (value.trim() ? undefined : "Description is required"),
     });
     const report = await runHealthChecks({ ...options, quiet: true });
+    const logLines = readLogLines(report.logFiles);
+    const sessionIds = getLogSessionIds(logLines);
+    let sessionFilter: string | null = null;
+    if (sessionIds.length > 1) {
+        const choice = await options.prompts.selectOne(
+            "Which OMP session is this issue about? (filters log lines from other sessions)",
+            [
+                ...sessionIds.map((sessionId, index) => ({
+                    label: `${sessionId}${index === 0 ? " (most recent)" : ""}`,
+                    value: sessionId,
+                })),
+                { label: "All sessions (no filtering)", value: "__all__" },
+            ],
+        );
+        sessionFilter = choice === "__all__" ? null : choice;
+    }
+
     const path = join(options.cwd, `magic-context-omp-issue-${timestamp(options.deps.now())}.md`);
-    writeFileAtomic(path, `${ompIssueBody(description, report)}\n`);
-    options.prompts.log.success(`Sanitized report written to ${path}`);
+    const bundle = writeOmpIssueReport(
+        path,
+        ompIssueBody(description, report, logLines, sessionFilter, options.cwd),
+    );
+    options.prompts.log.success(
+        bundle.fullPath
+            ? `Sanitized report written to ${bundle.path}; full report at ${bundle.fullPath}`
+            : `Sanitized report written to ${bundle.path}`,
+    );
     if (await options.prompts.confirm("Submit this issue on GitHub now?", false)) {
-        const result = submitGithubIssue(`[omp] ${title}`, path, (args) =>
+        const result = submitGithubIssue(`[omp] ${title}`, bundle.path, (args) =>
             runGhCommandWithDeps(options.deps, args),
         );
         if (result.ok) {
             options.prompts.log.success(result.output);
         } else {
-            options.prompts.log.warn(formatGithubIssueFallback(result, path));
+            options.prompts.log.warn(
+                formatGithubIssueFallback(result, bundle.fullPath ?? bundle.path),
+            );
         }
     }
     options.prompts.log.info(
-        `Open https://github.com/cortexkit/magic-context/issues/new and drag ${path} into the issue`,
+        `Open https://github.com/cortexkit/magic-context/issues/new and drag ${bundle.fullPath ?? bundle.path} into the issue`,
     );
     return 0;
 }
@@ -528,6 +714,15 @@ export async function runDoctor(options: RunOmpDoctorOptions = {}): Promise<numb
     prompts.intro("Magic Context for Oh My Pi (OMP) Doctor");
     const first = await runHealthChecks({ cwd, prompts, deps });
     prompts.log.message(`Summary: PASS ${first.pass} / WARN ${first.warn} / FAIL ${first.fail}`);
+    if (options.fix || options.force) {
+        // Changed extension modules need a restart: https://omp.sh/docs/plugins#reload-an-active-session
+        prompts.log.info(
+            `Doctor does not upgrade the installed Oh My Pi plugin. ${OMP_PLUGIN_UPGRADE}`,
+        );
+    }
+    if (options.fix && !options.force) {
+        prompts.log.info("Oh My Pi config repairs need --force.");
+    }
     if (!options.force) return first.fail === 0 ? 0 : 1;
     if (first.fail === 0 && !first.repairPlan.writeUserConfig) return 0;
     if (migrationRefused && first.repairPlan.writeUserConfig) {

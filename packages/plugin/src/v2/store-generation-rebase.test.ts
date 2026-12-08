@@ -2,9 +2,11 @@ import { beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
 import {
+    appendCompartments,
     getCompartments,
     getLastCompartmentEndMessage,
 } from "../features/magic-context/compartment-storage";
+import { readHistoryGapMark } from "../features/magic-context/history-gap-recovery";
 import {
     ensureMessagesIndexed,
     getLastIndexedOrdinal,
@@ -20,7 +22,7 @@ import {
     readCoordinateRebaseNotice,
     rebaseSessionCoordinates,
 } from "../features/magic-context/store-generation-rebase";
-import { v2NonNarrativeStoredGapRanges } from "../hooks/magic-context/compartment-runner-incremental";
+import { nonNarrativeStoredGapRanges } from "../hooks/magic-context/compartment-runner-incremental";
 import { validateStoredCompartments } from "../hooks/magic-context/compartment-runner-validation";
 import {
     clearCtxReduceAvailability,
@@ -46,9 +48,8 @@ import type { StoreRow } from "./store-reader";
  * The rows below are exactly what `@opencode/cli@2.0.5` wrote into
  * `session_message` when it converted a synthetic 1.x store in a throwaway root;
  * the "before" ordinals are what MC's 1.x reader produced from the same store
- * before conversion. Full transcript, coordinate inventory and the rebase design:
- * `.cortexkit/alfonso/reviews/issue-492-migration.md` and
- * `.cortexkit/alfonso/reviews/issue-492-f1-rebase.md`.
+ * before conversion. Rebase must recover endpoints by message identity rather
+ * than reusing ordinals from the old projection.
  *
  * Every case below drives the real rebase against a real Magic Context database:
  * the saved state is written the way the product writes it, the projection is
@@ -225,6 +226,108 @@ function ensureSession(sessionId: string, harness = "opencode"): void {
     );
 }
 
+test("issue 774: a delta-four rebase shifts summary labels with the coordinates", () => {
+    ensureSession("ses_labels");
+    insertCompartment("ses_labels", {
+        sequence: 1,
+        start: 1,
+        end: 3,
+        startMessageId: id(5),
+        endMessageId: id(7),
+    });
+    const text =
+        "[1] U: review; [2-3] A: done. Keep 128.68 s, [01], [0], [-1], [1.2], [1 - 2], [3-2], [[1]], item[1], [1](url), [1][ref], [1-1].";
+    db.prepare(
+        "UPDATE compartments SET title = ?, content = ?, p1 = ?, p2 = ?, p3 = ?, p4 = ? WHERE session_id = ?",
+    ).run("Work [1-3]", text, text, "[2]", "[3]", null, "ses_labels");
+    db.prepare("UPDATE session_meta SET coordinate_generation = 'v1' WHERE session_id = ?").run(
+        "ses_labels",
+    );
+    db.exec(`INSERT INTO recomp_compartments
+        (session_id, sequence, start_message, end_message, start_message_id, end_message_id,
+         title, content, p1, p2, p3, p4, pass_number, created_at)
+        SELECT session_id, sequence, start_message, end_message, start_message_id, end_message_id,
+               title, content, p1, p2, p3, p4, 1, 1000 FROM compartments WHERE session_id = 'ses_labels'`);
+    const outcome = runRebase("ses_labels", "v2", numberedProjection(10));
+    expect(outcome.status).toBe("rebased");
+    const moved = compartmentOf("ses_labels", 1);
+    expect([moved.startMessage, moved.endMessage]).toEqual([5, 7]);
+    const expected =
+        "[5] U: review; [6-7] A: done. Keep 128.68 s, [01], [0], [-1], [1.2], [1 - 2], [3-2], [[1]], item[1], [1](url), [1][ref], [1-1].";
+    expect(moved).toMatchObject({
+        title: "Work [5-7]",
+        content: expected,
+        p1: expected,
+        p2: "[6]",
+        p3: "[7]",
+        p4: null,
+    });
+    expect(
+        db
+            .prepare(
+                "SELECT start_message, end_message, content, p1, p2, p3, p4 FROM recomp_compartments WHERE session_id = ?",
+            )
+            .get("ses_labels"),
+    ).toEqual({
+        start_message: 5,
+        end_message: 7,
+        content: expected,
+        p1: expected,
+        p2: "[6]",
+        p3: "[7]",
+        p4: null,
+    });
+    runRebase("ses_labels", "v2", numberedProjection(10));
+    expect(compartmentOf("ses_labels", 1).content).toBe(expected);
+    runRebase(
+        "ses_labels",
+        "v1",
+        numberedProjection(10)
+            .map((message) => ({ ...message, ordinal: message.ordinal - 4 }))
+            .filter((message) => message.ordinal > 0),
+    );
+    expect(compartmentOf("ses_labels", 1)).toMatchObject({
+        startMessage: 1,
+        endMessage: 3,
+        content: text,
+    });
+});
+
+test("issue 774: non-uniform rebases map endpoint labels by identity without guessing interior labels", () => {
+    ensureSession("ses_nonuniform");
+    insertCompartment("ses_nonuniform", {
+        sequence: 1,
+        start: 1,
+        end: 4,
+        startMessageId: id(1),
+        endMessageId: id(5),
+    });
+    db.prepare("UPDATE compartments SET content = '[1] [2] [4] [1-4]' WHERE session_id = ?").run(
+        "ses_nonuniform",
+    );
+    db.prepare("UPDATE session_meta SET coordinate_generation = 'v1' WHERE session_id = ?").run(
+        "ses_nonuniform",
+    );
+    runRebase("ses_nonuniform", "v2", numberedProjection(10));
+    expect(compartmentOf("ses_nonuniform", 1).content).toBe("[1] [2] [5] [1-5]");
+});
+
+test("issue 774: rebasing leaves summary text without labels or hashes unchanged", () => {
+    ensureSession("ses_plain");
+    insertCompartment("ses_plain", {
+        sequence: 1,
+        start: 1,
+        end: 3,
+        startMessageId: id(5),
+        endMessageId: id(7),
+    });
+    db.prepare("UPDATE session_meta SET coordinate_generation = 'v1' WHERE session_id = ?").run(
+        "ses_plain",
+    );
+    runRebase("ses_plain", "v2", numberedProjection(10));
+    expect(compartmentOf("ses_plain", 1).content).toBe("summary text");
+});
+
 /** A persisted replay slot whose prefix embeds the session's current ranges. */
 function seedLkgSlot(sessionId: string): void {
     expect(
@@ -349,7 +452,7 @@ test("v2 notice compatibility tolerates an older synthetic-only stored gap", () 
         { readMessages: () => messages, getMessageCount: () => messages.length },
         () => {
             const compartments = getCompartments(db, "ses_a");
-            const safeRanges = v2NonNarrativeStoredGapRanges(db, "ses_a", compartments);
+            const safeRanges = nonNarrativeStoredGapRanges(db, "ses_a", compartments);
             expect(safeRanges).toEqual([{ start: 4, end: 4 }]);
             return validateStoredCompartments(compartments, safeRanges);
         },
@@ -455,7 +558,80 @@ test("a saved compartment end excludes messages that were outside it before conv
     );
     // The boundary every range-recovery clamp reads follows the rebased row.
     expect(getLastCompartmentEndMessage(db, "ses_b")).toBe(4);
+    expect(compartment.endMessageId).toBe("msg_b_006_a2");
+    expect(selectRange(projection, compartment.startMessage, compartment.endMessage)).toContain(
+        "msg_b_006_a2",
+    );
+    expect(
+        db
+            .prepare(
+                "SELECT 1 FROM session_meta WHERE session_id = 'ses_b' AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+            )
+            .get() == null,
+    ).toBe(true);
 });
+
+for (const example of [
+    {
+        direction: "up",
+        session: "ses_a",
+        oldEnd: 4,
+        newEnd: 5,
+        first: "msg_a_001_u1",
+        last: "msg_a_004_a2",
+        rows: syntheticSplit,
+    },
+    {
+        direction: "down",
+        session: "ses_b",
+        oldEnd: 5,
+        newEnd: 4,
+        first: "msg_b_001_u1",
+        last: "msg_b_006_a2",
+        rows: compactionPair,
+    },
+] as const) {
+    test(`a pending history gap follows a coverage boundary shifting ${example.direction}`, () => {
+        ensureSession(example.session);
+        insertCompartment(example.session, {
+            sequence: 1,
+            start: 1,
+            end: example.oldEnd,
+            startMessageId: example.first,
+            endMessageId: example.last,
+        });
+        const pending = {
+            id: "pending-gap",
+            endOrdinal: example.oldEnd,
+            checkedAt: 42,
+            inspectedCount: 16,
+            admittedRuns: 1,
+            failureCountAtAdmission: 4,
+        };
+        db.prepare(
+            "UPDATE session_meta SET coordinate_generation = 'v1', deferred_execute_state = ? WHERE session_id = ?",
+        ).run(JSON.stringify({ historyGapRecovery: pending, unrelated: "keep" }), example.session);
+        expect(runRebase(example.session, "v2", v2Projection(example.rows)).status).toBe("rebased");
+        expect(compartmentOf(example.session, 1).endMessageId).toBe(example.last);
+        expect(getLastCompartmentEndMessage(db, example.session)).toBe(example.newEnd);
+        expect(readHistoryGapMark(db, example.session)).toEqual({
+            ...pending,
+            endOrdinal: example.newEnd,
+        });
+        if (example.direction === "down") {
+            appendCompartments(db, example.session, [
+                {
+                    sequence: 2,
+                    startMessage: 5,
+                    endMessage: 5,
+                    title: "Recovered",
+                    content: "Recovered",
+                },
+            ]);
+            expect(readHistoryGapMark(db, example.session)).toBeNull();
+        }
+    });
+}
 
 test("a queued reduction whose target merged is discarded and reported, never widened", () => {
     ensureSession("ses_c");
@@ -663,6 +839,13 @@ test("an endpoint no neighbour determines is marked unresolved, never guessed", 
     expect(dead.endMessage).toBe(3);
     expect(dead.content).toBe("summary text");
     expect(getLastCompartmentEndMessage(db, "ses_b")).toBe(-1);
+    expect(
+        db
+            .prepare(
+                "SELECT 1 FROM session_meta WHERE session_id = 'ses_b' AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+            )
+            .get(),
+    ).toBeNull();
 });
 
 test("an endpoint that comes back on the way home returns its compartment to ok", () => {

@@ -78,6 +78,40 @@ fn review_reasoning_budget_reported_count_survives_an_empty_summary() {
 }
 
 #[test]
+fn reasoning_budget_reads_native_message_ids_once() {
+    let steps = 64;
+    let mut request = opencode_openai_removal_request(steps, "openai", "gpt-6.1-sol");
+    request.keep_reasoning_tokens_effective = Some((steps as u64 - 1) * 100 + 50);
+    let native = request.native_messages.as_mut().unwrap();
+    let mut duplicate = native[1].clone();
+    duplicate["info"]["tokens"]["reasoning"] = json!(1);
+    // The host's native messages need not be in the same order as the request's
+    // messages. The first matching ID
+    // must win: a lower count from the duplicate would keep all 64 steps.
+    native.reverse();
+    native.push(duplicate);
+    let native_count = native.len();
+    let tags = (0..steps)
+        .map(|step| (format!("a{step}"), step as u64 + 1))
+        .collect();
+
+    crate::per_pass_profile::begin_pass();
+    let cutoff = reasoning_budget_cutoff(
+        &request,
+        &tags,
+        &CoreState::default(),
+        ReasoningBudgetScope::default(),
+    );
+    let spans = crate::per_pass_profile::end_pass();
+
+    assert_eq!(cutoff, 1, "the oldest step does not fit the token budget");
+    assert_eq!(
+        spans["reasoning_budget_native_id"].calls,
+        native_count as u64
+    );
+}
+
+#[test]
 fn review_reasoning_clear_never_restores_a_frozen_block_on_exemption_change() {
     let request = reasoning_clear_fixture();
     let mut core = CoreState::default();
@@ -257,6 +291,8 @@ fn processed_images_match_typescript_drop_watermark_and_frozen_replay_golden() {
                 StripSelectionScope {
                     reasoning: ReasoningBudgetScope::default(),
                     image_watermark: watermark,
+                    image_protected_cutoff: None,
+                    image_emergency: false,
                 },
                 &HashSet::new(),
             );
@@ -809,6 +845,56 @@ fn opencode_removal_stops_at_the_first_ineligible_message_on_prefix_bound_models
     )));
     assert!(!is_prefix_bound_thinking_model(Some(
         "anthropic/claude-haiku-4-5"
+    )));
+}
+
+/// Claude Fable 5.2 and Claude Mythos 5.1 and 5.2 run the same prefix check as Fable 5.1
+/// (https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2, "Editing
+/// earlier turns invalidates thinking blocks on every account"), so on every route their
+/// removal walk also stops at the first message it may not remove instead of leaving a gap.
+#[test]
+fn opencode_removal_stops_at_the_first_ineligible_message_on_fable_5_2_and_mythos() {
+    for (provider, model) in [
+        ("anthropic", "claude-fable-5-2"),
+        ("google-vertex-anthropic", "claude-fable-5-2@20261109"),
+        ("amazon-bedrock", "us.anthropic.claude-fable-5-2-v1:0"),
+        ("anthropic", "claude-mythos-5-1"),
+        ("amazon-bedrock", "us.anthropic.claude-mythos-5-1-v1:0"),
+        ("anthropic", "claude-mythos-5-2"),
+        ("google-vertex-anthropic", "claude-mythos-5-2@20261109"),
+    ] {
+        let mut request = opencode_openai_removal_request(6, provider, model);
+        // a2 keeps only its reasoning, so removing it would leave no content.
+        request.messages[3].ck.content.retain(is_reasoning_block);
+        let tags: BTreeMap<String, u64> = request
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| (message.mid.clone(), index as u64 + 1))
+            .collect();
+        assert_eq!(
+            opencode_reasoning_removal_mids(
+                &request,
+                &tags,
+                Some(6),
+                &HashSet::new(),
+                ReasoningBudgetScope::default()
+            ),
+            HashSet::from(["a0", "a1"]),
+            "{provider}/{model}"
+        );
+    }
+    assert!(is_prefix_bound_thinking_model(Some(
+        "openrouter/anthropic/claude-fable-5.2"
+    )));
+    assert!(is_prefix_bound_thinking_model(Some(
+        "openrouter/anthropic/claude-mythos-5.2"
+    )));
+    assert!(!is_prefix_bound_thinking_model(Some(
+        "anthropic/claude-fable-5-20"
+    )));
+    assert!(!is_prefix_bound_thinking_model(Some(
+        "anthropic/claude-mythos-5"
     )));
 }
 

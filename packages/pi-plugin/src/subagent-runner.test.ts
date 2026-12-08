@@ -4,10 +4,11 @@ import {
 	describe,
 	expect,
 	it,
+	jest,
 	mock,
 	spyOn,
 } from "bun:test";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -29,14 +30,20 @@ import {
 	LATEST_SUPPORTED_VERSION,
 } from "@magic-context/core/features/magic-context/storage-db";
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
+import { buildHistorianFailureNotice } from "@magic-context/core/hooks/magic-context/compartment-runner-validation";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import type { SubagentRunOptions } from "@magic-context/core/shared/subagent-runner";
+import { __temperatureTest } from "@magic-context/core/shared/subagent-temperature";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 
-import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
+import {
+	__setPiHarnessKindForTesting,
+	resolvePiHarnessKind,
+} from "./pi-harness-kind";
 import {
 	__test,
 	configurePiSubagentHostTools,
+	HIDDEN_CHILD_OUTPUT_CEILING,
 	PiSubagentRunner,
 } from "./subagent-runner";
 
@@ -69,6 +76,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	jest.useRealTimers();
 	__setPiHarnessKindForTesting(undefined);
 	__test.resetHostToolState();
 	closeDatabase();
@@ -77,16 +85,26 @@ afterEach(() => {
 
 type MockChild = ReturnType<typeof createMockChild>;
 
-function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
+function createMockChild({ stdout = true, started = true } = {}) {
 	const events = new EventEmitter();
 	const stdinStream = new PassThrough();
 	stdinStream.setEncoding("utf8");
 	const stdoutStream = stdout ? new PassThrough() : null;
 	const stderrStream = new PassThrough();
+	const reading = Promise.withResolvers<void>();
+	stdoutStream?.on("newListener", (event) => {
+		if (event === "data") reading.resolve();
+	});
 	let stdinText = "";
+	const stdinWaiters = new Map<string, () => void>();
 	const stdinEnded = new Promise<void>((resolve) => {
 		stdinStream.on("data", (chunk) => {
 			stdinText += chunk;
+			for (const [part, wake] of stdinWaiters) {
+				if (!stdinText.includes(part)) continue;
+				stdinWaiters.delete(part);
+				wake();
+			}
 		});
 		stdinStream.on("end", () => resolve());
 	});
@@ -96,7 +114,7 @@ function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
 	const killSignals: Array<NodeJS.Signals | number | undefined> = [];
 
 	const child = {
-		pid: 42,
+		pid: started ? 42 : undefined,
 		stdin: stdinStream,
 		stdout: stdoutStream,
 		stderr: stderrStream,
@@ -152,10 +170,20 @@ function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
 			stderrStream.write(text);
 		},
 		waitForStdinEnd: () => stdinEnded,
+		reading: reading.promise,
+		waitForStdinText(part: string) {
+			if (stdinText.includes(part)) return Promise.resolve();
+			return new Promise<void>((resolve) => stdinWaiters.set(part, resolve));
+		},
 		killSignals,
 	};
 
 	return child;
+}
+
+async function awaitChildSignal(signal: Promise<void>, run: Promise<unknown>) {
+	const event = await Promise.race([signal.then(() => "signal"), run]);
+	expect(event).toBe("signal");
 }
 
 function runnerWith(
@@ -208,7 +236,11 @@ function buildArgsForTest(
 ) {
 	return __test.buildArgs(options, {
 		systemPromptPath: TEST_SYSTEM_PROMPT_PATH,
-		historianCalibrationEntryPath: null,
+		ompToolConfigPath: "/tmp/omp-child-tools.yml",
+		historianCalibrationEntryPath:
+			(opts?.targetHarness ?? resolvePiHarnessKind()) === "omp"
+				? "/tmp/historian-calibration.js"
+				: null,
 		...opts,
 	});
 }
@@ -287,6 +319,29 @@ function writeOmpCliFixture(bin: string, useBinShim = false) {
 const originalTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
 
+function withHostPackageRoot<T>(root: string | undefined, fn: () => T): T {
+	const saved = process.env.PI_PACKAGE_DIR;
+	if (root === undefined) delete process.env.PI_PACKAGE_DIR;
+	else process.env.PI_PACKAGE_DIR = root;
+	try {
+		return fn();
+	} finally {
+		if (saved === undefined) delete process.env.PI_PACKAGE_DIR;
+		else process.env.PI_PACKAGE_DIR = saved;
+	}
+}
+
+function spawnError(
+	command: string,
+	code: string,
+	message = `spawn ${command} ${code}`,
+) {
+	return Object.assign(new Error(message), {
+		code,
+		syscall: `spawn ${command}`,
+	});
+}
+
 describe("subagent-runner pure helpers", () => {
 	it("extracts the last assistant text and status from mixed messages", () => {
 		const result = __test.extractFinalAssistant([
@@ -314,7 +369,11 @@ describe("subagent-runner pure helpers", () => {
 	it("returns null text when no assistant message exists", () => {
 		expect(
 			__test.extractFinalAssistant([{ role: "user", content: [] }, null]),
-		).toEqual({ text: null, stopReason: null, errorMessage: null });
+		).toEqual({
+			text: null,
+			stopReason: null,
+			errorMessage: null,
+		});
 	});
 
 	it.each([
@@ -356,6 +415,61 @@ describe("subagent-runner pure helpers", () => {
 		} finally {
 			rmSync(fixture.root, { recursive: true, force: true });
 		}
+	});
+
+	it("uses Node for a bundled Pi CLI in an Electron extension host", () => {
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		try {
+			const invocation = __test.resolvePiInvocation({
+				execPath: "/ide/code/code",
+				argv1: "/ide/code/extensionHostProcess.js",
+				resolvePackageJson: () => join(fixture.packageRoot, "package.json"),
+			});
+			expect(invocation).toEqual({
+				command: "node",
+				prefixArgs: [realpathSync(fixture.cliPath)],
+				targetHarness: "pi",
+			});
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("falls back to PATH Pi instead of launching an Electron editor", () => {
+		const invocation = __test.resolvePiInvocation({
+			execPath: "/ide/code/code",
+			argv1: "/ide/code/extensionHostProcess.js",
+			platform: "linux",
+			resolvePackageJson: () => null,
+		});
+		expect(invocation.command).toBe("pi");
+		expect(invocation.prefixArgs).toEqual([]);
+	});
+
+	it.each([
+		"pi",
+		"omp",
+	] as const)("keeps a packaged %s executable", (harness) => {
+		const invocation = __test.resolvePiInvocation({
+			execPath: `/standalone/${harness}`,
+			argv1: "/$bunfs/root/cli.js",
+			resolvePackageJson: () => null,
+		});
+		expect(invocation).toEqual({
+			command: `/standalone/${harness}`,
+			prefixArgs: [],
+			targetHarness: harness,
+		});
+	});
+
+	it("keeps a renamed Bun-compiled Pi executable with a virtual entry", () => {
+		const invocation = __test.resolvePiInvocation({
+			execPath: "/standalone/custom-agent",
+			argv1: "/$bunfs/root/cli.js",
+			resolvePackageJson: () => null,
+		});
+		expect(invocation.command).toBe("/standalone/custom-agent");
+		expect(invocation.prefixArgs).toEqual([]);
 	});
 
 	it("resolves a bin-shim symlink to the package-declared Pi CLI", () => {
@@ -582,7 +696,7 @@ describe("subagent-runner pure helpers", () => {
 			`Windows PATHEXT resolved ${expectedPath}`,
 		);
 	});
-	it("builds argv with system prompt, primary model, and prompt last", () => {
+	it("builds argv with the system prompt path and primary model, without the message", () => {
 		expect(
 			buildArgsForTest({
 				...baseOptions,
@@ -609,7 +723,6 @@ describe("subagent-runner pure helpers", () => {
 			// so Pi's own resolution handles it (correct for Anthropic).
 			// Users on providers like GitHub Copilot should set
 			// historian.thinking_level in their Pi magic-context.jsonc.
-			"summarize this session",
 		]);
 	});
 
@@ -635,12 +748,11 @@ describe("subagent-runner pure helpers", () => {
 			thinkingLevel: "high",
 		});
 
-		expect(args.slice(-5)).toEqual([
+		expect(args.slice(-4)).toEqual([
 			"--model",
 			"github-copilot/gpt-5",
 			"--thinking",
 			"high",
-			"summarize this session",
 		]);
 	});
 
@@ -699,6 +811,83 @@ describe("subagent-runner pure helpers", () => {
 			join(homedir(), ".pi/shared/provider.ts"),
 		]);
 		expect(args).toContain("--no-extensions");
+	});
+
+	it.each([
+		"pi",
+		"omp",
+	] as const)("applies host extension-source and path rules for %s child sessions", (targetHarness) => {
+		const previous = {
+			agentDir: process.env.PI_CODING_AGENT_DIR,
+			configDir: process.env.PI_CONFIG_DIR,
+			ompProfile: process.env.OMP_PROFILE,
+			piProfile: process.env.PI_PROFILE,
+		};
+		const agentDir =
+			targetHarness === "omp"
+				? "/tmp/omp-extension-entry-agent"
+				: join(homedir(), ".pi", "agent");
+		if (targetHarness === "omp") {
+			process.env.PI_CODING_AGENT_DIR = agentDir;
+			delete process.env.PI_CONFIG_DIR;
+			delete process.env.OMP_PROFILE;
+			delete process.env.PI_PROFILE;
+		}
+
+		const sourceEntries = [
+			"npm:provider-package",
+			"git:https://example.com/provider.git",
+			"github:owner/provider",
+			"http://example.com/provider.ts",
+			"https://example.com/provider.ts",
+			"ssh://git@example.com/provider.git",
+			"builtin:provider",
+		];
+		const absoluteEntry = `${tmpdir()}/absolute/../provider.ts`;
+		const entries = [
+			...sourceEntries,
+			"~/provider.ts",
+			"file:///tmp/file-url-provider.ts",
+			"./relative-provider.ts",
+			absoluteEntry,
+		];
+		try {
+			const args = buildArgsForTest(
+				{ ...baseOptions, model: "anthropic/claude-sonnet" },
+				{ targetHarness, subagentExtensions: entries },
+			);
+			const resolvedEntries: string[] = [];
+			for (let index = 0; index < args.length; index += 1) {
+				if (args[index] === "--extension") {
+					const extension = args[index + 1];
+					if (extension !== undefined) resolvedEntries.push(extension);
+				}
+			}
+			const expectedSourceEntries =
+				targetHarness === "pi"
+					? sourceEntries
+					: [
+							...sourceEntries.slice(0, 1),
+							...sourceEntries.slice(1).map((entry) => join(agentDir, entry)),
+						];
+			expect(resolvedEntries.slice(0, entries.length)).toEqual([
+				...expectedSourceEntries,
+				join(homedir(), "provider.ts"),
+				"/tmp/file-url-provider.ts",
+				join(agentDir, "relative-provider.ts"),
+				absoluteEntry,
+			]);
+		} finally {
+			for (const [key, value] of [
+				["PI_CODING_AGENT_DIR", previous.agentDir],
+				["PI_CONFIG_DIR", previous.configDir],
+				["OMP_PROFILE", previous.ompProfile],
+				["PI_PROFILE", previous.piProfile],
+			] as const) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
 	});
 
 	it("keeps plain Pi relative allowlist entries rooted at the stock agent dir", () => {
@@ -886,13 +1075,20 @@ describe("subagent-runner pure helpers", () => {
 			expect(historianArgs).toContain("--no-rules");
 			expect(historianArgs).not.toContain("--no-prompt-templates");
 			expect(historianArgs).not.toContain("--no-context-files");
-			expect(historianArgs).toEqual(expect.arrayContaining(["--no-tools"]));
+			expect(historianArgs).toContain("--tools=");
+			expect(historianArgs).not.toContain("--no-tools");
+			const allowlistFlag = historianArgs.indexOf(
+				"--magic-context-tool-allowlist",
+			);
+			expect(allowlistFlag).toBeGreaterThan(-1);
+			expect(historianArgs[allowlistFlag + 1]).toBe("[]");
 
 			const dreamerArgs = buildArgsForTest({
 				...baseOptions,
 				agent: "dreamer",
 			});
-			expect(dreamerArgs).toContain("--no-tools");
+			expect(dreamerArgs).toContain("--tools=");
+			expect(dreamerArgs).not.toContain("--no-tools");
 			expect(dreamerArgs).not.toContain("--tools");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -929,7 +1125,6 @@ describe("subagent-runner pure helpers", () => {
 		expect(args).not.toContain("--models");
 		expect(args).toContain("anthropic/primary");
 		expect(args).not.toContain("openai/fallback");
-		expect(args.at(-1)).toBe("summarize this session");
 	});
 
 	it("translates the canonical (OpenCode) provider to Pi's form at --model", () => {
@@ -953,17 +1148,6 @@ describe("subagent-runner pure helpers", () => {
 		expect(
 			buildArgsForTest({ ...baseOptions, model: "anthropic/claude-opus-4-8" }),
 		).toEqual(expect.arrayContaining(["--model", "anthropic/claude-opus-4-8"]));
-	});
-
-	it("passes prompt last without a -- sentinel", () => {
-		const args = buildArgsForTest({
-			...baseOptions,
-			model: "anthropic/claude-sonnet",
-			userMessage: "ordinary prompt",
-		});
-
-		expect(args.at(-1)).toBe("ordinary prompt");
-		expect(args).not.toContain("--");
 	});
 
 	it("locks dreamer-retrospective to --tools ctx_search (no built-ins) and never --no-tools", () => {
@@ -1043,7 +1227,8 @@ describe("subagent-runner pure helpers", () => {
 			{ ...baseOptions, agent: "dreamer-memory-mapper" },
 			{ targetHarness: "omp", hostToolNames: [] },
 		);
-		expect(args).toContain("--no-tools");
+		expect(args).toContain("--tools=");
+		expect(args).not.toContain("--no-tools");
 		expect(args).not.toContain("--tools");
 	});
 
@@ -1120,6 +1305,60 @@ describe("subagent-runner pure helpers", () => {
 		const args = buildArgsForTest({ ...baseOptions, agent: "future-agent" });
 		expect(args).toContain("--no-tools");
 		expect(args).not.toContain("--tools");
+	});
+
+	it("selects exact OMP active tools without disabling discovered provider extensions", () => {
+		for (const [agent, tools] of __test.STRICT_TOOL_ALLOWLIST) {
+			const args = buildArgsForTest(
+				{ ...baseOptions, agent },
+				{ targetHarness: "omp" },
+			);
+			const index = args.indexOf("--magic-context-tool-allowlist");
+			const expected = [
+				...new Set(
+					tools.map((tool) =>
+						tool === "find" || tool === "ls" ? "glob" : tool,
+					),
+				),
+			];
+			expect(JSON.parse(args[index + 1])).toEqual(expected);
+			expect(args).not.toContain("--no-extensions");
+			expect(args).toContain("/tmp/historian-calibration.js");
+		}
+		const unknown = buildArgsForTest(
+			{ ...baseOptions, agent: "future-check" },
+			{ targetHarness: "omp" },
+		);
+		expect(unknown[unknown.indexOf("--magic-context-tool-allowlist") + 1]).toBe(
+			"[]",
+		);
+		const filtered = buildArgsForTest(
+			{ ...baseOptions, agent: "dreamer-primer-investigator" },
+			{ targetHarness: "omp", hostToolNames: ["read"] },
+		);
+		expect(
+			JSON.parse(
+				filtered[filtered.indexOf("--magic-context-tool-allowlist") + 1],
+			),
+		).toEqual(["read", "aft_outline", "aft_zoom", "aft_search", "ctx_search"]);
+	});
+
+	it("refuses an OMP child without the startup tool boundary entry", () => {
+		expect(() =>
+			buildArgsForTest(baseOptions, {
+				targetHarness: "omp",
+				historianCalibrationEntryPath: null,
+			}),
+		).toThrow("tool-boundary startup extension");
+	});
+
+	it("refuses an OMP child without its private tool config overlay", () => {
+		expect(() =>
+			buildArgsForTest(baseOptions, {
+				targetHarness: "omp",
+				ompToolConfigPath: undefined,
+			}),
+		).toThrow("tool-boundary config overlay");
 	});
 
 	it("locks dreamer-docs to read-only file tools and optional AFT reads", () => {
@@ -1303,6 +1542,431 @@ describe("subagent-runner pure helpers", () => {
 });
 
 describe("PiSubagentRunner spawn lifecycle", () => {
+	const complete = (child: MockChild) => {
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.emitClose();
+		jest.advanceTimersByTime(0);
+	};
+
+	it("keeps the recorded first spawn by name byte-for-byte", async () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+		openDatabase();
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith(child, {
+			invocation: { command: "pi", prefixArgs: [], targetHarness: "pi" },
+		});
+		const saved = process.env;
+		process.env = {
+			...saved,
+			PATH: "/recorded-host/bin:/usr/bin",
+		};
+		let pending: ReturnType<PiSubagentRunner["run"]>;
+		try {
+			pending = runner.run({ ...baseOptions, cwd: "/recorded/work" });
+		} finally {
+			process.env = saved;
+		}
+		complete(child);
+		expect(await pending).toMatchObject({ ok: true, assistantText: "done" });
+		expect(spawnImpl).toHaveBeenCalledTimes(1);
+		const [command, args, options] = spawnImpl.mock.calls[0]! as unknown as [
+			string,
+			string[],
+			{ env: Record<string, string | undefined> },
+		];
+		const promptPath = requirePromptPath(
+			options.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE,
+		);
+		const inherited = new Set(Object.keys(saved));
+		inherited.delete("PATH");
+		const env = Object.entries(options.env).filter(([key, value]) => {
+			return !inherited.has(key) || saved[key] !== value;
+		});
+		for (const key of inherited) {
+			if (
+				key.startsWith("MAGIC_CONTEXT_HISTORIAN_") ||
+				key.startsWith("MAGIC_CONTEXT_SUBAGENT_") ||
+				key === "MAGIC_CONTEXT_PI_SUBAGENT"
+			)
+				continue;
+			expect(options.env[key]).toBe(saved[key]);
+		}
+		// The child's command, arguments and environment must stay exactly what
+		// they were when the command is found by its name. Only inherited entries
+		// and the random prompt filename are normalized; key order and undefined
+		// slots matter.
+		expect(
+			JSON.stringify([
+				command,
+				args.map((value) => (value === promptPath ? "<prompt>" : value)),
+				{
+					...options,
+					env: env.map(([key, value]) => [
+						key,
+						value === promptPath ? "<prompt>" : value,
+					]),
+				},
+			]),
+		).toBe(
+			'["pi",["--print","--mode","json","--no-session","--no-skills","--no-prompt-templates","--no-context-files","--no-tools","--system-prompt","<prompt>"],{"windowsHide":true,"cwd":"/recorded/work","env":[["PATH","/recorded-host/bin:/usr/bin"],["MAGIC_CONTEXT_PI_SUBAGENT","1"],["MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE","<prompt>"],["MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL",null],["MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE",null],["MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY",null],["MAGIC_CONTEXT_SUBAGENT_OUTPUT_CEILING","32000"]],"stdio":["pipe","pipe","pipe"]}]',
+		);
+	});
+
+	for (const command of ["pi", "omp"] as const) {
+		it(`retries a missing ${command} with the loaded package CLI and completes`, async () => {
+			jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+			const fixture =
+				command === "pi"
+					? writePiCliFixture("dist/bundle/cli.js")
+					: writeOmpCliFixture("dist/cli.js");
+			const missing = createMockChild({ started: false });
+			const fallback = createMockChild();
+			const { runner, spawnImpl } = runnerWith([missing, fallback], {
+				invocation: { command, prefixArgs: [], targetHarness: command },
+			});
+			const pending = withHostPackageRoot(fixture.packageRoot, () => {
+				const run = runner.run(baseOptions);
+				missing.emitError(spawnError(command, "ENOENT"));
+				return run;
+			});
+			try {
+				if (
+					(await Promise.race([fallback.waitForStdinEnd(), pending])) ===
+					undefined
+				) {
+					expect(fallback.stdinText).toBe(baseOptions.userMessage);
+					complete(fallback);
+				}
+				expect(await pending).toMatchObject({
+					ok: true,
+					assistantText: "done",
+				});
+				expect(spawnImpl).toHaveBeenCalledTimes(2);
+				const [primary, retry] = spawnImpl.mock.calls as unknown as [
+					[string, string[], unknown],
+					[string, string[], unknown],
+				];
+				expect(retry).toEqual([
+					process.execPath,
+					[realpathSync(fixture.cliPath), ...primary[1]],
+					primary[2],
+				]);
+			} finally {
+				rmSync(fixture.root, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("names both failed attempts without changing the failure class or notice", async () => {
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		const executable = realpathSync(fixture.cliPath);
+		const missingRuntime = createMockChild({ started: false });
+		const spawnImpl = mock((command: string) => {
+			if (command === "pi")
+				throw spawnError(command, "ENOENT", "private first spawn detail");
+			queueMicrotask(() =>
+				missingRuntime.emitError(
+					spawnError(command, "ENOENT", "private retry spawn detail"),
+				),
+			);
+			return missingRuntime;
+		});
+		const runner = new PiSubagentRunner({
+			invocation: {
+				command: "pi",
+				prefixArgs: [],
+				targetHarness: "pi",
+				fallbackDiagnostic: "script-detection miss on SDK bootstrap",
+			},
+			spawnImpl: spawnImpl as never,
+		});
+		try {
+			const result = await withHostPackageRoot(fixture.packageRoot, () =>
+				runner.run(baseOptions),
+			);
+			expect(result).toMatchObject({
+				ok: false,
+				reason: "spawn_failed",
+				error: `spawn pi ENOENT after script-detection miss on SDK bootstrap. "pi" was not found on PATH and the host's own launcher ${JSON.stringify(executable)} could not be started; put "pi" on PATH and restart the host.`,
+			});
+			if (result.ok) throw new Error("expected a spawn failure");
+			expect(buildHistorianFailureNotice(1, result.error)).toBe(
+				"## Magic Context\n\nHistory compression could not finish this turn. It will retry automatically. (MC-H01)",
+			);
+			expect(spawnImpl).toHaveBeenCalledTimes(2);
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not retry a named spawn denied with EACCES", async () => {
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		const refused = createMockChild({ started: false });
+		const { runner, spawnImpl } = runnerWith([refused], { piBinary: "pi" });
+		try {
+			const pending = withHostPackageRoot(fixture.packageRoot, () => {
+				const run = runner.run(baseOptions);
+				refused.emitError(spawnError("pi", "EACCES"));
+				return run;
+			});
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+			expect(await pending).toMatchObject({
+				ok: false,
+				reason: "spawn_failed",
+				error: "spawn pi EACCES",
+			});
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not retry a named child that exits 127", async () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith([child], { piBinary: "pi" });
+		try {
+			const pending = withHostPackageRoot(fixture.packageRoot, () => {
+				const run = runner.run(baseOptions);
+				child.emitExit(127);
+				child.emitClose(127);
+				jest.advanceTimersByTime(0);
+				return run;
+			});
+			expect(await pending).toMatchObject({
+				ok: false,
+				reason: "non_zero_exit",
+			});
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps today's ENOENT when the host package is missing or belongs to the other harness", async () => {
+		const otherHost = writeOmpCliFixture("dist/cli.js");
+		try {
+			for (const root of [undefined, otherHost.packageRoot]) {
+				const missing = createMockChild({ started: false });
+				const { runner, spawnImpl } = runnerWith([missing], { piBinary: "pi" });
+				const pending = withHostPackageRoot(root, () => {
+					const run = runner.run(baseOptions);
+					missing.emitError(spawnError("pi", "ENOENT"));
+					return run;
+				});
+				expect(spawnImpl).toHaveBeenCalledTimes(1);
+				expect(await pending).toMatchObject({
+					ok: false,
+					reason: "spawn_failed",
+					error: "spawn pi ENOENT",
+				});
+			}
+		} finally {
+			rmSync(otherHost.root, { recursive: true, force: true });
+		}
+	});
+
+	for (const harness of ["omp", "pi"] as const) {
+		for (const delivery of [
+			"linux-stdin",
+			"windows-stdin",
+			"large-stdin",
+		] as const) {
+			it(`${harness} ${delivery} keeps transcript mentions literal only on OMP`, async () => {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child, {
+					invocation: {
+						command: "host-test",
+						prefixArgs: [],
+						targetHarness: harness,
+					},
+					platform: delivery === "windows-stdin" ? "win32" : "linux",
+				});
+				const text = `see @skill://name @"some file" a@b.com${delivery === "large-stdin" ? " ".repeat(100_000) : ""}`;
+				const pending = runner.run({ ...baseOptions, userMessage: text });
+				await nextTick();
+				const args = spawnImpl.mock.calls[0]?.[1] as unknown as string[];
+				expect(args.join(" ")).not.toContain("see ");
+				expect(child.stdinText).toBe(
+					harness === "omp" ? text.replaceAll(" @", " \u2060@") : text,
+				);
+				const reply = {
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					stopReason: "stop",
+				};
+				child.writeStdoutLine(agentEnd([reply]));
+				child.emitClose();
+				expect(await pending).toMatchObject({
+					ok: true,
+					assistantText: "done",
+				});
+			});
+		}
+	}
+
+	it("keeps an OMP token-budget child on print mode with a neutralized prompt", async () => {
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith(child, {
+			invocation: { command: "omp-test", prefixArgs: [], targetHarness: "omp" },
+		});
+		const pending = runner.run({
+			...baseOptions,
+			userMessage: "see @skill://name",
+			tokenBudget: 1_000,
+		});
+		await nextTick();
+		const args = spawnImpl.mock.calls[0]?.[1] as unknown as string[];
+		expect(args).toContain("--print");
+		expect(args).not.toContain("rpc");
+		expect(args.join(" ")).not.toContain("@skill://name");
+		expect(child.stdinText).toBe("see \u2060@skill://name");
+		const configPath = args[args.indexOf("--config") + 1];
+		expect(readFileSync(configPath, "utf8")).toBe(
+			"tools:\n  xdev: false\nplan:\n  enabled: false\n  defaultOnStartup: false\n",
+		);
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.emitClose();
+		expect(await pending).toMatchObject({ ok: true, assistantText: "done" });
+		expect(existsSync(configPath)).toBe(false);
+	});
+
+	it("restores OMP output before streaming or returning nested summary, facts and memory text", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child, {
+			invocation: { command: "omp-test", prefixArgs: [], targetHarness: "omp" },
+		});
+		const events: unknown[] = [];
+		const pending = runner.run({
+			...baseOptions,
+			onProgress: (event) => {
+				if (event.type === "raw_event") events.push(event.event);
+			},
+		});
+		await nextTick();
+		const reply = {
+			role: "assistant",
+			content: [
+				{
+					type: "text",
+					text: '{"summary":"\u2060@skill://name","facts":["\u2060@agent://foo"],"memory":"\u2060@proc://bg_1"}',
+				},
+			],
+			stopReason: "stop",
+		};
+		// JSON escapes are decoded before restoration, not edited as raw bytes.
+		child.writeRawStdoutLine(
+			JSON.stringify(agentEnd([reply])).replaceAll("\u2060", "\\u2060"),
+		);
+		child.emitClose();
+		expect(await pending).toMatchObject({
+			ok: true,
+			assistantText:
+				'{"summary":"@skill://name","facts":["@agent://foo"],"memory":"@proc://bg_1"}',
+		});
+		expect(JSON.stringify(events)).not.toContain("\u2060");
+	});
+
+	it("leaves Pi output markers and unmarked OMP output byte-identical", () => {
+		for (const harness of ["pi", "omp"] as const) {
+			const text =
+				harness === "pi"
+					? "\u2060@skill://name"
+					: "@skill://name a@b.com 中文\nunchanged";
+			const event = agentEnd([
+				{ role: "assistant", content: [{ type: "text", text }] },
+			]);
+			expect(__test.parsePiEventLine(JSON.stringify(event), harness)).toEqual({
+				ok: true,
+				event,
+			});
+		}
+	});
+
+	for (const targetHarness of ["pi", "omp"] as const) {
+		it(`${targetHarness} records a refused model without an assistant reply`, async () => {
+			__setPiHarnessKindForTesting(targetHarness);
+			const child = createMockChild();
+			const { runner } = runnerWith(child, {
+				invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+			});
+			const testDataDir = createTestTempDirFromPath(
+				join(tmpdir(), `mc-${targetHarness}-model-refusal-`),
+			);
+			const previousTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+			const previousXdgDataHome = process.env.XDG_DATA_HOME;
+			process.env.MAGIC_CONTEXT_TEST_DATA_DIR = testDataDir;
+			process.env.XDG_DATA_HOME = testDataDir;
+			closeDatabase();
+			try {
+				const model = "unknown-provider/model-not-installed";
+				const suggestion = "unknown-provider/model-available";
+				const resultPromise = runner.run({
+					...baseOptions,
+					model,
+					accountingSessionId: `${targetHarness}-model-refusal`,
+					accountingSubagent: "historian",
+					accountingModelConfigKey: `historian.${targetHarness}.model`,
+				});
+				const errorMessage = `ProviderModelNotFoundError: Model not found: ${model}. Did you mean: ${suggestion}?`;
+				const assistant = {
+					role: "assistant",
+					content: [],
+					stopReason: "error",
+					errorMessage,
+				};
+				child.writeStdoutLine({ type: "message_end", message: assistant });
+				child.writeStdoutLine(agentEnd([assistant]));
+				child.emitClose(0);
+
+				await expect(resultPromise).resolves.toMatchObject({
+					ok: false,
+					reason: "no_assistant",
+				});
+				const db = openDatabase();
+				if (!db) throw new Error("accounting test database did not open");
+				const [row] = getSubagentInvocations(
+					db,
+					`${targetHarness}-model-refusal`,
+				);
+				expect(row).toMatchObject({
+					harness: targetHarness,
+					providerId: "unknown-provider",
+					modelId: "model-not-installed",
+					status: "empty",
+				});
+				expect(row?.error).toContain(
+					`${targetHarness === "omp" ? "Oh My Pi" : "Pi"} refused the model`,
+				);
+				expect(row?.error).toContain(suggestion);
+			} finally {
+				closeDatabase();
+				if (previousTestDataDir === undefined)
+					delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+				else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previousTestDataDir;
+				if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+				else process.env.XDG_DATA_HOME = previousXdgDataHome;
+				rmSync(testDataDir, { recursive: true, force: true });
+			}
+		});
+	}
+
 	it("records OMP usage and message provider for an unqualified model ref", async () => {
 		__setPiHarnessKindForTesting("omp");
 		const child = createMockChild();
@@ -1757,13 +2421,9 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		});
 	});
 
-	it("counts toolCall content parts from assistant message_end into toolCallCount (grounding gate)", async () => {
-		// The grounding gate (refresh-primers) treats toolCallCount === 0 as a
-		// closed-book paraphrase and refuses to commit. The count is derived from
-		// `toolCall` CONTENT parts on assistant message_end turns — NOT a tool
-		// event name. Pi has no `tool_result_end` (its real tool event is
-		// `tool_execution_end`), so content-part counting is robust to event-name
-		// drift. (Confirmed against Pi source via the PI peer.)
+	it("counts toolCall content parts from assistant message_end into toolCallCount", async () => {
+		// This count tracks attempted calls, not results, so it comes from the
+		// assistant's transcript parts rather than tool execution events.
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 
@@ -1853,6 +2513,119 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		});
 	});
 
+	it("retains only the primer investigator's completed read results", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const result = runner.run({
+			...baseOptions,
+			agent: "dreamer-primer-investigator",
+		});
+		const calls = ["failed", "pending", "image-only"].map((id) => ({
+			type: "toolCall",
+			id,
+			name: "read",
+			arguments: { path: `${id}.png` },
+		}));
+		for (const message of [
+			{ role: "assistant", content: calls, stopReason: "toolUse" },
+			{
+				role: "toolResult",
+				toolCallId: "failed",
+				toolName: "read",
+				isError: true,
+				content: [{ type: "text", text: "Permission denied" }],
+			},
+			{
+				role: "toolResult",
+				toolCallId: "image-only",
+				toolName: "read",
+				isError: false,
+				content: [{ type: "image", data: "eA==", mimeType: "image/png" }],
+			},
+			{
+				role: "assistant",
+				content: [{ type: "text", text: '{"answer":"Found it."}' }],
+				stopReason: "stop",
+			},
+		])
+			child.writeStdoutLine({ type: "message_end", message });
+		child.emitClose(0);
+		expect(await result).toMatchObject({
+			ok: true,
+			toolCallCount: 3,
+			completedToolCalls: [
+				{ name: "read", arguments: { path: "image-only.png" } },
+			],
+		});
+	});
+
+	it("preserves Pi curate call IDs, text, errors and missing results without capturing other tools", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer",
+			accountingTask: "curate",
+		});
+		const calls = ["refused", "error", "pending", "read-other"].map((id) => ({
+			type: "toolCall",
+			id,
+			name: id === "read-other" ? "read" : "ctx_memory",
+			arguments: { action: "archive", ids: [1] },
+		}));
+		const refusal =
+			"Skipped archive for memory [ID: 1]: curate safety refusal (missing-active-same-category-successor); refused=1.";
+		const messages = [
+			{ role: "assistant", content: calls, stopReason: "toolUse" },
+			...[
+				{ id: "refused", name: "ctx_memory", text: refusal, isError: false },
+				{ id: "error", name: "ctx_memory", text: "tool failed", isError: true },
+				{
+					id: "read-other",
+					name: "read",
+					text: "file contents",
+					isError: false,
+				},
+			].map(({ id, name, text, isError }) => ({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [{ type: "text", text }],
+				isError,
+			})),
+		];
+		for (const message of messages)
+			child.writeStdoutLine({ type: "message_end", message });
+		child.emitClose(0);
+		expect(await resultPromise).toMatchObject({
+			ok: true,
+			assistantText: "",
+			toolCallCount: 4,
+			curateMemoryToolCalls: [
+				{
+					id: "refused",
+					name: "ctx_memory",
+					arguments: calls[0]?.arguments,
+					status: "completed",
+					output: refusal,
+				},
+				{
+					id: "error",
+					name: "ctx_memory",
+					arguments: calls[1]?.arguments,
+					status: "error",
+					output: "tool failed",
+				},
+				{
+					id: "pending",
+					name: "ctx_memory",
+					arguments: calls[2]?.arguments,
+					status: "pending",
+				},
+			],
+		});
+	});
+
 	it("rejects a tool-only dreamer run when ctx_memory returned an error", async () => {
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
@@ -1888,6 +2661,78 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const result = await resultPromise;
 		expect(result.ok).toBe(false);
 		if (!result.ok) expect(result.reason).toBe("no_assistant");
+	});
+
+	it("only gives registered historian children the per-call cache-marker flag", async () => {
+		const previous = process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL;
+		process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL = "skip";
+		try {
+			for (const [agent, accountingSubagent, cacheTail, expected] of [
+				["historian", "historian", "skip", "skip"],
+				["historian", "historian", "write", "write"],
+				["historian", "historian_editor", "skip", undefined],
+				["magic-context-dreamer", "dreamer", "skip", undefined],
+				["historian", "historian", undefined, undefined],
+			] as const) {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child);
+				const resultPromise = runner.run({
+					...baseOptions,
+					agent,
+					accountingSubagent,
+					cacheTail,
+				});
+				child.writeStdoutLine(
+					agentEnd([
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "done" }],
+							stopReason: "stop",
+						},
+					]),
+				);
+				child.emitClose(0);
+				await resultPromise;
+				const env = spawnImpl.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv;
+				expect(env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL).toBe(expected);
+			}
+		} finally {
+			if (previous === undefined)
+				delete process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL;
+			else process.env.MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL = previous;
+		}
+	});
+
+	it("forces Auto-QA off only in OMP child processes", async () => {
+		const previous = process.env.PI_AUTO_QA;
+		process.env.PI_AUTO_QA = "1";
+		try {
+			for (const targetHarness of ["omp", "pi"] as const) {
+				const child = createMockChild();
+				const { runner, spawnImpl } = runnerWith(child, {
+					invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+				});
+				const resultPromise = runner.run(baseOptions);
+				await nextTick();
+				child.writeStdoutLine(
+					agentEnd([
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "done" }],
+							stopReason: "stop",
+						},
+					]),
+				);
+				child.emitClose(0);
+				expect((await resultPromise).ok).toBe(true);
+				const env = spawnImpl.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv;
+				expect(env.PI_AUTO_QA).toBe(targetHarness === "omp" ? "0" : "1");
+				expect(process.env.PI_AUTO_QA).toBe("1");
+			}
+		} finally {
+			if (previous === undefined) delete process.env.PI_AUTO_QA;
+			else process.env.PI_AUTO_QA = previous;
+		}
 	});
 
 	it("spawns pi, parses stdout, trims assistant text, and captures stderr", async () => {
@@ -1927,12 +2772,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 					MAGIC_CONTEXT_HISTORIAN_MAX_OUTPUT_TOKENS: "32000",
 					PATH: process.env.PATH,
 				}),
-				// All win32 runs deliver the message through stdin to stay below
-				// CreateProcess's command-line cap; POSIX can keep argv delivery.
-				stdio:
-					process.platform === "win32"
-						? ["pipe", "pipe", "pipe"]
-						: ["ignore", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe"],
 			}),
 		);
 		expect(result).toEqual({
@@ -1941,6 +2781,99 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			toolCallCount: 0,
 			durationMs: expect.any(Number),
 			meta: { stderr: "warning from pi" },
+		});
+	});
+
+	it("caps the output tokens a Pi dreamer child sends to its provider", async () => {
+		const { default: extension } = await import(
+			"./historian-calibration-extension"
+		);
+		// Run the runner for a dreamer child, then load the child extension with
+		// exactly the environment that child receives and replay a provider request.
+		const providerRequest = async (maxOutputTokens?: number) => {
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child);
+			const resultPromise = runner.run({
+				...baseOptions,
+				agent: "magic-context-dreamer",
+				...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+			});
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "<verify></verify>" }],
+						stopReason: "stop",
+					},
+				]),
+			);
+			child.emitClose(0);
+			await resultPromise;
+			const childEnv = (
+				spawnImpl.mock.calls[0] as unknown as [
+					string,
+					string[],
+					{ env: Record<string, string | undefined> },
+				]
+			)[2].env;
+			const keys = [
+				"MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY",
+				"MAGIC_CONTEXT_HISTORIAN_TEMPERATURE",
+				"MAGIC_CONTEXT_HISTORIAN_MAX_OUTPUT_TOKENS",
+				"MAGIC_CONTEXT_SUBAGENT_OUTPUT_CEILING",
+			];
+			const previous = keys.map((key) => process.env[key]);
+			const previousPromptFile = process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE;
+			const hooks = new Map<string, (event: { payload: unknown }) => unknown>();
+			try {
+				for (const key of keys) {
+					if (childEnv[key] === undefined) delete process.env[key];
+					else process.env[key] = childEnv[key];
+				}
+				// The runner has already removed its prompt file; provenance
+				// observation is not under test here.
+				delete process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE;
+				extension({
+					registerFlag: () => {},
+					on: (
+						name: string,
+						handler: (event: { payload: unknown }) => unknown,
+					) => hooks.set(name, handler),
+				} as never);
+			} finally {
+				keys.forEach((key, index) => {
+					if (previous[index] === undefined) delete process.env[key];
+					else process.env[key] = previous[index];
+				});
+				if (previousPromptFile === undefined)
+					delete process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE;
+				else
+					process.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE = previousPromptFile;
+			}
+			expect(childEnv.MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY).toBe("1");
+			// Pi's request for a 1M-window OpenRouter model with no cap: the
+			// model's output limit, clamped only by the context window.
+			return hooks.get("before_provider_request")?.({
+				payload: {
+					model: "meta/muse-spark",
+					max_tokens: 936_066,
+					temperature: 0.7,
+				},
+			});
+		};
+
+		expect(await providerRequest()).toEqual({
+			model: "meta/muse-spark",
+			max_tokens: HIDDEN_CHILD_OUTPUT_CEILING,
+			temperature: 0.7,
+		});
+		expect(HIDDEN_CHILD_OUTPUT_CEILING).toBe(32_000);
+		// A configured dreamer.maxTokens is sent exactly, and dreamer sampling
+		// is never recalibrated.
+		expect(await providerRequest(4_096)).toEqual({
+			model: "meta/muse-spark",
+			max_tokens: 4_096,
+			temperature: 0.7,
 		});
 	});
 
@@ -1997,9 +2930,14 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		expect(spawnOptions.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE).toBe("0");
 	});
 
-	it("omits historian temperature from the spawned child environment when unspecified", async () => {
+	it.each([
+		undefined,
+		"0.8",
+	])("omits historian temperature from the spawned child environment when unspecified (inherited %s)", async (inherited) => {
 		const previousTemperature = process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
-		delete process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
+		if (inherited === undefined)
+			delete process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
+		else process.env.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE = inherited;
 		try {
 			const child = createMockChild();
 			const { runner, spawnImpl } = runnerWith(child, {
@@ -2354,38 +3292,6 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		await resultPromise;
 	});
 
-	it("keeps small linux user messages positional", async () => {
-		const child = createMockChild();
-		const { runner, spawnImpl } = runnerWith(child, { platform: "linux" });
-		const userMessage = "small linux prompt";
-
-		const resultPromise = runner.run({
-			...baseOptions,
-			model: "anthropic/claude-sonnet",
-			userMessage,
-		});
-
-		const spawnArgs = spawnImpl.mock.calls[0]?.[1] as string[] | undefined;
-		const spawnOptions = spawnImpl.mock.calls[0]?.[2] as
-			| { stdio?: [string, string, string] }
-			| undefined;
-		expect(spawnArgs?.at(-1)).toBe(userMessage);
-		expect(child.stdinText).toBe("");
-		expect(spawnOptions?.stdio).toEqual(["ignore", "pipe", "pipe"]);
-
-		child.writeStdoutLine(
-			agentEnd([
-				{
-					role: "assistant",
-					content: [{ type: "text", text: "done" }],
-					stopReason: "stop",
-				},
-			]),
-		);
-		child.emitClose(0);
-		await resultPromise;
-	});
-
 	it("keeps win32 argv well under the CreateProcess limit with a large system prompt", async () => {
 		const child = createMockChild();
 		const { runner, spawnImpl } = runnerWith(child, { platform: "win32" });
@@ -2417,6 +3323,42 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		child.emitClose(0);
 		await resultPromise;
 	});
+
+	for (const pipe of ["stdout", "stderr"] as const) {
+		it(`startup failure on ${pipe} overrides a successful terminal turn and exit zero`, async () => {
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child);
+			const resultPromise = runner.run(baseOptions);
+			const event = {
+				type: "magic_context_startup_error",
+				error: "storage open failed: fixture",
+			};
+			if (pipe === "stdout") child.writeStdoutLine(event);
+			else {
+				const line = `${JSON.stringify(event)}\n`;
+				child.writeStderr(line.slice(0, 13));
+				child.writeStderr(line.slice(13));
+			}
+			child.writeStdoutLine(
+				agentEnd([
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "not a valid success" }],
+						stopReason: "stop",
+					},
+				]),
+			);
+			child.emitClose(0);
+			const result = await resultPromise;
+			expect(result.ok).toBe(false);
+			if (!result.ok) {
+				expect(result.reason).toBe("spawn_failed");
+				expect(result.error).toBe("storage open failed: fixture");
+			}
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+			expect(child.killSignals).toContain("SIGTERM");
+		});
+	}
 
 	it("returns spawn_failed when the child emits an error", async () => {
 		const child = createMockChild();
@@ -3309,8 +4251,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			model: "anthropic/primary",
 			fallbackModels: ["openai/fallback"],
 			cwd: "/workspace/project",
-			timeoutMs: 500,
 		});
+		await awaitChildSignal(child.reading, resultPromise);
 		child.writeStdoutLine(
 			agentEnd([
 				{ role: "assistant", content: [{ type: "text", text: "done" }] },
@@ -3331,9 +4273,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			}),
 		);
 		const spawnArgs = spawnImpl.mock.calls[0]?.[1] as string[] | undefined;
-		// On Windows the prompt travels via stdin to avoid the CreateProcess argv cap;
-		// on POSIX the prompt is appended as the final positional message.
-		const expectedArgs = [
+		expect(spawnArgs).toEqual([
 			"--print",
 			"--mode",
 			"json",
@@ -3346,15 +4286,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			expect.stringMatching(/system-prompt\.txt$/),
 			"--model",
 			"anthropic/primary",
-		];
-		expect(spawnArgs).toEqual(
-			process.platform === "win32"
-				? expectedArgs
-				: [...expectedArgs, "summarize this session"],
-		);
-		if (process.platform === "win32") {
-			expect(child.stdinText).toBe("summarize this session");
-		}
+			// No --thinking: thinkingLevel not set in options above.
+		]);
 		const spawnOptions = spawnImpl.mock.calls[0]?.[2] as
 			| { env?: NodeJS.ProcessEnv }
 			| undefined;
@@ -3445,7 +4378,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			]),
 		);
 		first.emitClose(0);
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await awaitChildSignal(second.reading, resultPromise);
 		second.writeStdoutLine(
 			agentEnd([
 				{
@@ -3624,7 +4557,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			]),
 		);
 		first.emitClose(0);
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await awaitChildSignal(second.reading, resultPromise);
 		second.writeStdoutLine(
 			agentEnd([
 				{
@@ -3650,15 +4583,23 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 
-		const result = await runner.run({ ...baseOptions, timeoutMs: 20 });
-
-		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.reason).toBe("timeout");
-			expect(result.error).toContain("20ms");
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+		try {
+			const run = runner.run({ ...baseOptions, timeoutMs: 20 });
+			await awaitChildSignal(child.reading, run);
+			jest.advanceTimersByTime(19);
+			expect(child.killSignals).toEqual([]);
+			jest.advanceTimersByTime(1);
+			const result = await run;
+			expect(result).toMatchObject({
+				ok: false,
+				reason: "timeout",
+				error: expect.stringContaining("20ms"),
+			});
+			expect(child.killSignals).toEqual(["SIGTERM"]);
+		} finally {
+			jest.useRealTimers();
 		}
-		expect(child.kill).toHaveBeenCalledWith("SIGTERM");
-		expect(child.killSignals).toEqual(["SIGTERM"]);
 	});
 
 	it("returns abort without spawning when caller signal is already aborted", async () => {
@@ -3703,21 +4644,81 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		expect(child.killSignals).toEqual(["SIGTERM"]);
 	});
 
-	it("does not send SIGKILL when child exits after SIGTERM before escalation timeout", async () => {
+	it("preserves mapping decisions from intermediate turns on abort", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const controller = new AbortController();
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			signal: controller.signal,
+		});
+		const message = {
+			role: "assistant",
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "text",
+					text: '<mappings><memory id="1" files="src/fact.ts"/>',
+				},
+				{
+					type: "toolCall",
+					id: "read-1",
+					name: "read",
+					arguments: { path: "src/next.ts" },
+				},
+			],
+		};
+		child.writeStdoutLine({ type: "message_end", message });
+		controller.abort();
+		const result = await resultPromise;
+		expect(result.ok).toBe(false);
+		expect(result.meta?.mappingMessages).toEqual([message]);
+	});
+
+	it("preserves the mapping emitted on the token-stop turn", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			tokenBudget: 10,
+		});
+		const message = {
+			role: "assistant",
+			stopReason: "toolUse",
+			usage: { input: 100 },
+			content: [
+				{ type: "text", text: '<mappings><memory id="1" independent="true"/>' },
+			],
+		};
+		child.writeStdoutLine({ type: "message_end", message });
+		const result = await resultPromise;
+		expect(!result.ok && result.reason).toBe("token_budget");
+		expect(result.meta?.mappingMessages).toEqual([message]);
+	});
+
+	it("does not send SIGKILL when child exits after SIGTERM before escalation timeout", () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		const child = createMockChild();
 
 		__test.terminateChild(child as never);
+		jest.advanceTimersByTime(1_999);
+		expect(child.killSignals).toEqual(["SIGTERM"]);
 		child.emitExit(0, null);
-		await new Promise((resolve) => setTimeout(resolve, 2100));
+		jest.advanceTimersByTime(1);
 
 		expect(child.killSignals).toEqual(["SIGTERM"]);
 	});
 
-	it("sends SIGKILL when child remains alive past escalation timeout", async () => {
+	it("sends SIGKILL when child remains alive past escalation timeout", () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		const child = createMockChild();
 
 		__test.terminateChild(child as never);
-		await new Promise((resolve) => setTimeout(resolve, 2100));
+		jest.advanceTimersByTime(1_999);
+		expect(child.killSignals).toEqual(["SIGTERM"]);
+		jest.advanceTimersByTime(1);
 
 		expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
 	});
@@ -3776,7 +4777,7 @@ describe("child observability", () => {
 				const child = createMockChild();
 				const { runner } = runnerWith(child);
 				const run = runner.run(baseOptions);
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				await awaitChildSignal(child.reading, run);
 				const text = changed ? "another persona" : baseOptions.systemPrompt;
 				const event = {
 					type: "mc_system_prompt",
@@ -3812,7 +4813,7 @@ describe("child observability", () => {
 			const child = createMockChild();
 			const { runner } = runnerWith(child);
 			const run = runner.run(baseOptions);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await awaitChildSignal(child.reading, run);
 			const messages = [
 				{
 					role: "assistant",
@@ -3869,7 +4870,7 @@ describe("child observability", () => {
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 		const run = runner.run({ ...baseOptions, agent: "dreamer-classifier" });
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await awaitChildSignal(child.reading, run);
 		for (let n = 0; n < 5; n++)
 			child.writeStdoutLine({
 				type: "message_end",
@@ -3891,7 +4892,7 @@ it("accepts provenance redirected to chunked stderr by Pi's output guard", async
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 		const run = runner.run(baseOptions);
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await awaitChildSignal(child.reading, run);
 		const line = `${JSON.stringify({
 			type: "mc_system_prompt",
 			...promptFingerprint("replacement"),
@@ -3930,8 +4931,7 @@ describe("Pi dreamer prompt-token budget", () => {
 			agent: "dreamer-memory-mapper",
 			tokenBudget: 100,
 		});
-		for (let i = 0; i < 100 && spawnImpl.mock.calls.length === 0; i++)
-			await new Promise((resolve) => setTimeout(resolve, 1));
+		await awaitChildSignal(child.reading, run);
 		expect(spawnImpl.mock.calls[0]?.[1]).toContain("json");
 		child.writeStdoutLine({
 			type: "message_end",
@@ -3965,16 +4965,76 @@ describe("Pi dreamer prompt-token budget", () => {
 			agent: "dreamer-memory-mapper",
 			tokenBudget,
 		});
-		for (
-			let i = 0;
-			i < 100 && !child.stdinText.includes("dreamer-initial");
-			i++
-		)
-			await new Promise((resolve) => setTimeout(resolve, 1));
+		await awaitChildSignal(child.waitForStdinText("dreamer-initial"), run);
 		expect(child.stdinText).toContain("dreamer-initial");
 		expect(spawnImpl.mock.calls[0]?.[1]).toContain("rpc");
 		return { child, run, spawnImpl };
 	}
+
+	// A dreamer child runs Pi in RPC mode, where a missing key fails the
+	// `prompt` command itself: the runner reports `model_failed` with Pi's
+	// message in `error` and nothing on stderr.
+	async function promptRefused(error: string, children: number) {
+		const kids = Array.from({ length: children }, () => createMockChild());
+		const { runner, spawnImpl } = runnerWith(kids, {
+			invocation,
+			subagentExtensions: ["subagent-entry.js"],
+		});
+		const run = runner.run({
+			...baseOptions,
+			model: "openai/gpt-5.5",
+			agent: "dreamer-memory-mapper",
+			tokenBudget: 100,
+		});
+		const starter = kids[0];
+		if (!starter) throw new Error("missing dreamer child fixture");
+		await awaitChildSignal(starter.waitForStdinText("dreamer-initial"), run);
+		kids[0]?.writeStdoutLine({
+			type: "response",
+			command: "prompt",
+			success: false,
+			error,
+		});
+		return { kids, run, spawnImpl };
+	}
+
+	it("retries the canonical provider when the RPC prompt fails for a missing key", async () => {
+		const { kids, run, spawnImpl } = await promptRefused(
+			"No API key found for openai-codex.",
+			2,
+		);
+		const fallback = kids[1];
+		if (!fallback) throw new Error("missing fallback dreamer child fixture");
+		await awaitChildSignal(fallback.reading, run);
+		kids[1]?.writeStdoutLine({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				usage: { input: 1 },
+				stopReason: "stop",
+				content: [{ type: "text", text: "direct API success" }],
+			},
+		});
+		kids[1]?.emitClose();
+		expect(await run).toMatchObject({ ok: true });
+		expect(spawnImpl).toHaveBeenCalledTimes(2);
+		expect(spawnImpl.mock.calls[0]?.[1]).toEqual(
+			expect.arrayContaining(["--model", "openai-codex/gpt-5.5"]),
+		);
+		expect(spawnImpl.mock.calls[1]?.[1]).toEqual(
+			expect.arrayContaining(["--model", "openai/gpt-5.5"]),
+		);
+	});
+
+	it("does not retry the canonical provider when the RPC prompt fails otherwise", async () => {
+		const { run, spawnImpl } = await promptRefused("model overloaded", 1);
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "model_failed",
+			error: "model overloaded",
+		});
+		expect(spawnImpl).toHaveBeenCalledTimes(1);
+	});
 
 	it("finalizes the mapper before its step cap and retains a partial manifest below token budget", async () => {
 		const { child, run } = await started(3_000_000);
@@ -4037,7 +5097,7 @@ describe("Pi dreamer prompt-token budget", () => {
 				content: [{ type: "toolCall", name: "read" }],
 			},
 		});
-		await new Promise((resolve) => setTimeout(resolve, 5));
+		await awaitChildSignal(child.waitForStdinText("dreamer-finalize"), run);
 		expect(child.stdinText.match(/dreamer-finalize/g)).toHaveLength(1);
 		expect(child.stdinText).toContain("no more tool calls");
 		expect(JSON.stringify(spawnImpl.mock.calls[0]?.[1])).toBe(argsBefore);
@@ -4100,7 +5160,7 @@ describe("Pi dreamer prompt-token budget", () => {
 				role: "assistant",
 				usage: { input: 81 },
 				stopReason: "toolUse",
-				content: [{ type: "toolCall", name: "read" }],
+				content: [{ type: "toolCall", id: "pending", name: "read" }],
 			},
 		});
 		for (let i = 0; i < 2; i++)
@@ -4118,7 +5178,387 @@ describe("Pi dreamer prompt-token budget", () => {
 					],
 				},
 			});
-		expect(await run).toMatchObject({ ok: false, reason: "token_budget" });
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { refusedCalls: 2 } },
+		});
+	});
+
+	async function budgetScript(tokenBudget = 100) {
+		const child = createMockChild();
+		const { runner } = runnerWith(child, {
+			invocation,
+			subagentExtensions: ["subagent-entry.js"],
+		});
+		const prompt = once(child.stdin, "data");
+		const run = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			tokenBudget,
+		});
+		await prompt;
+		const issueCalls = (input: number, ...ids: string[]) =>
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					usage: { input },
+					stopReason: "toolUse",
+					content: ids.map((id) => ({ type: "toolCall", id, name: "read" })),
+				},
+			});
+		const queueSteer = (disposition?: "handled") => {
+			expect(child.stdinText).toContain("dreamer-finalize");
+			child.writeStdoutLine({
+				type: "response",
+				command: "steer",
+				id: "dreamer-finalize",
+				success: true,
+				...(disposition && { data: { disposition } }),
+			});
+		};
+		const sendUserMessage = (text: string) => {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "user",
+					content: [{ type: "text", text }],
+				},
+			});
+		};
+		const deliverSteer = (suffix = "") => {
+			const steer = JSON.parse(child.stdinText.trimEnd().split("\n").at(-1)!);
+			sendUserMessage(steer.message + suffix);
+		};
+		const refuse = (id?: string) =>
+			child.writeStdoutLine({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "read",
+				isError: true,
+				result: {
+					content: [
+						{
+							type: "text",
+							text: "Out of token budget: no more tool calls. Output your result now.",
+						},
+					],
+				},
+			});
+		const answer = () => {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					usage: { input: 1 },
+					stopReason: "stop",
+					content: [
+						{ type: "text", text: '<verify><verified id="1"/></verify>' },
+					],
+				},
+			});
+			child.emitClose();
+		};
+		return {
+			child,
+			run,
+			issueCalls,
+			queueSteer,
+			deliverSteer,
+			sendUserMessage,
+			refuse,
+			answer,
+		};
+	}
+
+	it.each([
+		2, 3,
+	])("accepts the finalize answer after %i pending reads are refused", async (count) => {
+		const { run, issueCalls, queueSteer, deliverSteer, refuse, answer } =
+			await budgetScript();
+		const ids = Array.from({ length: count }, (_, i) => `queued-${i}`);
+		issueCalls(81, ...ids);
+		refuse(ids[0]!);
+		queueSteer();
+		for (const id of ids.slice(1).reverse()) refuse(id);
+		deliverSteer();
+		answer();
+		expect(await run).toMatchObject({
+			ok: true,
+			assistantText: '<verify><verified id="1"/></verify>',
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 0 } },
+		});
+	});
+
+	it("spares a refused pending read but stops after two reads issued in response to finalize", async () => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "pending");
+		queueSteer();
+		deliverSteer();
+		refuse("pending");
+		issueCalls(1, "post-1", "post-2");
+		refuse("post-1");
+		const killedAfterFirstPost = child.killed;
+		refuse("post-2");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 2 } },
+		});
+		expect(killedAfterFirstPost).toBe(false);
+	});
+
+	it("still stops on the second read after finalize with no pending calls", async () => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81);
+		queueSteer();
+		deliverSteer();
+		issueCalls(1, "post-1", "post-2");
+		refuse("post-1");
+		expect(child.killed).toBe(false);
+		refuse("post-2");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 2 } },
+		});
+	});
+
+	it("does not count reads from a new reply that began before steer delivery", async () => {
+		const { run, issueCalls, queueSteer, deliverSteer, refuse, answer } =
+			await budgetScript();
+		issueCalls(81, "pending");
+		refuse("pending");
+		queueSteer();
+		issueCalls(1, "late-1", "late-2");
+		refuse("late-1");
+		refuse("late-2");
+		deliverSteer();
+		answer();
+		expect(await run).toMatchObject({
+			ok: true,
+			assistantText: '<verify><verified id="1"/></verify>',
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 0 } },
+		});
+	});
+
+	it.each([
+		"undelivered",
+		"rewritten",
+	] as const)("bounds the exemption when the steer is %s", async (delivery) => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "pending");
+		queueSteer();
+		refuse("pending");
+		if (delivery === "rewritten") deliverSteer(" (added by an input handler)");
+		for (const id of ["slipped", "post-1", "post-2"]) {
+			issueCalls(2, id);
+			refuse(id);
+		}
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { spent: 87, refusedCalls: 2, hardStopped: true } },
+		});
+	});
+
+	it("bounds the exemption after a step-reserve finalize with no delivery", async () => {
+		const { child, run, issueCalls, queueSteer, refuse } =
+			await budgetScript(3_000_000);
+		for (let i = 1; i <= 57; i++) issueCalls(10, `read-${i}`);
+		issueCalls(10, "pending");
+		queueSteer();
+		refuse("pending");
+		issueCalls(10, "slipped");
+		refuse("slipped");
+		issueCalls(10, "post-1", "post-2");
+		refuse("post-1");
+		refuse("post-2");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: {
+				tokenBudget: { spent: 600, finalizeFired: true, refusedCalls: 2 },
+			},
+		});
+	});
+
+	it("does not mistake an unrelated user message for the finalize steer", async () => {
+		const {
+			run,
+			issueCalls,
+			queueSteer,
+			sendUserMessage,
+			deliverSteer,
+			refuse,
+			answer,
+		} = await budgetScript();
+		issueCalls(81, "pending");
+		queueSteer();
+		refuse("pending");
+		sendUserMessage("An unrelated message");
+		issueCalls(1, "slipped-1", "slipped-2");
+		refuse("slipped-1");
+		refuse("slipped-2");
+		deliverSteer();
+		answer();
+		expect(await run).toMatchObject({
+			ok: true,
+			meta: { tokenBudget: { refusedCalls: 0 } },
+		});
+	});
+
+	it("spares three calls in each of the two eligible replies then counts two after delivery", async () => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "pending-1", "pending-2", "pending-3");
+		queueSteer();
+		for (const id of ["pending-1", "pending-2", "pending-3"]) refuse(id);
+		issueCalls(1, "slipped-1", "slipped-2", "slipped-3");
+		for (const id of ["slipped-1", "slipped-2", "slipped-3"]) refuse(id);
+		deliverSteer();
+		for (const id of ["post-1", "post-2"]) {
+			issueCalls(1, id);
+			refuse(id);
+		}
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { spent: 84, refusedCalls: 2 } },
+		});
+	});
+
+	it("ends a finalized run when the RPC input pipe breaks", async () => {
+		const { child, run, issueCalls } = await budgetScript();
+		issueCalls(81, "pending");
+		child.stdin.emit("error", new Error("write EPIPE"));
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "Pi RPC input failed: write EPIPE",
+		});
+	});
+
+	it.each([
+		"result",
+		"invocation",
+	] as const)("counts refusals without ids on the %s", async (missing) => {
+		const { child, run, issueCalls, refuse } = await budgetScript();
+		if (missing === "result") {
+			issueCalls(81, "pending-a", "pending-b");
+			refuse();
+			refuse();
+		} else {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					usage: { input: 81 },
+					content: [
+						{ type: "toolCall", name: "read" },
+						{ type: "toolCall", name: "read" },
+					],
+				},
+			});
+			refuse("pending-a");
+			refuse("pending-b");
+		}
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { refusedCalls: 2 } },
+		});
+	});
+
+	it.each([
+		false,
+		true,
+	])("counts reused tool IDs after delivery (retry: %s)", async (retry) => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "dup");
+		queueSteer();
+		refuse("dup");
+		deliverSteer();
+		if (retry) {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					stopReason: "error",
+					usage: { input: 0 },
+					content: [],
+				},
+			});
+			child.writeStdoutLine({ type: "auto_retry_start" });
+		}
+		issueCalls(2, "dup", "post");
+		refuse("dup");
+		refuse("post");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { spent: 83, refusedCalls: 2 } },
+		});
+	});
+
+	it("logs a swallowed finalize steer and the IDs of spared refusals", async () => {
+		const logs = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+		try {
+			const { child, run, issueCalls, queueSteer, refuse } =
+				await budgetScript();
+			issueCalls(81, "pending");
+			queueSteer("handled");
+			refuse("pending");
+			issueCalls(1, "slipped");
+			refuse("slipped");
+			issueCalls(1, "post-1", "post-2");
+			refuse("post-1");
+			refuse("post-2");
+			child.emitClose();
+			expect(await run).toMatchObject({
+				reason: "token_budget",
+				meta: { tokenBudget: { refusedCalls: 2 } },
+			});
+			expect(
+				logs.mock.calls.filter(([, message]) =>
+					message.startsWith("Pi dreamer finalize:"),
+				),
+			).toEqual([
+				[
+					"subagent",
+					"Pi dreamer finalize: steer was handled by an input extension",
+				],
+				[
+					"subagent",
+					"Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
+					{ toolCallId: "pending" },
+				],
+				[
+					"subagent",
+					"Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
+					{ toolCallId: "slipped" },
+				],
+			]);
+		} finally {
+			logs.mockRestore();
+		}
 	});
 
 	it("resolves subagent-entry.js from both dist/ and nested subpath dirs like dist/dreamer/", async () => {
@@ -4168,3 +5608,180 @@ describe("Pi dreamer prompt-token budget", () => {
 		}
 	});
 });
+
+it.each([
+	"stdout",
+	"stderr",
+] as const)("forwards child temperature decisions from %s once per model", async (channel) => {
+	__temperatureTest.reset();
+	const logged = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+	try {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const result = runner.run({
+			...baseOptions,
+			accountingSessionId: "sampling-session",
+		});
+		const notices = [
+			{
+				type: "mc_temperature",
+				model: "openai-codex/gpt-6.1-sol",
+				supported: null,
+				source: "none",
+			},
+			{
+				type: "mc_temperature",
+				model: "openrouter/google/gemini-3.8-flash",
+				supported: true,
+				source: "catalog",
+				entry: "openrouter/google/gemini-3.8-flash",
+			},
+			// Malformed notices are ignored rather than logged.
+			{
+				type: "mc_temperature",
+				model: "x/y",
+				supported: "yes",
+				source: "host",
+			},
+			{
+				type: "mc_temperature",
+				model: "x/z",
+				supported: true,
+				source: "guess",
+			},
+		];
+		for (let count = 0; count < 2; count++) {
+			for (const notice of notices) {
+				if (channel === "stdout") child.writeStdoutLine(notice);
+				else child.writeStderr(`${JSON.stringify(notice)}\n`);
+			}
+		}
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "ok" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.emitClose(0);
+		expect((await result).ok).toBe(true);
+		const decisions = logged.mock.calls.filter(([, message]) =>
+			String(message).startsWith("Subagent temperature"),
+		);
+		expect(decisions).toEqual([
+			[
+				"sampling-session",
+				"Subagent temperature omitted for openai-codex/gpt-6.1-sol: no host or models.dev metadata",
+			],
+			[
+				"sampling-session",
+				"Subagent temperature sent for openrouter/google/gemini-3.8-flash: models.dev cache entry openrouter/google/gemini-3.8-flash says yes",
+			],
+		]);
+	} finally {
+		logged.mockRestore();
+		__temperatureTest.reset();
+	}
+});
+
+for (const targetHarness of ["pi", "omp"] as const) {
+	for (const agent of [
+		"magic-context-historian",
+		"dreamer-classifier",
+		"dreamer-memory-mapper",
+	]) {
+		it(`${targetHarness} classifies Zen free-tier ${agent} failure without retaining the body`, async () => {
+			__setPiHarnessKindForTesting(targetHarness);
+			const root = createTestTempDirFromPath(join(tmpdir(), "mc-zen-refusal-"));
+			const previous = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+			process.env.MAGIC_CONTEXT_TEST_DATA_DIR = root;
+			closeDatabase();
+			const child = createMockChild();
+			const { runner, spawnImpl } = runnerWith(child, {
+				invocation: { command: targetHarness, prefixArgs: [], targetHarness },
+			});
+			const progress: unknown[] = [];
+			const logs = spyOn(loggerModule, "sessionLog").mockImplementation(
+				() => {},
+			);
+			const raw = `403 {"type":"FreeTierError","message":"OpenCode's free tier can only be used from within OpenCode.","private":"PRIVATE_BODY_SENTINEL"}`;
+			try {
+				const pending = runner.run({
+					...baseOptions,
+					agent,
+					model: "opencode/free",
+					accountingSessionId: "zen-refusal",
+					onProgress: (event) => progress.push(event),
+				});
+				const args = (spawnImpl.mock.calls as unknown[][])[0]?.[1] as string[];
+				const emptyTools = targetHarness === "omp" ? "--tools=" : "--no-tools";
+				expect(args.includes(emptyTools)).toBe(
+					agent !== "dreamer-memory-mapper",
+				);
+				expect(
+					readFileSync(
+						requirePromptPath(args[args.indexOf("--system-prompt") + 1]),
+						"utf8",
+					),
+				).toBe(baseOptions.systemPrompt);
+				child.writeStderr(raw.slice(0, 18));
+				child.writeStderr(raw.slice(18));
+				child.writeStdoutLine({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: raw,
+					},
+				});
+				child.writeStdoutLine(
+					agentEnd([
+						{
+							role: "assistant",
+							content: [],
+							stopReason: "error",
+							errorMessage: raw,
+						},
+					]),
+				);
+				child.emitClose(0);
+				const result = await pending;
+				expect(result).toMatchObject({
+					ok: false,
+					meta: {
+						failureClass: "opencode_zen_free_tier",
+						errorClass: "FreeTierError",
+					},
+				});
+				if (result.ok) throw new Error("expected refused invocation");
+				expect(result.error).toContain(
+					`choose another ${agent.includes("historian") ? "historian" : "dreamer"} model for ${targetHarness === "omp" ? "Oh My Pi" : "Pi"}`,
+				);
+				const db = openDatabase();
+				if (!db)
+					throw new Error("Zen refusal accounting database did not open");
+				const [row] = getSubagentInvocations(db, "zen-refusal");
+				expect(row?.error).toBe(result.error);
+				expect(row?.status).toBe("failed");
+				expect(
+					JSON.stringify({ result, progress, logs: logs.mock.calls, row }),
+				).not.toContain("PRIVATE_BODY_SENTINEL");
+				expect(
+					logs.mock.calls.some((call) =>
+						String(call[1]).includes("opencode_zen_free_tier"),
+					),
+				).toBe(true);
+			} finally {
+				logs.mockRestore();
+				closeDatabase();
+				if (previous === undefined)
+					delete process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
+				else process.env.MAGIC_CONTEXT_TEST_DATA_DIR = previous;
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	}
+}

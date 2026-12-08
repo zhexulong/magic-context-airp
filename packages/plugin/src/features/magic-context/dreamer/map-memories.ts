@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 
 import { DREAMER_MEMORY_MAPPER_AGENT } from "../../../agents/dreamer";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
-import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
+import type {
+    HiddenCompletion,
+    HiddenCompletionExecutor,
+} from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import {
@@ -13,6 +16,7 @@ import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
 import { log } from "../../../shared/logger";
 import type { ModelInput } from "../../../shared/model-resolution";
+import { isRecord } from "../../../shared/record-type-guard";
 import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import {
@@ -26,7 +30,7 @@ import {
 import type { SubagentInvocationStatus } from "../storage-subagent-invocations";
 import { failedInvocationStatus, recordChildInvocation } from "../subagent-token-capture";
 import { readFailedChildMessages } from "./failed-invocation-evidence";
-import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
+import { DREAMER_FIRST_OUTPUT_TIMEOUT_MS, runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import { type LeaseAcquisition, runLeaseGuardedWrite, startLeaseHeartbeat } from "./lease";
 import { assertNoDuplicateManifestIds } from "./manifest-parser";
 import {
@@ -36,14 +40,23 @@ import {
     type MapMemoryInput,
     type ParsedMemoryMapping,
     parseMapMemoriesManifest,
+    parsePartialMapMemoriesManifest,
+    seedIdentifierCandidates,
     validateMapMemoriesManifest,
 } from "./map-memories-prompt";
+import {
+    isMapMemoryDeferred,
+    mapMemoryRetryKey,
+    nextMapMemoryRetry,
+    readMapMemoryRetries,
+} from "./map-memories-retry";
 import { isDirectiveShapedProjectRule } from "./memory-claim-safety";
 import {
     DreamerModuleFailureError,
     type DreamerModuleRoute,
     getModuleMemoryIdentities,
 } from "./module-apply";
+import { setDreamState } from "./storage-dream-state";
 import { DreamTokenBudgetExceeded } from "./token-budget";
 
 /**
@@ -51,36 +64,34 @@ import { DreamTokenBudgetExceeded } from "./token-budget";
  * every UNMAPPED project memory (or marks it file-independent), so verify can
  * select memories whose backing files changed since their last verification.
  *
- * Self-maintaining: the gate is "unmapped memories exist", so the expensive
+ * Self-maintaining: the gate is "eligible unmapped memories exist", so the expensive
  * initial pool backfill happens once (across batches), then only the cheap
  * trickle of newly-added memories is mapped on later runs.
  *
  * Shared files can reduce reads, but cumulative prompt replay, not just peak
  * context, must fit the token budget. Small batches bank progress before the
  * next investigation and leave unmapped memories resumable.
- * No max-turns (the agent's maxSteps cap is the only ceiling); a batch that
- * fails to emit a manifest simply leaves its memories unmapped for the next run.
+ * Closed per-memory decisions survive an interrupted child. Undecided memories
+ * remain unmapped and repeated failures back off without blocking new work.
  */
 
-// A 14-day Gemini fit predicts ~1.75M prompt tokens for 20 memories, including
-// ~880K fixed per-child overhead. This is ~70% of the 2.5M default budget; smaller
-// batches repeatedly pay that overhead and reduce backfill throughput.
-// Outcome counts omit remapping and observed costs vary widely, so this is not
-// an upper bound (docs/reports/verify-token-budget-2026-09-30.md).
-const MAP_BATCH_SIZE = 20;
+// Five memories at three investigation calls plus one answer each need about
+// 20 steps. Even ten calls plus an answer each fit the mapper agent's 60-step
+// limit, leaving room to finalize output rather than aborting an oversized batch.
+// Timeouts retry smaller groups: five becomes 2+2+1, and two becomes 1+1.
+const MAP_BATCH_SIZE = 5;
 
 /**
  * Minimum wall-clock budget for one agentic mapping batch. Keep the existing
  * four-minute floor even with smaller batches: reducing the memory count does
  * not bound the latency of a slow provider or an individual tool investigation.
- * Large backfills then bank
- * each committed batch and resume their remainder on a later run.
+ * Timeout splits each receive this same floor, if the task deadline permits;
+ * otherwise the unmapped remainder resumes on a later run.
  */
 export const MAP_BATCH_FLOOR_MS = 240_000;
 
-/** Stop after two timeout-class failures: repeated timeouts mean this model cannot
- * finish the current mapping batch within its fair slice, so more attempts only
- * burn the deadline and quota without making the resumable backlog smaller. */
+/** Split timed-out multi-memory batches; stop after two consecutive singleton
+ * timeouts with no committed mappings. */
 const CONSECUTIVE_TIMEOUT_LIMIT = 2;
 
 /** Cap on already-mapped file-independent rows re-queued per run. A silent
@@ -102,6 +113,9 @@ export interface MapMemoriesArgs {
     leaseAcquisition?: LeaseAcquisition;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
+    /** How long a model may stay silent before the chain moves to the next model.
+     *  Defaults to DREAMER_FIRST_OUTPUT_TIMEOUT_MS. */
+    firstOutputTimeoutMs?: number;
     tokenBudget?: number;
     onBudgetUpdate?: (state: { spent: number; finalizeFired: boolean }) => void;
     moduleRoute?: DreamerModuleRoute;
@@ -109,6 +123,9 @@ export interface MapMemoriesArgs {
 }
 
 export interface MapMemoriesResult {
+    failure?: unknown;
+    failureStage?: "child-start" | "prompt" | "apply";
+    deferred?: boolean;
     mapped: number;
     independent: number;
     /** Batches whose mappings were durably committed, not merely attempted. */
@@ -124,16 +141,89 @@ type MapBatchFailureClass = "timeout" | "other";
 interface MapBatchOutcome {
     mapped: number;
     independent: number;
+    committedIds: number[];
     /** A response with a closing root element may still omit trailing ids. Those
      * ids get one targeted in-run retry; if it omits them again, they stay unmapped
      * for the next resumable run. */
     requeue?: MapMemoryInput[];
-    /** Failed batches make no writes. The run loop needs the timeout class to
-     * distinguish a model-too-slow starvation streak from ordinary retries. */
+    /** Unanswered IDs from a complete manifest, not IDs rejected by the writer. */
+    missedIds?: number[];
+    /** Interrupted batches may still bank closed per-memory decisions. */
     failure?: {
+        error?: unknown;
+        stage?: "child-start" | "prompt" | "apply";
         class: MapBatchFailureClass;
         elapsedMs: number;
     };
+}
+
+function assistantText(messages: unknown[]): string | null {
+    const joined = messages
+        .filter(
+            (message) =>
+                isRecord(message) &&
+                (message.role === "assistant" ||
+                    (isRecord(message.info) && message.info.role === "assistant")),
+        )
+        .map(
+            (message) =>
+                extractLatestAssistantText([message]) ??
+                (isRecord(message) && Array.isArray(message.content)
+                    ? message.content
+                          .filter(isRecord)
+                          .filter((part) => part.type === "text" && typeof part.text === "string")
+                          .map((part) => part.text)
+                          .join("\n")
+                    : ""),
+        )
+        .join("\n");
+    return joined.trim() ? joined : null;
+}
+
+function currentManifest(text: string): string {
+    // A retry model can replace invalid output with a new <mappings> document
+    // in the same session. Validate that document, not the earlier rejected one.
+    const start = text.lastIndexOf("<mappings>");
+    return start < 0 ? text : text.slice(start);
+}
+
+export function parseMapMemoriesCompletion(
+    text: string,
+    completion: { messages?: unknown[] },
+    expectedIds: ReadonlySet<number>,
+): ReturnType<typeof validateMapMemoriesManifest> {
+    // A self-contained final reply replaces earlier incremental or rejected text.
+    // A closing fragment still needs the transcript's opening tag and decisions.
+    const source = /<mappings\b/i.test(text)
+        ? text
+        : assistantText(completion.messages ?? []) || text;
+    return validateMapMemoriesManifest(currentManifest(source), expectedIds);
+}
+
+export function validateClientMapMemories(
+    messages: unknown[],
+    expectedIds: ReadonlySet<number>,
+): ReturnType<typeof validateMapMemoriesManifest> {
+    if (hasLengthCappedOutput(messages)) {
+        throw new Error("map-memories returned length-capped output");
+    }
+    const raw = assistantText(messages);
+    if (raw == null) {
+        throw new Error("map-memories returned no output");
+    }
+    return validateMapMemoriesManifest(currentManifest(raw), expectedIds);
+}
+
+function logBatchUsage(messages: unknown[], committed: number, startedAt: number): void {
+    const steps = messages.filter(
+        (message) =>
+            isRecord(message) &&
+            (message.role === "assistant" ||
+                (isRecord(message.info) && message.info.role === "assistant")),
+    ).length;
+    log(
+        `[dreamer] map-memories batch: steps=${steps} committed=${committed} steps_per_memory=${committed ? (steps / committed).toFixed(2) : "n/a"} elapsed_ms=${Date.now() - startedAt}`,
+    );
 }
 
 /** Evenly split the remaining deadline, but never starve an agentic mapping batch
@@ -193,6 +283,7 @@ export function selectMapMemoryInputs(
     db: Database,
     projectIdentity: string,
     repoDir: string,
+    includeDeferred = false,
 ): MapMemoryInput[] {
     const active = getMemoriesByProject(db, projectIdentity);
     const activeIds = active.map((m) => m.id);
@@ -213,7 +304,10 @@ export function selectMapMemoryInputs(
         if (requeue.length >= MAX_INDEPENDENT_REQUEUE_PER_RUN) break;
     }
 
-    return [...unmappedInputs, ...requeue];
+    const retries = readMapMemoryRetries(db, projectIdentity);
+    return [...unmappedInputs, ...requeue].filter(
+        (memory) => includeDeferred || !isMapMemoryDeferred(memory, retries),
+    );
 }
 
 export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesResult> {
@@ -224,14 +318,27 @@ export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesRes
         remaining: 0,
         complete: true,
     };
-    const inputs = selectMapMemoryInputs(args.db, args.projectIdentity, args.sessionDirectory);
-    if (inputs.length === 0) return result;
+    const allInputs = selectMapMemoryInputs(
+        args.db,
+        args.projectIdentity,
+        args.sessionDirectory,
+        true,
+    );
+    const retries = readMapMemoryRetries(args.db, args.projectIdentity);
+    const activeIds = new Set(allInputs.map((memory) => String(memory.id)));
+    for (const id of Object.keys(retries)) if (!activeIds.has(id)) delete retries[id];
+    const inputs = allInputs.filter((memory) => !isMapMemoryDeferred(memory, retries));
+    result.remaining = allInputs.length;
+    result.complete = result.remaining === 0;
+    if (inputs.length === 0) {
+        if (allInputs.length > 0) result.deferred = true;
+        return result;
+    }
 
     const batches: Array<{ inputs: MapMemoryInput[]; isOmissionRetry: boolean }> = [];
     for (let i = 0; i < inputs.length; i += MAP_BATCH_SIZE) {
         batches.push({ inputs: inputs.slice(i, i + MAP_BATCH_SIZE), isOmissionRetry: false });
     }
-    result.remaining = inputs.length;
 
     const abortController = new AbortController();
     const heartbeat = startLeaseHeartbeat(
@@ -245,6 +352,7 @@ export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesRes
     try {
         let consecutiveTimeouts = 0;
         let timeoutStreakElapsedMs: number[] = [];
+        const countedMisses = new Set<number>();
         for (let i = 0; i < batches.length; i += 1) {
             const remainingMs = Math.max(0, args.deadline - Date.now());
             if (remainingMs <= 0) {
@@ -265,7 +373,30 @@ export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesRes
             const batch = batches[i];
             if (!batch) break;
             const outcome = await mapOneBatch(args, batch.inputs, sliceMs, abortController.signal);
+            if (outcome.failure) {
+                result.failure = outcome.failure.error;
+                result.failureStage = outcome.failure.stage;
+            }
             const committed = outcome.mapped + outcome.independent;
+            const committedIds = new Set(outcome.committedIds);
+            const missedIds = new Set(outcome.missedIds);
+            runLeaseGuardedWrite(args.db, args.holderId, args.leaseKey, () => {
+                for (const memory of batch.inputs) {
+                    if (committedIds.has(memory.id)) {
+                        delete retries[memory.id];
+                        continue;
+                    }
+                    if (missedIds.has(memory.id) && !countedMisses.has(memory.id)) {
+                        countedMisses.add(memory.id);
+                        retries[memory.id] = nextMapMemoryRetry(memory, retries[memory.id]);
+                    }
+                }
+                setDreamState(
+                    args.db,
+                    mapMemoryRetryKey(args.projectIdentity),
+                    JSON.stringify(retries),
+                );
+            });
             result.mapped += outcome.mapped;
             result.independent += outcome.independent;
             result.remaining -= committed;
@@ -278,8 +409,10 @@ export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesRes
                     // A closed root proves this is an omission rather than a truncated
                     // prefix. Retry only the omitted tail once; repeat omissions stay
                     // unmapped so a later run can resume without an unbounded loop.
-                    batches.splice(i + 1, 0, {
-                        inputs: outcome.requeue,
+                    batches.push({
+                        inputs: outcome.requeue.filter(
+                            (memory) => !isMapMemoryDeferred(memory, retries),
+                        ),
                         isOmissionRetry: true,
                     });
                     log(
@@ -292,17 +425,42 @@ export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesRes
                 }
             }
 
-            if (outcome.failure?.class === "timeout") {
+            if (outcome.failure?.class === "timeout" && batch.inputs.length > 1) {
+                const unmapped = batch.inputs.filter((memory) => !committedIds.has(memory.id));
+                const splitSize = Math.floor(batch.inputs.length / 2);
+                const splits: typeof batches = [];
+                for (let offset = 0; offset < unmapped.length; offset += splitSize) {
+                    splits.push({
+                        inputs: unmapped.slice(offset, offset + splitSize),
+                        isOmissionRetry: batch.isOmissionRetry,
+                    });
+                }
+                if (splits.length > 0) {
+                    // Queue children before later work and include each in the batch
+                    // count used to divide the deadline. Try these splits now, before
+                    // backoff, to distinguish a slow memory from an oversized batch.
+                    batches.splice(i + 1, 0, ...splits);
+                    log(
+                        `[dreamer] map-memories: splitting batch [${batch.inputs.map((memory) => memory.id).join(",")}] into ${splits.map((split) => split.inputs.length).join("+")} after timeout; retrying ${unmapped.length} uncommitted mapping(s)`,
+                    );
+                }
+            }
+
+            if (
+                outcome.failure?.class === "timeout" &&
+                batch.inputs.length === 1 &&
+                committed === 0
+            ) {
                 consecutiveTimeouts += 1;
                 timeoutStreakElapsedMs.push(outcome.failure.elapsedMs);
                 if (consecutiveTimeouts >= CONSECUTIVE_TIMEOUT_LIMIT) {
                     result.stopReason = "timeout-circuit-breaker";
                     log(
-                        `[dreamer] map-memories starvation: circuit breaker tripped after ${consecutiveTimeouts} consecutive batch timeouts (model too slow for its time slice); per-batch elapsed [${timeoutStreakElapsedMs.join("ms, ")}ms] vs ${sliceMs}ms slice; stopping with ${result.remaining} mapping(s) remaining`,
+                        `[dreamer] map-memories starvation: circuit breaker tripped after ${consecutiveTimeouts} consecutive batch timeouts with no committed mappings (investigation made no durable progress); per-batch elapsed [${timeoutStreakElapsedMs.join("ms, ")}ms] vs ${sliceMs}ms slice; stopping with ${result.remaining} mapping(s) remaining`,
                     );
                     break;
                 }
-            } else {
+            } else if (committed > 0 || outcome.failure?.class !== "timeout") {
                 // A success or non-timeout failure should not poison the next
                 // timeout streak; those preserve the existing retry-next-run path.
                 consecutiveTimeouts = 0;
@@ -321,10 +479,10 @@ export async function mapMemories(args: MapMemoriesArgs): Promise<MapMemoriesRes
 
 /**
  * Map one batch in its own child session. Cleanup deletes a finished session;
- * unfinished sessions are left for the stale-child cleanup job. A manifest missing
- * its closing XML root writes nothing. Complete XML may commit a subset and retry
- * only omitted ids once. If the token guard asked the child to stop investigating,
- * omitted ids wait for the next run rather than spending another child budget.
+ * unfinished sessions are left for the stale-child cleanup job. Complete
+ * <memory .../> decisions can commit even when interruption prevents </mappings>.
+ * Omitted ids stay unmapped; a finished document may retry omissions once, after
+ * the other queued memories have had a turn.
  */
 async function mapOneBatch(
     args: MapMemoriesArgs,
@@ -336,12 +494,17 @@ async function mapOneBatch(
     let promptSettled = false;
     const startedAt = Date.now();
     let budgetFinalized = false;
+    let failedCompletion: HiddenCompletion | undefined;
+    let stage: "child-start" | "prompt" | "apply" = "child-start";
     const onBudgetUpdate: NonNullable<MapMemoriesArgs["onBudgetUpdate"]> = (state) => {
         budgetFinalized ||= state.finalizeFired;
         args.onBudgetUpdate?.(state);
     };
     try {
-        const prompt = buildMapMemoriesPrompt(args.projectIdentity, batch);
+        const prompt = buildMapMemoriesPrompt(
+            args.projectIdentity,
+            await seedIdentifierCandidates(batch, args.sessionDirectory),
+        );
         if (args.hiddenCompletionExecutor) {
             const run = await runHiddenSingleShotPrompt({
                 executor: args.hiddenCompletionExecutor,
@@ -356,27 +519,40 @@ async function mapOneBatch(
                 model: args.model,
                 fallbackModels: args.fallbackModels,
                 timeoutMs: sliceMs,
+                firstOutputTimeoutMs: args.firstOutputTimeoutMs ?? DREAMER_FIRST_OUTPUT_TIMEOUT_MS,
                 signal,
-                parse: (text) =>
-                    validateMapMemoriesManifest(text, new Set(batch.map((memory) => memory.id))),
+                onOpened: () => {
+                    stage = "prompt";
+                },
+                onFailureOutput: (completion) => {
+                    failedCompletion = completion;
+                },
+                parse: (text, completion) =>
+                    parseMapMemoriesCompletion(
+                        text,
+                        completion,
+                        new Set(batch.map((memory) => memory.id)),
+                    ),
             });
             recordInvocation(args, startedAt, {
                 status: "completed",
                 messages: run.completion.messages ?? [],
+                tokens: run.completion.usage,
             });
+            stage = "apply";
             const outcome = await applyParsedBatchMappings(
                 args,
                 batch,
                 run.validated,
                 budgetFinalized,
+                true,
             );
-            const returnedIds = new Set(run.validated.map((entry) => entry.id));
-            return {
-                ...outcome,
-                requeue: budgetFinalized
-                    ? []
-                    : batch.filter((memory) => !returnedIds.has(memory.id)),
-            };
+            logBatchUsage(
+                run.completion.messages ?? [],
+                outcome.mapped + outcome.independent,
+                startedAt,
+            );
+            return completedMapBatch(outcome, batch, run.validated, budgetFinalized);
         }
         const client = args.client;
         if (!client)
@@ -397,6 +573,7 @@ async function mapOneBatch(
         );
         agentSessionId = typeof created?.id === "string" ? created.id : null;
         if (!agentSessionId) throw new Error("Could not create map-memories session.");
+        stage = "prompt";
 
         const run = await shared.promptSyncWithValidatedOutputRetry(
             client,
@@ -418,68 +595,76 @@ async function mapOneBatch(
                     onBudgetUpdate,
                 }),
                 timeoutMs: sliceMs,
+                firstOutputTimeoutMs: args.firstOutputTimeoutMs ?? DREAMER_FIRST_OUTPUT_TIMEOUT_MS,
                 signal,
                 fallbackModels: args.fallbackModels,
                 callContext: "dreamer:map-memories",
                 fetchOutput: async () => {
                     const messagesResponse = await client.session.messages({
                         path: { id: agentSessionId as string },
-                        query: { directory: args.sessionDirectory, limit: 100 },
+                        query: { directory: args.sessionDirectory, limit: 200 },
                     });
                     return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
                         preferResponseOnMissingData: true,
                     });
                 },
-                validateOutput: (messages) => {
-                    if (hasLengthCappedOutput(messages)) {
-                        throw new Error("map-memories returned length-capped output");
-                    }
-                    const text = extractLatestAssistantText(messages);
-                    if (!text) throw new Error("map-memories returned no output");
-                    return validateMapMemoriesManifest(
-                        text,
-                        new Set(batch.map((memory) => memory.id)),
-                    );
-                },
+                validateOutput: (messages) =>
+                    validateClientMapMemories(messages, new Set(batch.map((memory) => memory.id))),
             },
         );
         promptSettled = true;
 
         recordInvocation(args, startedAt, { status: "completed", messages: run.output });
-        const outcome = await applyParsedBatchMappings(args, batch, run.validated, budgetFinalized);
-        const returnedIds = new Set(
-            run.validated
-                .filter((entry) => batch.some((memory) => memory.id === entry.id))
-                .map((entry) => entry.id),
+        stage = "apply";
+        const outcome = await applyParsedBatchMappings(
+            args,
+            batch,
+            run.validated,
+            budgetFinalized,
+            true,
         );
-        return {
-            ...outcome,
-            requeue: budgetFinalized ? [] : batch.filter((memory) => !returnedIds.has(memory.id)),
-        };
+        logBatchUsage(run.output, outcome.mapped + outcome.independent, startedAt);
+        return completedMapBatch(outcome, batch, run.validated, budgetFinalized);
     } catch (error) {
         const desc = describeError(error);
         log(
             `[dreamer] map-memories batch failed: ${desc.brief}`,
             desc.stackHead ? { stackHead: desc.stackHead } : undefined,
         );
+        const messages =
+            failedCompletion?.messages ??
+            (await readFailedChildMessages(args.client, agentSessionId, args.sessionDirectory)) ??
+            [];
         recordInvocation(args, startedAt, {
             status: failedInvocationStatus(error),
             error,
-            messages: await readFailedChildMessages(
-                args.client,
-                agentSessionId,
-                args.sessionDirectory,
-            ),
+            messages,
+            tokens: failedCompletion?.usage,
         });
-        if (error instanceof DreamerModuleFailureError || error instanceof DreamTokenBudgetExceeded)
-            throw error;
-        // Swallow per-batch failures: the batch's memories stay unmapped and are
-        // retried next run. Only an abort/lease-loss should stop the whole task.
+        // Stop if another worker took ownership of this task or the shared memory
+        // module rejected its write. Neither condition permits a local fallback write.
+        if (error instanceof DreamerModuleFailureError) throw error;
         if (signal.aborted) throw error;
+        const recovered = parsePartialMapMemoriesManifest(
+            assistantText(messages) || failedCompletion?.text || "",
+            new Set(batch.map((memory) => memory.id)),
+        );
+        const outcome = await applyParsedBatchMappings(
+            args,
+            batch,
+            recovered,
+            budgetFinalized,
+            true,
+        );
+        logBatchUsage(messages, outcome.mapped + outcome.independent, startedAt);
+        // A token-budget stop still terminates the task, but does not erase decisions
+        // already emitted by the child. The next run observes their durable mappings.
+        if (error instanceof DreamTokenBudgetExceeded) throw error;
         return {
-            mapped: 0,
-            independent: 0,
+            ...outcome,
             failure: {
+                error,
+                stage,
                 class: isTimeoutClassError(error) ? "timeout" : "other",
                 elapsedMs: Date.now() - startedAt,
             },
@@ -498,6 +683,24 @@ async function mapOneBatch(
     }
 }
 
+function completedMapBatch(
+    outcome: MapBatchOutcome,
+    batch: MapMemoryInput[],
+    parsed: ParsedMemoryMapping[],
+    budgetFinalized: boolean,
+): MapBatchOutcome {
+    // A partial reply requested by the token guard is not evidence that a memory
+    // could not be mapped. Neither is a valid decision the writer did not accept.
+    if (budgetFinalized) return outcome;
+    const decided = new Set(parsed.map(({ id }) => id));
+    const committed = new Set(outcome.committedIds);
+    return {
+        ...outcome,
+        missedIds: batch.filter(({ id }) => !decided.has(id)).map(({ id }) => id),
+        requeue: batch.filter(({ id }) => !committed.has(id)),
+    };
+}
+
 /** Parse a complete manifest and commit the entries that belong to this batch.
  * A closed root proves the parser did not see a truncated prefix, so omitted ids
  * may remain unmapped for a targeted retry; unknown ids are never written. */
@@ -506,7 +709,12 @@ export async function applyBatchMappings(
     batch: MapMemoryInput[],
     manifestText: string,
 ): Promise<{ mapped: number; independent: number }> {
-    return applyParsedBatchMappings(args, batch, parseMapMemoriesManifest(manifestText));
+    const { mapped, independent } = await applyParsedBatchMappings(
+        args,
+        batch,
+        parseMapMemoriesManifest(manifestText),
+    );
+    return { mapped, independent };
 }
 
 async function applyParsedBatchMappings(
@@ -514,7 +722,8 @@ async function applyParsedBatchMappings(
     batch: MapMemoryInput[],
     parsed: ParsedMemoryMapping[],
     budgetFinalized = false,
-): Promise<{ mapped: number; independent: number }> {
+    allowPartial = false,
+): Promise<{ mapped: number; independent: number; committedIds: number[] }> {
     const batchIds = new Set(batch.map((memory) => memory.id));
     const valid = parsed.filter((entry) => batchIds.has(entry.id));
     const unknown = parsed.filter((entry) => !batchIds.has(entry.id));
@@ -531,7 +740,7 @@ async function applyParsedBatchMappings(
     // The token guard asks the child to stop investigating and return only ids it
     // checked, so low coverage is expected then. Without that stop request, reject
     // low coverage before writes: the child may have answered a different batch.
-    if (!budgetFinalized && valid.length * 2 < batch.length) {
+    if (!allowPartial && !budgetFinalized && valid.length * 2 < batch.length) {
         throw new Error(
             `mappings manifest covers ${valid.length}/${batch.length} batch ids after filtering unknown entries; rejecting mostly-wrong manifest`,
         );
@@ -541,7 +750,7 @@ async function applyParsedBatchMappings(
             `[dreamer] map-memories: accepted partial manifest after token budget: ${valid.length}/${batch.length}`,
         );
     }
-    if (valid.length === 0) return { mapped: 0, independent: 0 };
+    if (valid.length === 0) return { mapped: 0, independent: 0, committedIds: [] };
 
     // Pre-normalize each mapping's files OUTSIDE the transaction (path
     // normalization does git/realpath I/O). Independent → sentinel (empty set).
@@ -615,10 +824,11 @@ async function applyParsedBatchMappings(
             mappingOrigin: "mapper",
         });
     }
-    if (planned.length === 0) return { mapped: 0, independent: 0 };
+    if (planned.length === 0) return { mapped: 0, independent: 0, committedIds: [] };
 
     let mapped = 0;
     let independent = 0;
+    const committedIds: number[] = [];
     if (args.moduleRoute) {
         const identities = getModuleMemoryIdentities(
             args.db,
@@ -673,36 +883,50 @@ async function applyParsedBatchMappings(
         );
         for (const item of planned) {
             const identity = identities.get(item.id);
-            if (identity && accepted.has(identity.moduleId))
+            if (identity && accepted.has(identity.moduleId)) {
                 item.independent ? (independent += 1) : (mapped += 1);
+                committedIds.push(item.id);
+            }
         }
-        return { mapped, independent };
+        return { mapped, independent, committedIds };
     }
     const now = Date.now();
     runLeaseGuardedWrite(args.db, args.holderId, args.leaseKey, () => {
         for (const item of planned) {
             recordMemoryMapping(args.db, item.id, item.files, now, item.mappingOrigin);
             item.independent ? (independent += 1) : (mapped += 1);
+            committedIds.push(item.id);
         }
     });
-    return { mapped, independent };
+    return { mapped, independent, committedIds };
 }
 
 function recordInvocation(
     args: MapMemoriesArgs,
     startedAt: number,
-    params: { status: SubagentInvocationStatus; messages?: unknown[]; error?: unknown },
+    params: {
+        status: SubagentInvocationStatus;
+        messages?: unknown[];
+        tokens?: HiddenCompletion["usage"];
+        error?: unknown;
+    },
 ): void {
     if (!args.parentSessionId) return;
     recordChildInvocation({
         db: args.db,
         parentSessionId: args.parentSessionId,
-        harness: "opencode",
+        harness: args.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
         subagent: "dreamer",
         task: "map-memories",
         startedAt,
         status: params.status,
         messages: params.messages,
+        tokens:
+            args.hiddenCompletionExecutor?.capabilities.harness === "opencode2"
+                ? params.tokens
+                : undefined,
+        attemptedModel: args.model,
+        configuredModels: args.fallbackModels,
         error: params.error,
     });
 }

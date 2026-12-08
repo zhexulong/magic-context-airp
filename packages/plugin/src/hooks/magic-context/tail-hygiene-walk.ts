@@ -1,15 +1,26 @@
 import { protectedToolTagNumbers } from "../../features/magic-context/reclaim-protection";
 import type { TagEntry } from "../../features/magic-context/types";
 import { isRecord } from "../../shared/record-type-guard";
-import { stableStringify } from "../../shared/stable-json";
+import { stableStringify, stableStringifyHash } from "../../shared/stable-json";
 import { contentTagOwnerMessageId } from "../../shared/tag-owner-id";
+import { TailHygieneJsonMemo } from "../../shared/tail-hygiene-json";
 import {
     estimateImageTokensFromDataUrl,
     estimateToolAttachmentImageTokens,
 } from "./image-token-estimate";
-import { providerVisibleMessage, providerVisiblePart } from "./provider-visible-parts";
+import {
+    providerVisibleMessageForTailHygiene as providerVisibleMessage,
+    providerVisibleMessageForOpenCode2,
+    providerVisiblePartForTailHygiene as providerVisiblePart,
+    providerVisiblePartForOpenCode2,
+} from "./provider-visible-parts";
 import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
+import {
+    CTX_REDUCE_OUTPUT,
+    isCtxReduceTool,
+    rememberCurrentToolOutputCount,
+} from "./tail-hygiene-output-count";
 import { isSyntheticTodoPart } from "./todo-view";
 
 export interface TailHygieneDeltas {
@@ -30,6 +41,7 @@ export interface TailHygienePartMeasurement {
     protected: boolean;
     /** The agent already requested this drop; it remains in the rendered token total until the next cache-busting render applies it. */
     queuedForDrop: boolean;
+    [CTX_REDUCE_OUTPUT]?: boolean;
 }
 
 export interface TailHygieneMeasurement {
@@ -362,34 +374,38 @@ function isDropSentinel(content: string): boolean {
     );
 }
 
-function toolOutputText(part: Record<string, unknown>): string | null {
+function toolOutputText(part: Record<string, unknown>, key: string): string | null {
+    const serialize = (value: unknown): string =>
+        partJsonMemo.get(key, value, () => safeStableStringify(value));
     if (part.type === "tool") {
         const state = isRecord(part.state) ? part.state : null;
         if (!state) return null;
-        if (state.output !== undefined) return safeStableStringify(state.output);
-        if (state.error !== undefined) return safeStableStringify(state.error);
-        if (state.result !== undefined) return safeStableStringify(state.result);
+        if (state.output !== undefined) return serialize(state.output);
+        if (state.error !== undefined) return serialize(state.error);
+        if (state.result !== undefined) return serialize(state.result);
         return null;
     }
     if (part.type === "tool_result") {
         const value = part.content ?? part.output ?? part.result;
-        return value === undefined ? null : safeStableStringify(value);
+        return value === undefined ? null : serialize(value);
     }
     return null;
 }
 
-function toolInputText(part: Record<string, unknown>): string | null {
+function toolInputText(part: Record<string, unknown>, key: string): string | null {
+    const serialize = (value: unknown): string =>
+        partJsonMemo.get(key, value, () => safeStableStringify(value));
     if (part.type === "tool") {
         const state = isRecord(part.state) ? part.state : null;
         if (!state || state.input === undefined) return null;
-        return safeStableStringify(state.input);
+        return serialize(state.input);
     }
     if (part.type === "tool-invocation") {
         const value = part.args ?? part.input;
-        return value === undefined ? null : safeStableStringify(value);
+        return value === undefined ? null : serialize(value);
     }
     if (part.type === "tool_use") {
-        return part.input === undefined ? null : safeStableStringify(part.input);
+        return part.input === undefined ? null : serialize(part.input);
     }
     return null;
 }
@@ -525,6 +541,33 @@ function buildTagAttribution(args: {
     return { protectedNumbers, messageTags, toolTagsByPart };
 }
 
+/**
+ * Tokens this part adds to the reclaimable share U. Prose (`text`) stays in the
+ * tail total T but never in U: U is tool output and files that are not yet
+ * reduced, as a share of the tail. Both TypeScript walks (OpenCode and Pi) use
+ * this one rule, so a full walk, a defer pass and the two hosts agree.
+ */
+export function reclaimableTailTokens(part: {
+    kind: TailHygienePartKind;
+    tokens: number;
+    tagStatus: TagEntry["status"] | null | undefined;
+    protected: boolean;
+    queuedForDrop: boolean;
+}): number {
+    return part.tagStatus === "active" &&
+        !part.protected &&
+        !part.queuedForDrop &&
+        part.kind !== "excluded" &&
+        part.kind !== "text"
+        ? part.tokens
+        : 0;
+}
+
+function isCtxReduceResult(part: unknown, tag: TagEntry | undefined): boolean {
+    const name = isRecord(part) ? (part.type === "tool" ? part.tool : part.toolName) : null;
+    return isCtxReduceTool(typeof name === "string" ? name : (tag?.toolName ?? null));
+}
+
 function snapshot(args: {
     key: string;
     kind: TailHygienePartKind;
@@ -538,10 +581,13 @@ function snapshot(args: {
     const tag = args.tag;
     const isProtected = tag ? args.protectedNumbers.has(tag.tagNumber) : false;
     const queuedForDrop = tag ? args.pendingDropTagNumbers.has(tag.tagNumber) : false;
-    const uTokens =
-        tag?.status === "active" && !isProtected && !queuedForDrop && args.kind !== "excluded"
-            ? args.tokens
-            : 0;
+    const uTokens = reclaimableTailTokens({
+        kind: args.kind,
+        tokens: args.tokens,
+        tagStatus: tag?.status,
+        protected: isProtected,
+        queuedForDrop,
+    });
     return {
         key: args.key,
         contentHash: memo.hash,
@@ -555,17 +601,35 @@ function snapshot(args: {
     };
 }
 
+const partJsonMemo = new TailHygieneJsonMemo();
+
 function excludedSnapshot(key: string, part: unknown): TailHygienePartMeasurement {
-    const content = safeStableStringify(part);
-    return snapshot({
+    const contentHash = partJsonMemo.get(
         key,
+        part,
+        () => {
+            if (part === null || part === undefined || typeof part === "string")
+                return memoizedContent("excluded", safeStableStringify(part)).hash;
+            try {
+                // measureWithReplay keeps only provider-visible fields before hashing or memo comparison.
+                return stableStringifyHash(part, "excluded\0");
+            } catch {
+                return memoizedContent("excluded", String(part)).hash;
+            }
+        },
+        true,
+    );
+    return {
+        key,
+        contentHash,
         kind: "excluded",
-        content,
         tokens: 0,
-        tag: undefined,
-        protectedNumbers: new Set(),
-        pendingDropTagNumbers: new Set(),
-    });
+        uTokens: 0,
+        tagNumber: null,
+        tagStatus: null,
+        protected: false,
+        queuedForDrop: false,
+    };
 }
 
 function fileContentAndTokens(part: Record<string, unknown>): { content: string; tokens: number } {
@@ -619,6 +683,7 @@ function structuralSize(value: unknown): number {
  */
 export function tailHygieneStructuralSignature(
     messages: readonly MessageLike[],
+    opencode2 = false,
 ): TailHygieneStructuralSignature {
     const partCounts: number[] = [];
     let totalBytes = 0;
@@ -627,7 +692,11 @@ export function tailHygieneStructuralSignature(
         // Fields the provider never receives (tool metadata such as LSP
         // diagnostics) are left out: they do not change what is measured, and
         // walking them cost seconds per pass on diagnostics-heavy sessions.
-        totalBytes += structuralSize(providerVisibleMessage(message));
+        totalBytes += structuralSize(
+            opencode2
+                ? providerVisibleMessageForOpenCode2(message)
+                : providerVisibleMessage(message),
+        );
     }
     return { messageCount: messages.length, partCounts, totalBytes };
 }
@@ -657,6 +726,8 @@ type MeasurementInput = {
     /** Active tags whose drop is queued but not yet materialized into the rendered tail. */
     pendingDropTagNumbers?: ReadonlySet<number>;
     protectedToolTags?: ReadonlySet<number>;
+    /** OpenCode 2 does not forward OpenCode 1's interrupted-error metadata. */
+    opencode2?: boolean;
 };
 
 interface ReplayMeasurement extends TailHygieneMeasurement {
@@ -674,10 +745,21 @@ function measureWithReplay(
     input: MeasurementInput,
     replay?: BaselineMeasurementMemo,
 ): ReplayMeasurement {
+    partJsonMemo.beginPass();
+    const projectPart = input.opencode2 ? providerVisiblePartForOpenCode2 : providerVisiblePart;
+    const views = new WeakMap<object, unknown>();
+    const excluded = (key: string, part: unknown): TailHygienePartMeasurement => {
+        let view = part !== null && typeof part === "object" ? views.get(part) : undefined;
+        if (view === undefined) {
+            view = projectPart(part);
+            if (part !== null && typeof part === "object") views.set(part, view);
+        }
+        return excludedSnapshot(key, view);
+    };
     const pendingDropTagNumbers = input.pendingDropTagNumbers ?? new Set<number>();
     const unchanged = input.messages.map((message, index) => {
         const previous = replay?.messages[index];
-        return previous !== undefined && sameReplayMessage(previous, message);
+        return previous !== undefined && sameReplayMessage(previous, message, projectPart);
     });
     const toolIdentities = collectToolPartIdentities(input.messages);
     const attribution = buildTagAttribution({
@@ -692,7 +774,7 @@ function measureWithReplay(
             unchanged[index]
                 ? (replay?.measured.toolOutputs[index][partIndex] ?? null)
                 : isRecord(part)
-                  ? toolOutputText(part)
+                  ? toolOutputText(part, `${messageIdentity(message, index)}\0${partIndex}\0output`)
                   : null,
         ),
     );
@@ -757,18 +839,21 @@ function measureWithReplay(
                             : undefined;
                 const protectedPart = tag ? attribution.protectedNumbers.has(tag.tagNumber) : false;
                 const queuedForDrop = tag ? pendingDropTagNumbers.has(tag.tagNumber) : false;
-                const uTokens =
-                    tag?.status === "active" &&
-                    !protectedPart &&
-                    !queuedForDrop &&
-                    prior.kind !== "excluded"
-                        ? prior.tokens
-                        : 0;
+                const ctxReduceOutput =
+                    prior.kind === "toolOutput" && isCtxReduceResult(message.parts[partIndex], tag);
+                const uTokens = reclaimableTailTokens({
+                    kind: prior.kind,
+                    tokens: prior.tokens,
+                    tagStatus: tag?.status,
+                    protected: protectedPart,
+                    queuedForDrop,
+                });
                 const measured =
                     prior.tagNumber === (tag?.tagNumber ?? null) &&
                     prior.tagStatus === (tag?.status ?? null) &&
                     prior.protected === protectedPart &&
                     prior.queuedForDrop === queuedForDrop &&
+                    Boolean(prior[CTX_REDUCE_OUTPUT]) === ctxReduceOutput &&
                     prior.uTokens === uTokens
                         ? prior
                         : {
@@ -777,6 +862,9 @@ function measureWithReplay(
                               tagStatus: tag?.status ?? null,
                               protected: protectedPart,
                               queuedForDrop,
+                              ...(ctxReduceOutput || prior[CTX_REDUCE_OUTPUT]
+                                  ? { [CTX_REDUCE_OUTPUT]: ctxReduceOutput }
+                                  : {}),
                               uTokens,
                           };
                 parts.push(measured);
@@ -790,7 +878,7 @@ function measureWithReplay(
             const part = message.parts[partIndex];
             const key = `${messageKey}\0${partIndex}`;
             if (messageSynthetic || isSyntheticPart(part) || !isRecord(part)) {
-                parts.push(excludedSnapshot(`${key}\0excluded`, part));
+                parts.push(excluded(`${key}\0excluded`, part));
                 continue;
             }
             const type = typeof part.type === "string" ? part.type : "";
@@ -800,14 +888,14 @@ function measureWithReplay(
                 type === "redacted_thinking" ||
                 type === "signature"
             ) {
-                parts.push(excludedSnapshot(`${key}\0excluded`, part));
+                parts.push(excluded(`${key}\0excluded`, part));
                 continue;
             }
             if (type === "text") {
                 const rawContent = firstString(part, ["text", "content"]);
                 const content = rawContent === null ? null : stripChannel1ReminderSpans(rawContent);
                 if (!content || isDropSentinel(content)) {
-                    parts.push(excludedSnapshot(`${key}\0excluded`, part));
+                    parts.push(excluded(`${key}\0excluded`, part));
                     continue;
                 }
                 const tokens = memoizedTokens("text", content);
@@ -829,7 +917,7 @@ function measureWithReplay(
             if (type === "file" || type.includes("image") || type === "source") {
                 const file = fileContentAndTokens(part);
                 if (!file.content || isDropSentinel(file.content)) {
-                    parts.push(excludedSnapshot(`${key}\0excluded`, part));
+                    parts.push(excluded(`${key}\0excluded`, part));
                     continue;
                 }
                 const tag = attribution.messageTags.get(`${message.info.id}:file${partIndex}`);
@@ -851,11 +939,11 @@ function measureWithReplay(
             if (toolIdentity) {
                 const ownerKey = `${toolIdentity.ownerMessageId}\0${toolIdentity.callId}`;
                 if (droppedToolOwners.has(ownerKey)) {
-                    parts.push(excludedSnapshot(`${key}\0excluded`, part));
+                    parts.push(excluded(`${key}\0excluded`, part));
                     continue;
                 }
                 const tag = attribution.toolTagsByPart.get(part);
-                const inputText = toolInputText(part);
+                const inputText = toolInputText(part, `${key}\0input`);
                 if (inputText !== null) {
                     const tokens = memoizedTokens("toolInput", inputText);
                     const measured = snapshot({
@@ -875,7 +963,7 @@ function measureWithReplay(
                 if (rawOutput !== null) {
                     const output = stripChannel1ReminderSpans(rawOutput);
                     if (isDropSentinel(output)) {
-                        parts.push(excludedSnapshot(`${key}\0excludedOutput`, output));
+                        parts.push(excluded(`${key}\0excludedOutput`, output));
                     } else {
                         // Images the tool returned beside its text are billed as images.
                         const tokens =
@@ -892,17 +980,18 @@ function measureWithReplay(
                             protectedNumbers: attribution.protectedNumbers,
                             pendingDropTagNumbers,
                         });
+                        if (isCtxReduceResult(part, tag)) measured[CTX_REDUCE_OUTPUT] = true;
                         parts.push(measured);
                         t += measured.tokens;
                         u += measured.uTokens;
                     }
                 }
                 if (inputText === null && rawOutput === null) {
-                    parts.push(excludedSnapshot(`${key}\0excluded`, part));
+                    parts.push(excluded(`${key}\0excluded`, part));
                 }
                 continue;
             }
-            parts.push(excludedSnapshot(`${key}\0excluded`, part));
+            parts.push(excluded(`${key}\0excluded`, part));
         }
     }
 
@@ -1079,12 +1168,16 @@ function sameNumbers(before: ReadonlySet<number>, after: ReadonlySet<number>): b
  * `left` is a snapshot made by {@link replaySnapshotParts}; `right` is a live
  * message, compared through the same provider-visible view.
  */
-function sameReplayMessage(left: MessageLike, right: MessageLike): boolean {
+function sameReplayMessage(
+    left: MessageLike,
+    right: MessageLike,
+    projectPart = providerVisiblePart,
+): boolean {
     return (
         left.info.id === right.info.id &&
         left.info.role === right.info.role &&
         left.info.summary === right.info.summary &&
-        sameReplayValue(left.parts, right.parts.map(providerVisiblePart))
+        sameReplayValue(left.parts, right.parts.map(projectPart))
     );
 }
 
@@ -1093,24 +1186,29 @@ function sameReplayMessage(left: MessageLike, right: MessageLike): boolean {
  * provider-visible-parts.ts), copied so a later in-place edit cannot change the
  * snapshot. Nothing the measurement reads is left out.
  */
-function replaySnapshotParts(parts: readonly unknown[]): unknown[] {
-    return copyReplayValue(parts.map(providerVisiblePart)) as unknown[];
+function replaySnapshotParts(
+    parts: readonly unknown[],
+    projectPart = providerVisiblePart,
+): unknown[] {
+    return copyReplayValue(parts.map(projectPart)) as unknown[];
 }
 
 function sameReplayMessages(
     before: readonly MessageLike[],
     after: readonly MessageLike[],
+    projectPart = providerVisiblePart,
 ): boolean {
     if (before.length !== after.length) return false;
     for (let index = 0; index < before.length; index += 1) {
         const left = before[index];
         const right = after[index];
-        if (!sameReplayMessage(left, right)) return false;
+        if (!sameReplayMessage(left, right, projectPart)) return false;
     }
     return true;
 }
 
 interface BaselineMeasurementMemo {
+    opencode2: boolean;
     messages: readonly MessageLike[];
     tags: readonly TagEntry[];
     protectedTagNumbers: ReadonlySet<number>;
@@ -1201,6 +1299,7 @@ export function refreshTailHygieneBaseline(input: {
     calibration?: { toolsRatio: number; proseRatio: number };
     hygieneUnitsVersion?: number;
     now?: number;
+    opencode2?: boolean;
 }): TailHygieneBaseline {
     const protectedToolsPolicy = adoptedProtectedToolsPolicy(
         input.protectedTools,
@@ -1215,13 +1314,15 @@ export function refreshTailHygieneBaseline(input: {
         protectedTagNumbers: new Set([...input.protectedTagNumbers, ...protectedToolTags]),
     };
     const pendingDropTagNumbers = input.pendingDropTagNumbers ?? new Set<number>();
-    const cached = input.previous
+    const priorMemo = input.previous
         ? baselineMeasurementMemo.get(input.previous.baselineParts)
         : undefined;
+    const cached = priorMemo?.opencode2 === !!input.opencode2 ? priorMemo : undefined;
+    const projectPart = input.opencode2 ? providerVisiblePartForOpenCode2 : providerVisiblePart;
     const hit =
         !input.cacheBusting &&
         cached &&
-        sameReplayMessages(cached.messages, input.messages) &&
+        sameReplayMessages(cached.messages, input.messages, projectPart) &&
         sameReplayValue(cached.tags, input.tags) &&
         sameNumbers(cached.protectedTagNumbers, input.protectedTagNumbers) &&
         sameNumbers(cached.pendingDropTagNumbers, pendingDropTagNumbers);
@@ -1255,8 +1356,10 @@ export function refreshTailHygieneBaseline(input: {
     const memo = hit
         ? cached
         : {
+              opencode2: !!input.opencode2,
               messages: input.messages.map((message, index) =>
-                  cached?.messages[index] && sameReplayMessage(cached.messages[index], message)
+                  cached?.messages[index] &&
+                  sameReplayMessage(cached.messages[index], message, projectPart)
                       ? cached.messages[index]
                       : {
                             info: {
@@ -1264,7 +1367,7 @@ export function refreshTailHygieneBaseline(input: {
                                 role: message.info.role,
                                 summary: message.info.summary,
                             },
-                            parts: replaySnapshotParts(message.parts),
+                            parts: replaySnapshotParts(message.parts, projectPart),
                         },
               ),
               tags: structuredClone(input.tags),
@@ -1272,7 +1375,14 @@ export function refreshTailHygieneBaseline(input: {
               pendingDropTagNumbers: new Set(pendingDropTagNumbers),
               measured: rawMeasured,
               size:
-                  2 * structuralSize(input.messages.map(providerVisibleMessage)) +
+                  2 *
+                      structuralSize(
+                          input.messages.map(
+                              input.opencode2
+                                  ? providerVisibleMessageForOpenCode2
+                                  : providerVisibleMessage,
+                          ),
+                      ) +
                   512 * input.tags.length,
           };
     // The replay snapshot owns separate wrappers; associate contextual identities
@@ -1291,20 +1401,23 @@ export function refreshTailHygieneBaseline(input: {
     const refrozen = (mismatch?: TailHygienePrefixMismatch): TailHygieneBaseline => {
         const frozen = freezeTailHygieneMeasurement(measured);
         retainBaselineMeasurement(frozen.baselineParts, memo);
-        return {
-            ...frozen,
-            protectedToolsPolicy,
-            hygieneUnitsVersion: frozenCalibration.hygieneUnitsVersion,
-            toolsRatio: frozenCalibration.toolsRatio,
-            proseRatio: frozenCalibration.proseRatio,
-            baselineGeneration: (input.previous?.baselineGeneration ?? 0) + 1,
-            computedAt: now,
-            evaluable: true,
-            generationInvalidated: false,
-            contentSignature: measured.contentSignature,
-            channel1PostReduceGrace: input.previous?.channel1PostReduceGrace,
-            lastPrefixMismatch: mismatch,
-        };
+        return rememberCurrentToolOutputCount(
+            {
+                ...frozen,
+                protectedToolsPolicy,
+                hygieneUnitsVersion: frozenCalibration.hygieneUnitsVersion,
+                toolsRatio: frozenCalibration.toolsRatio,
+                proseRatio: frozenCalibration.proseRatio,
+                baselineGeneration: (input.previous?.baselineGeneration ?? 0) + 1,
+                computedAt: now,
+                evaluable: true,
+                generationInvalidated: false,
+                contentSignature: measured.contentSignature,
+                channel1PostReduceGrace: input.previous?.channel1PostReduceGrace,
+                lastPrefixMismatch: mismatch,
+            },
+            measured,
+        );
     };
     if (input.cacheBusting || !input.previous) return refrozen();
 
@@ -1330,16 +1443,19 @@ export function refreshTailHygieneBaseline(input: {
         // outputs extend the measured tail, include outputs that have aged out of protection.
         if (part.kind !== "toolOutput" || !part.protected) turnDeltaU += part.uTokens;
     }
-    return {
-        ...input.previous,
-        protectedToolsPolicy,
-        turnDeltaU,
-        turnDeltaT,
-        evaluable: true,
-        generationInvalidated: false,
-        contentSignature: measured.contentSignature,
-        lastPrefixMismatch: undefined,
-    };
+    return rememberCurrentToolOutputCount(
+        {
+            ...input.previous,
+            protectedToolsPolicy,
+            turnDeltaU,
+            turnDeltaT,
+            evaluable: true,
+            generationInvalidated: false,
+            contentSignature: measured.contentSignature,
+            lastPrefixMismatch: undefined,
+        },
+        measured,
+    );
 }
 
 export function effectiveTailHygiene(
@@ -1355,6 +1471,7 @@ export function assertTailHygieneContentUnchanged(input: {
     tags: readonly TagEntry[];
     protectedTagNumbers: ReadonlySet<number>;
     expectedSignature: string;
+    opencode2?: boolean;
 }): void {
     const actual = measureTailHygiene(input).contentSignature;
     if (actual !== input.expectedSignature) {

@@ -2,12 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { DEFAULT_LOCAL_EMBEDDING_MODEL } from "../../config/schema/magic-context";
+import {
+    activeEmbeddingSessions,
+    embedPauseBySession,
+} from "../../hooks/magic-context/embed-session-state";
 import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
 import { drainBackgroundBatches } from "../../shared/background-batch-drain";
 import { isEmbeddingHostBusy } from "../../shared/embedding-activity";
 import { log } from "../../shared/logger";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
+import {
+    type ChunkScopeRepairRevision,
+    readChunkScopeRepairRevision,
+} from "./chunk-scope-repair-revision";
 import {
     buildCanonicalChunkTextFromFts,
     buildCompartmentSummaryFallbackText,
@@ -51,6 +60,12 @@ import {
     type SynapseLaneDescriptor,
 } from "./memory/embedding-synapse";
 import {
+    getCachedLocalEmbeddingPooling,
+    logLocalEmbeddingPoolingDecisionOnce,
+    logLocalEmbeddingPoolingUnavailableOnce,
+} from "./memory/local-embedding-pooling";
+import {
+    EMBEDDABLE_MEMORIES_FOR_PROJECT,
     getMemoryEmbedCoverage,
     saveEmbeddingIfHashMatches,
 } from "./memory/storage-memory-embeddings";
@@ -145,6 +160,8 @@ export interface ProjectEmbeddingRegistrationSnapshot {
     runtimeFingerprint: string;
     generation: number;
     features: EmbeddingFeatures;
+    /** Short user-facing cause when an untrusted config forced observation mode. */
+    memoryDisabledReason?: string;
     /** Memory embeddings are on: a provider is configured and `memory.enabled`
      *  is not false. Gates only memory rows, never session history. */
     enabled: boolean;
@@ -164,6 +181,7 @@ export interface ProjectEmbeddingRegistrationSnapshot {
 }
 
 interface ProjectEmbeddingRegistration {
+    memoryDisabledReason?: string;
     projectIdentity: string;
     sourceDirectory: string;
     config: EmbeddingConfig;
@@ -171,6 +189,7 @@ interface ProjectEmbeddingRegistration {
     runtimeFingerprint: string;
     provider: EmbeddingProvider | null;
     generation: number;
+    searchBackfillAfterId?: number;
     features: EmbeddingFeatures;
     modelId: string;
     chunkModelId: string;
@@ -190,6 +209,26 @@ interface StaleIdentityRow {
 }
 
 const projectRegistrations = new Map<string, ProjectEmbeddingRegistration>();
+const projectContextUsers = new Map<string, number>();
+
+/** Keep embedding registrations active until the last context using this project is disposed. */
+export function retainProjectEmbedding(projectIdentity: string): () => void {
+    projectContextUsers.set(projectIdentity, (projectContextUsers.get(projectIdentity) ?? 0) + 1);
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        const remaining = (projectContextUsers.get(projectIdentity) ?? 1) - 1;
+        if (remaining > 0) {
+            projectContextUsers.set(projectIdentity, remaining);
+        } else {
+            projectContextUsers.delete(projectIdentity);
+            // OpenCode 2 runs under Bun, where stopping the embedding worker does not
+            // abort the process, so its reload does not wait for the disposal.
+            void unregisterProjectEmbedding(projectIdentity);
+        }
+    };
+}
 
 interface ShadowEmbeddingRegistration {
     projectIdentity: string;
@@ -206,14 +245,25 @@ interface ShadowQueueItem {
     projectIdentity: string;
     scope: ShadowScope;
     ids: string[];
+    historical?: true;
+    excludedBy?: DeferredShadowScope;
 }
 
 const shadowRegistrations = new Map<string, ShadowEmbeddingRegistration>();
 const shadowQueue: ShadowQueueItem[] = [];
 let shadowWorker: Promise<void> | null = null;
+// A slow provider can hold the worker. Keep at most 4,096 waiting IDs (64 entries of 64 IDs).
+const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
 const SHADOW_MAX_WALL_CLOCK_MS = 2_000;
+// During a stall, a scope can make up to two automatic retry calls in 60 seconds:
+// one deferred batch and one overflow scan batch. A reply that leaves IDs unwritten
+// sets a one-hour wait. A budget refusal uses its expiry.
+const SHADOW_DEFERRED_RETRY_INTERVAL_MS = 60_000;
+// Keep at most one full queue of IDs for each deferred scope before using the historical scan.
+// Beyond this limit, a historical batch that never succeeds can block later spill rows.
+const SHADOW_MAX_DEFERRED_IDS = SHADOW_MAX_QUEUED_ENTRIES * SHADOW_MAX_ITEMS_PER_TICK;
 const SHADOW_RESUBMIT_WINDOW_MS = 60 * 60 * 1000;
 const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
 
@@ -226,6 +276,19 @@ const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
  * (see pumpShadowBackfill). A scope drops out once its missing set is empty.
  */
 const pendingShadowBackfills = new Map<string, Set<ShadowScope>>();
+interface DeferredShadowScope {
+    projectIdentity: string;
+    scope: ShadowScope;
+    ids: Set<string>;
+    scanNeeded: boolean;
+    scanActive?: boolean;
+    scanParked?: boolean;
+    spillStallLogged?: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+    wakeAfterFlush?: boolean;
+}
+const deferredShadowScopes = new Map<string, DeferredShadowScope>();
+let activeShadowFlushes = 0;
 /**
  * Last missing-id batch enqueued per `${projectIdentity}:${scope}`. Used as a
  * stall guard: if a pump produces the exact same id set as the previous one,
@@ -241,6 +304,8 @@ let shadowBackfillNow = (): number => Date.now();
 
 interface ShadowBackfillWriteOutcome {
     writes: number;
+    writtenIds?: string[];
+    retryAt?: number;
     refusalReason?: ShadowBackfillWriteRefusalReason;
 }
 
@@ -613,6 +678,9 @@ function resolveEmbeddingConfig(config?: EmbeddingConfig): EmbeddingConfig {
                 ? { document_prefix: config.document_prefix }
                 : {}),
             ...(truncate ? { truncate } : {}),
+            // Requested output width (Matryoshka models): part of the vector
+            // space, so it must reach both the provider body and identity.
+            ...(config.dimensions ? { dimensions: config.dimensions } : {}),
             ...(config.max_input_tokens
                 ? {
                       max_input_tokens: normalizeCompartmentChunkMaxInputTokens(
@@ -707,6 +775,7 @@ function createProvider(
             queryInstruction: config.query_instruction,
             documentPrefix: config.document_prefix,
             truncate: config.truncate,
+            dimensions: config.dimensions,
             maxInputTokens: config.max_input_tokens,
         });
     }
@@ -826,6 +895,9 @@ function snapshotFor(
         runtimeFingerprint: registration.runtimeFingerprint,
         generation: registration.generation,
         features: { ...registration.features },
+        ...(registration.memoryDisabledReason
+            ? { memoryDisabledReason: registration.memoryDisabledReason }
+            : {}),
         enabled,
         historyEnabled,
         gitCommitEnabled,
@@ -846,11 +918,43 @@ function snapshotFor(
     };
 }
 
-function disposeProvider(provider: EmbeddingProvider | null): void {
-    if (!provider) return;
-    void provider.dispose().catch((error) => {
-        log("[magic-context] embedding provider dispose failed:", error);
-    });
+/**
+ * Provider disposals that have started and not yet settled, whoever started
+ * them. A provider retired by a configuration or model change, observation
+ * mode, or a replaced or removed shadow-embedding registration is no longer
+ * reachable from any registration, but its local worker may still be inside a
+ * native inference; a host about to exit waits for these through
+ * `awaitEmbeddingProviderDisposals`.
+ */
+const pendingProviderDisposals = new Set<Promise<void>>();
+
+/**
+ * Start disposing `provider` and return a promise that settles once it is
+ * disposed. It never rejects. Callers that need the disposal to finish before
+ * the process exits (Pi's session_shutdown) await it; the others need not.
+ */
+function disposeProvider(provider: EmbeddingProvider | null): Promise<void> {
+    if (!provider) return Promise.resolve();
+    const disposal = provider
+        .dispose()
+        .catch((error) => {
+            log("[magic-context] embedding provider dispose failed:", error);
+        })
+        .finally(() => {
+            pendingProviderDisposals.delete(disposal);
+        });
+    pendingProviderDisposals.add(disposal);
+    return disposal;
+}
+
+/**
+ * Settles once every provider disposal started so far, and any started while
+ * waiting, has settled. Never rejects.
+ */
+export async function awaitEmbeddingProviderDisposals(): Promise<void> {
+    while (pendingProviderDisposals.size > 0) {
+        await Promise.all([...pendingProviderDisposals]);
+    }
 }
 
 function getUpsertActiveIdentityStatement(db: Database): PreparedStatement {
@@ -923,6 +1027,12 @@ function recordScopeActiveIdentity(
 }
 
 const legacyDiscoveryComplete = new WeakMap<Database, Set<string>>();
+const CHUNK_SCOPE_REPAIR_INTERVAL_MS = 15 * 60 * 1000;
+const chunkScopeRepairComplete = new WeakMap<
+    Database,
+    Map<string, { revision: ChunkScopeRepairRevision; completedAt: number }>
+>();
+let chunkScopeRepairNow = () => performance.now();
 
 function recordActiveEmbeddingIdentity(
     db: Database,
@@ -949,8 +1059,10 @@ function recordActiveEmbeddingIdentity(
     const discoveryKey = (scope: EmbeddingIdentityScope, model: string) =>
         JSON.stringify([projectIdentity, scope, model]);
     // Once discovery is exhausted, ordinary re-registration only checks keyed
-    // markers and project-indexed repairs. A full slice stays pending so later
-    // observations (including after restart) resume legacy marker discovery.
+    // markers and project-indexed repairs. A scope counts as exhausted only
+    // after its discovery query returned no rows; while the query still returns
+    // rows, the scope is queried again on the next registration. The set lives
+    // in memory, so a restarted process starts discovery over.
     const legacy = scopes
         .filter(
             ([scope, model]) =>
@@ -966,7 +1078,33 @@ function recordActiveEmbeddingIdentity(
                 scope,
             ) as Array<{ model_id: string }>,
         }));
-    const repairIds = findMisScopedCompartmentChunkEmbeddingIdsForProject(db, projectIdentity);
+    const repairKey = JSON.stringify([projectIdentity, currentChunkIdentity]);
+    const repairRevision = readChunkScopeRepairRevision(db);
+    let completed = chunkScopeRepairComplete.get(db);
+    if (!completed) {
+        completed = new Map();
+        chunkScopeRepairComplete.set(db, completed);
+    }
+    if (repairRevision === null) completed.clear();
+    const previous = completed.get(repairKey);
+    // Local scope changes need immediate repair. Inserts and external commits
+    // can wait until the next maintenance interval, measured from the scan.
+    const canSkipRepair =
+        repairRevision !== null &&
+        previous !== undefined &&
+        previous.revision.binding === repairRevision.binding &&
+        previous.revision.schemaVersion === repairRevision.schemaVersion &&
+        ((previous.revision.rows === repairRevision.rows &&
+            previous.revision.external === repairRevision.external) ||
+            chunkScopeRepairNow() - previous.completedAt < CHUNK_SCOPE_REPAIR_INTERVAL_MS);
+    const repairIds = canSkipRepair
+        ? []
+        : findMisScopedCompartmentChunkEmbeddingIdsForProject(db, projectIdentity);
+    if (!canSkipRepair) completed.delete(repairKey);
+    if (!canSkipRepair && repairIds.length === 0 && repairRevision !== null) {
+        if (completed.size >= 256) completed.delete(completed.keys().next().value as string);
+        completed.set(repairKey, { revision: repairRevision, completedAt: chunkScopeRepairNow() });
+    }
     if (
         legacy.every(({ rows }) => rows.length === 0) &&
         scopes.every(([scope, model]) => active.get(projectIdentity, scope, model)) &&
@@ -1351,6 +1489,37 @@ export function registerProjectEmbedding(
     sourceDirectory: string,
 ): ProjectEmbeddingRegistrationSnapshot {
     const resolvedConfig = resolveEmbeddingConfig(config);
+    if (resolvedConfig.provider === "local") {
+        const pooling = getCachedLocalEmbeddingPooling(
+            resolvedConfig.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
+        );
+        if (pooling?.status === "unresolved" || !pooling) {
+            logLocalEmbeddingPoolingUnavailableOnce(
+                resolvedConfig.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
+                pooling?.reason ??
+                    "pooling metadata has not been resolved by the background embedding bootstrap",
+                log,
+            );
+        } else {
+            logLocalEmbeddingPoolingDecisionOnce(
+                resolvedConfig.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
+                pooling,
+                log,
+            );
+        }
+        // Only a resolved, unsupported declaration stays inactive; unresolved metadata uses legacy mean vectors.
+        if (pooling?.status === "unsupported") {
+            return registerProjectInObservationMode(
+                db,
+                projectIdentity,
+                sourceDirectory,
+                resolvedConfig,
+                pooling
+                    ? `local model pooling is unsupported: ${pooling.reason}`
+                    : "local model pooling metadata has not been resolved",
+            );
+        }
+    }
     const providerIdentity = getEmbeddingProviderIdentity(resolvedConfig);
     const runtimeFingerprint = getRuntimeFingerprint(resolvedConfig);
     const chunkModelId = getChunkEmbeddingModelId(resolvedConfig, providerIdentity);
@@ -1383,6 +1552,7 @@ export function registerProjectEmbedding(
         runtimeFingerprint,
         provider: canReuseProvider ? prior.provider : null,
         generation,
+        searchBackfillAfterId: generationChanged ? undefined : prior.searchBackfillAfterId,
         features: { ...features },
         modelId: providerIdentity === OFF_PROVIDER_IDENTITY ? "off" : providerIdentity,
         chunkModelId: providerIdentity === OFF_PROVIDER_IDENTITY ? "off" : chunkModelId,
@@ -1427,8 +1597,14 @@ export function registerProjectShadowEmbedding(
     });
     if (!provider) return null;
     const prior = shadowRegistrations.get(projectIdentity);
-    if (prior && prior.providerIdentity === providerIdentity) {
-        void provider.dispose();
+    // The epoch changes the request constraint, not the identity of stored vectors.
+    if (
+        prior &&
+        prior.providerIdentity === providerIdentity &&
+        synapseConfigFields(prior.config).tableEpoch ===
+            synapseConfigFields(resolvedConfig).tableEpoch
+    ) {
+        void disposeProvider(provider);
         dbForShadowQueue.set(projectIdentity, db);
         persistShadowDescriptor(db, prior);
         const backfillAlreadyArmed =
@@ -1468,6 +1644,7 @@ export function registerProjectShadowEmbedding(
     shadowRegistrations.set(projectIdentity, registration);
     dbForShadowQueue.set(projectIdentity, db);
     if (prior) {
+        clearShadowOverflowRetries(projectIdentity);
         disposeProvider(prior.provider);
         for (const scope of ["memory", "commit", "chunk"] as const) {
             const scopeKey = `${projectIdentity}:${scope}`;
@@ -1483,11 +1660,8 @@ export function registerProjectShadowEmbedding(
         recordScopeActiveIdentity(db, projectIdentity, "chunk", registration.chunkModelId, now);
         persistShadowDescriptor(db, registration);
     }).immediate();
-    // A new shadow identity just landed (rotation, or a first/again registration
-    // over a corpus that already has primary rows). Re-embed the historical
-    // corpus under it so the measurement cohort keeps its coverage; the old
-    // identity's rows age out through the 14-day GC. No-op when nothing is
-    // missing (fresh project / identity unchanged path returned above).
+    // Fill gaps in shadow coverage for the current identity. An epoch change
+    // does not make vectors under that identity missing.
     maybeArmShadowBackfill(db, projectIdentity, registration, options.manualBackfill === true);
     return {
         projectIdentity,
@@ -1514,10 +1688,14 @@ export function registerProjectShadowEmbedding(
 
 function startShadowWorker(): void {
     if (shadowWorker) return;
-    shadowWorker = runShadowWorker().finally(() => {
-        shadowWorker = null;
-        if (shadowQueue.length > 0 || hasPendingShadowBackfill()) startShadowWorker();
-    });
+    shadowWorker = Promise.resolve()
+        .then(runShadowWorker)
+        .finally(() => {
+            shadowWorker = null;
+            if (shadowQueue.length > 0 || hasPendingShadowBackfill() || nextDeferredShadowScope()) {
+                startShadowWorker();
+            }
+        });
 }
 
 export interface ShadowEmbeddingMeasurementCohort {
@@ -1580,8 +1758,98 @@ export function enqueueShadowEmbeddingItems(
     ids: readonly string[],
 ): void {
     if (ids.length === 0 || !shadowRegistrations.has(projectIdentity)) return;
-    shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
+    if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES || ids.length > SHADOW_MAX_ITEMS_PER_TICK) {
+        deferShadowIds(getDeferredShadowScope(projectIdentity, scope), ids);
+    } else {
+        // A live entry can send a row that an in-flight historical batch also sends.
+        // This behavior existed before the queue limit.
+        shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
+    }
     startShadowWorker();
+}
+
+function getDeferredShadowScope(projectIdentity: string, scope: ShadowScope): DeferredShadowScope {
+    const key = `${projectIdentity}:${scope}`;
+    let deferred = deferredShadowScopes.get(key);
+    if (!deferred) {
+        deferred = { projectIdentity, scope, ids: new Set<string>(), scanNeeded: false };
+        deferredShadowScopes.set(key, deferred);
+    }
+    return deferred;
+}
+
+function deferShadowIds(deferred: DeferredShadowScope, ids: readonly string[]): void {
+    for (const id of ids) {
+        if (deferred.ids.size < SHADOW_MAX_DEFERRED_IDS) deferred.ids.add(id);
+        else if (!deferred.ids.has(id)) deferred.scanNeeded = true;
+    }
+}
+
+function clearShadowOverflowRetries(projectIdentity: string, discard = false): void {
+    for (const [key, deferred] of deferredShadowScopes) {
+        if (deferred.projectIdentity !== projectIdentity) continue;
+        if (deferred.timer !== undefined) clearTimeout(deferred.timer);
+        deferred.timer = undefined;
+        deferred.wakeAfterFlush = false;
+        if (discard) deferredShadowScopes.delete(key);
+    }
+}
+
+function nextDeferredShadowScope(): DeferredShadowScope | undefined {
+    for (const deferred of deferredShadowScopes.values()) {
+        if (
+            deferred.timer === undefined &&
+            !deferred.wakeAfterFlush &&
+            (deferred.ids.size > 0 ||
+                ((deferred.scanNeeded || deferred.scanParked) &&
+                    !untrustedLoadProjects.has(deferred.projectIdentity)))
+        ) {
+            return deferred;
+        }
+    }
+}
+
+function delayDeferredShadowScope(deferred: DeferredShadowScope, retryAt?: number): void {
+    const attemptedAt = shadowBackfillNow();
+    const delay = Math.max(SHADOW_DEFERRED_RETRY_INTERVAL_MS, (retryAt ?? 0) - attemptedAt);
+    const deadline = attemptedAt + delay;
+    const wake = () => {
+        const remaining = deadline - shadowBackfillNow();
+        if (remaining > 0) {
+            // A backward clock step must not start rapid timer wake-ups.
+            const wait = Math.min(SHADOW_DEFERRED_RETRY_INTERVAL_MS, Math.max(1_000, remaining));
+            deferred.timer = setTimeout(wake, wait);
+            deferred.timer.unref?.();
+            return;
+        }
+        deferred.timer = undefined;
+        // A drain waits for eligible work, not a failed batch's retry loop.
+        if (activeShadowFlushes > 0) {
+            deferred.wakeAfterFlush = true;
+            return;
+        }
+        startShadowWorker();
+    };
+    deferred.timer = setTimeout(wake, delay);
+    deferred.timer.unref?.();
+}
+
+function armShadowOverflowScan(
+    db: Database,
+    shadow: ShadowEmbeddingRegistration,
+    scope: ShadowScope,
+): void {
+    const projectIdentity = shadow.projectIdentity;
+    const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
+    if (pending.has(scope)) return;
+    resetShadowBackfillProgress(db, projectIdentity, scope, shadowModelIdForScope(shadow, scope));
+    queueShadowBackfillScope(projectIdentity, scope);
+}
+
+function queueShadowBackfillScope(projectIdentity: string, scope: ShadowScope): void {
+    const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
+    pending.add(scope);
+    pendingShadowBackfills.set(projectIdentity, pending);
 }
 
 function shadowBackfillMissingBase(
@@ -1734,19 +2002,24 @@ function shadowBackfillCandidateBatch(
     primaryModelId: string,
     shadow: ShadowEmbeddingRegistration,
     limit: number,
-): { ids: string[]; signature: string } {
+    excludedIds?: ReadonlySet<string>,
+): { ids: string[]; signature: string; missingIds: string[] } {
     const shadowModelId = shadowModelIdForScope(shadow, scope);
-    const ids = shadowBackfillMissingIds(
+    const candidates = shadowBackfillMissingIds(
         db,
         projectIdentity,
         scope,
         primaryModelId,
         shadowModelId,
-        limit,
+        limit + (excludedIds?.size ?? 0),
         shadowMaxInputTokensFor(shadow),
     );
+    const ids = excludedIds
+        ? candidates.filter((id) => !excludedIds.has(id)).slice(0, limit)
+        : candidates;
     return {
         ids,
+        missingIds: candidates,
         signature: sha256Prefix(
             stableStringify({
                 scope,
@@ -1766,7 +2039,7 @@ function hasPendingShadowBackfill(projectIdentity?: string): boolean {
     return scopes !== undefined && scopes.size > 0;
 }
 
-function pumpShadowBackfill(): void {
+function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
     for (const [projectIdentity, scopes] of pendingShadowBackfills) {
         const db = dbForShadowQueue.get(projectIdentity);
         const shadow = shadowRegistrations.get(projectIdentity);
@@ -1776,15 +2049,34 @@ function pumpShadowBackfill(): void {
             continue;
         }
         for (const scope of [...scopes]) {
+            if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES) return;
             const primaryModelId = shadowModelIdForScope(primary, scope);
             const shadowModelId = shadowModelIdForScope(shadow, scope);
             const stallKey = `${projectIdentity}:${scope}`;
+            let deferred = deferredShadowScopes.get(stallKey);
+            if (deferred?.scanActive && untrustedLoadProjects.has(projectIdentity)) {
+                deferred.scanParked = true;
+                scopes.delete(scope);
+                continue;
+            }
             if (primaryModelId === "off" || shadowModelId === "off") {
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
                 shadowBackfillLastWriteOutcomes.delete(stallKey);
                 continue;
             }
+            const excludedIds = new Set(deferred?.ids);
+            let waitingForLive = false;
+            const exclude = (item: ShadowQueueItem) => {
+                if (item.projectIdentity !== projectIdentity || item.scope !== scope) return;
+                for (const id of item.ids) excludedIds.add(id);
+                if (item.historical) return;
+                item.excludedBy = deferred ??= getDeferredShadowScope(projectIdentity, scope);
+                waitingForLive = true;
+            };
+            for (const item of shadowQueue) exclude(item);
+            if (inFlight) exclude(inFlight);
+            // Keep a row with its current lane, including deferred IDs in a retry wait.
             const batch = shadowBackfillCandidateBatch(
                 db,
                 projectIdentity,
@@ -1792,8 +2084,18 @@ function pumpShadowBackfill(): void {
                 primaryModelId,
                 shadow,
                 SHADOW_MAX_ITEMS_PER_TICK,
+                excludedIds,
             );
             if (batch.ids.length === 0) {
+                if (waitingForLive) continue;
+                const owner = deferred;
+                if (owner && batch.missingIds.some((id) => owner.ids.has(id))) {
+                    // Deferred IDs have a retry owner. Wait for that owner instead of
+                    // recording a drain or polling the same empty selection.
+                    owner.scanParked = true;
+                    scopes.delete(scope);
+                    continue;
+                }
                 shadowBackfillStopReasons.set(stallKey, "drained");
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
@@ -1811,10 +2113,26 @@ function pumpShadowBackfill(): void {
                         stoppedAt: shadowBackfillNow(),
                     }),
                 );
+                if (deferred) {
+                    deferred.scanActive = false;
+                    deferred.spillStallLogged = false;
+                    if (deferred.ids.size === 0 && !deferred.scanNeeded && !deferred.timer) {
+                        deferredShadowScopes.delete(stallKey);
+                    }
+                }
                 continue;
             }
-            if (shadowBackfillLastIds.get(stallKey) === batch.signature) {
-                const lastOutcome = shadowBackfillLastWriteOutcomes.get(stallKey);
+            const lastOutcome = shadowBackfillLastWriteOutcomes.get(stallKey);
+            const sameBatch = shadowBackfillLastIds.get(stallKey) === batch.signature;
+            if (
+                sameBatch ||
+                // An overflow scan must yield to deferred work even if producers
+                // change the candidate batch while the provider is unavailable.
+                (deferred?.scanActive &&
+                    (lastOutcome?.refusalReason === "provider_returned_no_vectors" ||
+                        lastOutcome?.refusalReason === "duplicate_submission_budget"))
+            ) {
+                if (waitingForLive) continue;
                 const writeRefusalReason =
                     lastOutcome?.refusalReason ??
                     (lastOutcome && lastOutcome.writes > 0
@@ -1829,26 +2147,63 @@ function pumpShadowBackfill(): void {
                     (state) => ({
                         ...state,
                         stopReason: "stalled_no_progress",
-                        candidateSignature: batch.signature,
+                        candidateSignature: sameBatch ? batch.signature : undefined,
                         writeRefusalReason,
                         stoppedAt: shadowBackfillNow(),
                     }),
                 );
-                log(
-                    `[shadow] backfill scope ${scope} for ${projectIdentity} retired without progress — ` +
-                        `${describeShadowBackfillWriteRefusal(writeRefusalReason)}; ` +
-                        `${batch.ids.length}+ items remain and automatic registration will not retry unchanged candidates`,
-                );
+                if (deferred?.scanActive) {
+                    if (!deferred.spillStallLogged) {
+                        deferred.spillStallLogged = true;
+                        log(
+                            `[shadow] backfill scope ${scope} for ${projectIdentity} retired without progress — ` +
+                                `${describeShadowBackfillWriteRefusal(writeRefusalReason)}; ` +
+                                `${batch.ids.length}+ items remain; the overflow scan will retry when the scope retry timer permits`,
+                        );
+                    }
+                } else {
+                    log(
+                        `[shadow] backfill scope ${scope} for ${projectIdentity} retired without progress — ` +
+                            `${describeShadowBackfillWriteRefusal(writeRefusalReason)}; ` +
+                            `${batch.ids.length}+ items remain and automatic registration will not retry unchanged candidates`,
+                    );
+                }
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
                 shadowBackfillLastWriteOutcomes.delete(stallKey);
+                if (deferred?.scanActive) {
+                    deferred.scanActive = false;
+                    deferred.scanNeeded = true;
+                    if (deferred.timer === undefined) {
+                        delayDeferredShadowScope(deferred, lastOutcome?.retryAt);
+                    }
+                }
                 continue;
             }
             shadowBackfillLastIds.set(stallKey, batch.signature);
-            shadowQueue.push({ projectIdentity, scope, ids: batch.ids });
+            shadowQueue.push({ projectIdentity, scope, ids: batch.ids, historical: true });
         }
         if (scopes.size === 0) pendingShadowBackfills.delete(projectIdentity);
     }
+}
+
+function resetShadowBackfillProgress(
+    db: Database,
+    projectIdentity: string,
+    scope: ShadowScope,
+    modelId: string,
+): void {
+    const stallKey = `${projectIdentity}:${scope}`;
+    shadowBackfillStopReasons.delete(stallKey);
+    shadowBackfillLastIds.delete(stallKey);
+    shadowBackfillLastWriteOutcomes.delete(stallKey);
+    updatePersistedShadowBackfillState(db, projectIdentity, scope, modelId, (state) => ({
+        ...state,
+        stopReason: undefined,
+        candidateSignature: undefined,
+        writeRefusalReason: undefined,
+        stoppedAt: undefined,
+    }));
 }
 
 function maybeArmShadowBackfill(
@@ -1860,8 +2215,11 @@ function maybeArmShadowBackfill(
     if (untrustedLoadProjects.has(projectIdentity)) return;
     const primary = projectRegistrations.get(projectIdentity);
     if (!primary) return;
+    if (manualBackfill) clearShadowOverflowRetries(projectIdentity);
     const pending = new Set<ShadowScope>();
     for (const scope of ["memory", "commit", "chunk"] as const) {
+        const deferred = deferredShadowScopes.get(`${projectIdentity}:${scope}`);
+        if (deferred?.timer !== undefined || deferred?.wakeAfterFlush) continue;
         const primaryModelId = shadowModelIdForScope(primary, scope);
         const shadowModelId = shadowModelIdForScope(shadow, scope);
         const stallKey = `${projectIdentity}:${scope}`;
@@ -1910,21 +2268,12 @@ function maybeArmShadowBackfill(
             shadowBackfillStopReasons.set(stallKey, "stalled_no_progress");
             continue;
         }
-        shadowBackfillStopReasons.delete(stallKey);
-        shadowBackfillLastIds.delete(stallKey);
-        shadowBackfillLastWriteOutcomes.delete(stallKey);
-        updatePersistedShadowBackfillState(db, projectIdentity, scope, shadowModelId, (state) => ({
-            ...state,
-            stopReason: undefined,
-            candidateSignature: undefined,
-            writeRefusalReason: undefined,
-            stoppedAt: undefined,
-        }));
+        resetShadowBackfillProgress(db, projectIdentity, scope, shadowModelId);
         pending.add(scope);
     }
     if (pending.size === 0) return;
     pendingShadowBackfills.set(projectIdentity, pending);
-    pumpShadowBackfill();
+    // Run backfill after the queue drains to prevent a second request for the same rows.
     startShadowWorker();
 }
 
@@ -1963,22 +2312,33 @@ export async function flushShadowEmbeddingBacklog(
     projectIdentity?: string,
     onSettled?: () => void | Promise<void>,
 ): Promise<void> {
-    if (shadowQueue.length > 0 || hasPendingShadowBackfill(projectIdentity)) {
-        startShadowWorker();
-    }
-    for (;;) {
-        const worker = shadowWorker;
-        if (worker) {
-            await worker;
-            await onSettled?.();
-            continue;
+    activeShadowFlushes += 1;
+    try {
+        if (shadowQueue.length > 0 || hasPendingShadowBackfill(projectIdentity)) {
+            startShadowWorker();
         }
-        if (shadowQueue.length === 0 && !hasPendingShadowBackfill(projectIdentity)) return;
-        // Work remains but no worker is running (e.g. a fresh backfill was armed
-        // without a queue push); nudge it forward.
-        startShadowWorker();
-        if (!shadowWorker) await new Promise((resolve) => setTimeout(resolve, 10));
-        await onSettled?.();
+        for (;;) {
+            const worker = shadowWorker;
+            if (worker) {
+                await worker;
+                await onSettled?.();
+                continue;
+            }
+            if (shadowQueue.length === 0 && !hasPendingShadowBackfill(projectIdentity)) return;
+            // A fresh registration may arm backfill without a queue push.
+            startShadowWorker();
+            if (!shadowWorker) await new Promise((resolve) => setTimeout(resolve, 10));
+            await onSettled?.();
+        }
+    } finally {
+        activeShadowFlushes -= 1;
+        if (activeShadowFlushes === 0) {
+            for (const deferred of deferredShadowScopes.values()) {
+                if (!deferred.wakeAfterFlush) continue;
+                deferred.wakeAfterFlush = false;
+                startShadowWorker();
+            }
+        }
     }
 }
 
@@ -1990,6 +2350,7 @@ async function embedShadowItems(
 ): Promise<{
     vectors: Map<string, Float32Array>;
     refusalReason?: ShadowBackfillWriteRefusalReason;
+    retryAt: number;
 }> {
     const raw = registration.config as unknown as Record<string, unknown>;
     const fingerprint = typeof raw.synapse_fingerprint === "string" ? raw.synapse_fingerprint : "";
@@ -2045,6 +2406,7 @@ async function embedShadowItems(
         return {
             vectors: new Map(),
             refusalReason: "duplicate_submission_budget",
+            retryAt: prior.updatedAt + SHADOW_RESUBMIT_WINDOW_MS,
         };
     }
     beginSynapseBatchLedger(
@@ -2073,6 +2435,7 @@ async function embedShadowItems(
             );
             return {
                 vectors,
+                retryAt: shadowBackfillNow() + SHADOW_RESUBMIT_WINDOW_MS,
                 ...(vectors.size === 0
                     ? ({ refusalReason: "provider_returned_no_vectors" } as const)
                     : {}),
@@ -2096,6 +2459,7 @@ async function embedShadowItems(
         );
         return {
             vectors,
+            retryAt: shadowBackfillNow() + SHADOW_RESUBMIT_WINDOW_MS,
             ...(vectors.size === 0
                 ? ({ refusalReason: "provider_returned_no_vectors" } as const)
                 : {}),
@@ -2143,7 +2507,7 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
         if (!live || live.generation !== registration.generation) {
             return { writes: 0, refusalReason: "registration_retired_during_embed" };
         }
-        let writes = 0;
+        const writtenIds: string[] = [];
         let hashGuardRejected = false;
         db.transaction(() => {
             for (const row of rows) {
@@ -2158,15 +2522,17 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
                         row.normalized_hash,
                     )
                 ) {
-                    writes += 1;
+                    writtenIds.push(String(row.id));
                 } else {
                     hashGuardRejected = true;
                 }
             }
         }).immediate();
         return {
-            writes,
-            ...(writes === 0
+            writes: writtenIds.length,
+            writtenIds,
+            retryAt: embedded.retryAt,
+            ...(writtenIds.length === 0
                 ? {
                       refusalReason:
                           embedded.refusalReason ??
@@ -2202,18 +2568,20 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
         if (!live || live.generation !== registration.generation) {
             return { writes: 0, refusalReason: "registration_retired_during_embed" };
         }
-        let writes = 0;
+        const writtenIds: string[] = [];
         db.transaction(() => {
             for (const row of rows) {
                 const vector = embedded.vectors.get(`commit:${row.sha}`);
                 if (!vector) continue;
                 saveCommitEmbedding(db, row.sha, vector, registration.modelId);
-                writes += 1;
+                writtenIds.push(row.sha);
             }
         }).immediate();
         return {
-            writes,
-            ...(writes === 0
+            writes: writtenIds.length,
+            writtenIds,
+            retryAt: embedded.retryAt,
+            ...(writtenIds.length === 0
                 ? { refusalReason: embedded.refusalReason ?? "provider_returned_no_vectors" }
                 : {}),
         };
@@ -2293,7 +2661,7 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
     if (!live || live.generation !== registration.generation) {
         return { writes: 0, refusalReason: "registration_retired_during_embed" };
     }
-    let writes = 0;
+    const writtenIds: string[] = [];
     let partialVectorSet = false;
     for (const item of prepared) {
         const rows: SaveCompartmentChunkEmbeddingInput[] = item.windows.flatMap((window) => {
@@ -2313,14 +2681,16 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
         });
         if (rows.length === item.windows.length) {
             replaceCompartmentChunkEmbeddings(db, rows, item.windowSourceKey);
-            writes += 1;
+            writtenIds.push(String(item.candidate.id));
         } else {
             partialVectorSet = true;
         }
     }
     return {
-        writes,
-        ...(writes === 0
+        writes: writtenIds.length,
+        writtenIds,
+        retryAt: embedded.retryAt,
+        ...(writtenIds.length === 0
             ? {
                   refusalReason:
                       embedded.refusalReason ??
@@ -2338,22 +2708,123 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
 
 const dbForShadowQueue = new Map<string, Database>();
 
+async function processDeferredShadowScope(deferred: DeferredShadowScope): Promise<number> {
+    const { projectIdentity, scope } = deferred;
+    const key = `${projectIdentity}:${scope}`;
+    const shadow = shadowRegistrations.get(projectIdentity);
+    const primary = projectRegistrations.get(projectIdentity);
+    const db = dbForShadowQueue.get(projectIdentity);
+    if (
+        !shadow ||
+        !primary ||
+        !db ||
+        shadowModelIdForScope(primary, scope) === "off" ||
+        (scope === "memory" && !primary.features.memoryEnabled)
+    ) {
+        deferredShadowScopes.delete(key);
+        return 0;
+    }
+    const current = () =>
+        deferredShadowScopes.get(key) === deferred &&
+        shadowRegistrations.get(projectIdentity) === shadow;
+    const ids: string[] = [];
+    for (const id of deferred.ids) {
+        ids.push(id);
+        if (ids.length === SHADOW_MAX_ITEMS_PER_TICK) break;
+    }
+    let attemptedIds = false;
+    try {
+        if (!untrustedLoadProjects.has(projectIdentity)) {
+            if (deferred.scanNeeded) {
+                armShadowOverflowScan(db, shadow, scope);
+                deferred.scanNeeded = false;
+                deferred.scanActive = true;
+                deferred.scanParked = false;
+            } else if (deferred.scanParked) {
+                queueShadowBackfillScope(projectIdentity, scope);
+                deferred.scanParked = false;
+            }
+        }
+        if (ids.length > 0) {
+            attemptedIds = true;
+            const outcome = await processShadowQueueItem({ projectIdentity, scope, ids });
+            if (!current()) return ids.length;
+            for (const id of outcome.writtenIds ?? []) deferred.ids.delete(id);
+            if (outcome.refusalReason === "candidate_rows_changed") {
+                for (const id of ids) deferred.ids.delete(id);
+            } else if (ids.some((id) => deferred.ids.has(id))) {
+                delayDeferredShadowScope(deferred, outcome.retryAt);
+            }
+        }
+    } catch (error) {
+        if (current()) delayDeferredShadowScope(deferred);
+        logShadowWriteFailure(error);
+    }
+    if (current()) {
+        if (attemptedIds) {
+            // Move unwritten IDs behind IDs that did not get a turn in this batch.
+            for (const id of ids) if (deferred.ids.delete(id)) deferred.ids.add(id);
+        }
+        deferredShadowScopes.delete(key);
+        if (
+            deferred.ids.size > 0 ||
+            deferred.scanNeeded ||
+            deferred.scanParked ||
+            deferred.scanActive ||
+            pendingShadowBackfills.get(projectIdentity)?.has(scope)
+        ) {
+            deferredShadowScopes.set(key, deferred);
+        }
+    }
+    return ids.length;
+}
+
+function logShadowWriteFailure(error: unknown): void {
+    log("[magic-context] Synapse shadow write failed:", error);
+}
+
+function pumpShadowBackfillSafely(inFlight?: ShadowQueueItem): void {
+    try {
+        pumpShadowBackfill(inFlight);
+    } catch (error) {
+        logShadowWriteFailure(error);
+        for (const [projectIdentity, scopes] of pendingShadowBackfills) {
+            for (const scope of scopes) {
+                const retry = getDeferredShadowScope(projectIdentity, scope);
+                retry.scanParked = true;
+                if (retry.timer === undefined) delayDeferredShadowScope(retry);
+            }
+        }
+        pendingShadowBackfills.clear();
+    }
+}
+
+let preferDeferred = false;
+
 async function runShadowWorker(): Promise<void> {
     const startedAt = Date.now();
     let processed = 0;
     let processedBytes = 0;
     for (;;) {
-        if (shadowQueue.length === 0) {
-            // Live mirror writes are drained; top up from any pending historical
-            // backfill before idling so a rotation backlog drains incrementally.
-            pumpShadowBackfill();
-            if (shadowQueue.length === 0) break;
-        }
         if (
             processed >= SHADOW_MAX_ITEMS_PER_TICK ||
             Date.now() - startedAt >= SHADOW_MAX_WALL_CLOCK_MS
         ) {
             break;
+        }
+        const deferred = nextDeferredShadowScope();
+        // A ready deferred batch gets a turn after at most one live batch, across passes too.
+        if (deferred && (preferDeferred || shadowQueue.length === 0)) {
+            preferDeferred = false;
+            processed += await processDeferredShadowScope(deferred);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            continue;
+        }
+        if (shadowQueue.length === 0) {
+            // Live mirror writes are drained; top up from any pending historical
+            // backfill before idling so a rotation backlog drains incrementally.
+            pumpShadowBackfillSafely();
+            if (shadowQueue.length === 0) break;
         }
         const item = shadowQueue.shift();
         if (!item) break;
@@ -2361,6 +2832,14 @@ async function runShadowWorker(): Promise<void> {
         if (processed > 0 && processedBytes + itemBytes > SHADOW_MAX_BYTES_PER_TICK) {
             shadowQueue.unshift(item);
             break;
+        }
+        // Once queued, a historical spill batch has at most one queue of items ahead of it.
+        if (
+            !item.historical &&
+            !shadowQueue.some((queued) => queued.historical) &&
+            [...deferredShadowScopes.values()].some((scope) => scope.scanActive)
+        ) {
+            pumpShadowBackfillSafely(item);
         }
         // A worker item may outlive its registration: retirement or a re-arm can
         // land while the provider call is in flight. Publishing the outcome then
@@ -2372,23 +2851,48 @@ async function runShadowWorker(): Promise<void> {
         const isStillCurrent = (): boolean =>
             generationAtStart !== undefined &&
             shadowRegistrations.get(item.projectIdentity)?.generation === generationAtStart;
+        let outcome: ShadowBackfillWriteOutcome | undefined;
         try {
-            const outcome = await processShadowQueueItem(item);
-            if (isStillCurrent()) {
+            outcome = await processShadowQueueItem(item);
+            if (item.historical && isStillCurrent()) {
+                if (outcome.writes > 0) {
+                    const deferred = deferredShadowScopes.get(
+                        `${item.projectIdentity}:${item.scope}`,
+                    );
+                    if (deferred) deferred.spillStallLogged = false;
+                }
                 shadowBackfillLastWriteOutcomes.set(
                     `${item.projectIdentity}:${item.scope}`,
                     outcome,
                 );
             }
         } catch (error) {
-            if (isStillCurrent()) {
+            if (item.historical && isStillCurrent()) {
                 shadowBackfillLastWriteOutcomes.set(`${item.projectIdentity}:${item.scope}`, {
                     writes: 0,
                     refusalReason: "provider_returned_no_vectors",
                 });
             }
-            log("[magic-context] Synapse shadow write failed:", error);
+            logShadowWriteFailure(error);
         }
+        const owner = item.excludedBy;
+        // Rotation keeps the deferred scope. Unregister removes it, so an old call
+        // cannot restore retries after unregister, even if a new lane is active.
+        if (
+            owner &&
+            deferredShadowScopes.get(`${item.projectIdentity}:${item.scope}`) === owner &&
+            outcome?.refusalReason !== "candidate_rows_changed"
+        ) {
+            const currentOutcome = isStillCurrent() ? outcome : undefined;
+            const written = new Set(currentOutcome?.writtenIds);
+            const unwritten = item.ids.filter((id) => !written.has(id));
+            if (unwritten.length > 0) {
+                deferShadowIds(owner, unwritten);
+                if (owner.timer === undefined)
+                    delayDeferredShadowScope(owner, currentOutcome?.retryAt);
+            }
+        }
+        preferDeferred = shadowRegistrations.size > 0;
         processed += item.ids.length;
         processedBytes += itemBytes;
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2401,6 +2905,7 @@ export function registerProjectInObservationMode(
     sourceDirectory: string,
     failedConfig: EmbeddingConfig,
     failureSummary: string,
+    memoryDisabledReason?: string,
 ): ProjectEmbeddingRegistrationSnapshot {
     void db;
     const prior = projectRegistrations.get(projectIdentity);
@@ -2421,6 +2926,7 @@ export function registerProjectInObservationMode(
         modelId: "off",
         chunkModelId: "off",
         observationMode: true,
+        memoryDisabledReason,
     };
 
     projectRegistrations.set(projectIdentity, registration);
@@ -2431,7 +2937,9 @@ export function registerProjectInObservationMode(
 
 export function unregisterProjectShadowEmbedding(projectIdentity: string): void {
     const shadow = shadowRegistrations.get(projectIdentity);
+    clearShadowOverflowRetries(projectIdentity, true);
     shadowRegistrations.delete(projectIdentity);
+    if (shadowRegistrations.size === 0) preferDeferred = false;
     dbForShadowQueue.delete(projectIdentity);
     pendingShadowBackfills.delete(projectIdentity);
     for (let index = shadowQueue.length - 1; index >= 0; index -= 1) {
@@ -2452,16 +2960,20 @@ export function unregisterProjectShadowEmbedding(projectIdentity: string): void 
     }
 }
 
-export function unregisterProjectEmbedding(projectIdentity: string): void {
+export function unregisterProjectEmbedding(projectIdentity: string): Promise<void> {
     const prior = projectRegistrations.get(projectIdentity);
     const shadow = shadowRegistrations.get(projectIdentity);
-    if (!prior && !shadow) return;
+    if (!prior && !shadow) return Promise.resolve();
+    clearShadowOverflowRetries(projectIdentity, true);
     projectRegistrations.delete(projectIdentity);
     shadowRegistrations.delete(projectIdentity);
+    if (shadowRegistrations.size === 0) preferDeferred = false;
     dbForShadowQueue.delete(projectIdentity);
     globalRegistrationGeneration += 1;
-    disposeProvider(prior?.provider ?? null);
-    disposeProvider(shadow?.provider ?? null);
+    return Promise.all([
+        disposeProvider(prior?.provider ?? null),
+        disposeProvider(shadow?.provider ?? null),
+    ]).then(() => {});
 }
 
 export function getProjectEmbeddingSnapshot(
@@ -2469,6 +2981,25 @@ export function getProjectEmbeddingSnapshot(
 ): ProjectEmbeddingRegistrationSnapshot | null {
     const registration = projectRegistrations.get(projectIdentity);
     return registration ? snapshotFor(registration) : null;
+}
+
+export function readSearchBackfillCursor(
+    projectIdentity: string,
+    generation: number,
+): number | undefined {
+    const registration = projectRegistrations.get(projectIdentity);
+    return registration?.generation === generation ? registration.searchBackfillAfterId : undefined;
+}
+
+export function writeSearchBackfillCursor(
+    projectIdentity: string,
+    generation: number,
+    expected: number | undefined,
+    afterId: number | undefined,
+): void {
+    const registration = projectRegistrations.get(projectIdentity);
+    if (registration?.generation === generation && registration.searchBackfillAfterId === expected)
+        registration.searchBackfillAfterId = afterId;
 }
 
 /**
@@ -2487,6 +3018,10 @@ export function installProjectEmbeddingSearchBridge(
         providerIdentity: snapshot.providerIdentity,
         runtimeFingerprint: snapshot.runtimeFingerprint,
         generation: snapshot.generation,
+        searchBackfillAfterId: readSearchBackfillCursor(
+            snapshot.projectIdentity,
+            snapshot.generation,
+        ),
         features: { ...snapshot.features },
         modelId: snapshot.modelId,
         chunkModelId: snapshot.chunkModelId,
@@ -2689,28 +3224,32 @@ export async function embedItemsForProject(
     return { vectors, modelId, generation };
 }
 
-/** Keep domain items bounded to the same per-call window cap used by positional providers. */
-async function embedItemsWindowBounded(
+/** Bound requests to avoid timeouts that could trip the circuit breaker also used by search. */
+export async function embedItemsWindowBounded(
     projectIdentity: string,
     items: readonly { id: string; text: string; contentSha256: string }[],
     signal?: AbortSignal,
     db?: Database,
+    sessionId = projectIdentity,
+    options: { stopOnIncompleteSlice?: boolean; maxItemsPerCall?: number } = {},
 ): Promise<Awaited<ReturnType<typeof embedItemsForProject>>> {
-    if (items.length <= MAX_WINDOWS_PER_EMBED_CALL) {
-        return embedItemsForProject(projectIdentity, items, signal, db, projectIdentity);
+    const maxItemsPerCall = options.maxItemsPerCall ?? MAX_WINDOWS_PER_EMBED_CALL;
+    if (items.length <= maxItemsPerCall) {
+        return embedItemsForProject(projectIdentity, items, signal, db, sessionId);
     }
     const vectors = new Map<string, Float32Array>();
     let modelId: string | null = null;
     let generation: number | null = null;
-    for (let start = 0; start < items.length; start += MAX_WINDOWS_PER_EMBED_CALL) {
-        const result = await embedItemsForProject(
-            projectIdentity,
-            items.slice(start, start + MAX_WINDOWS_PER_EMBED_CALL),
-            signal,
-            db,
-            projectIdentity,
-        );
+    for (let start = 0; start < items.length; start += maxItemsPerCall) {
+        const slice = items.slice(start, start + maxItemsPerCall);
+        const result = await embedItemsForProject(projectIdentity, slice, signal, db, sessionId);
         if (!result) return null;
+        // Publication is atomic per summary: after a missing vector, more requests
+        // cannot make it storable. The background drain can still persist complete
+        // summaries from a mixed batch, so it retains partial results by default.
+        if (options.stopOnIncompleteSlice && slice.some((item) => !result.vectors.has(item.id))) {
+            return null;
+        }
         if (modelId === null) {
             modelId = result.modelId;
             generation = result.generation;
@@ -2732,15 +3271,29 @@ function isUnembeddedMemoryRow(row: unknown): row is UnembeddedMemoryRow {
     );
 }
 
+const UNEMBEDDED_MEMORIES_FOR_PROJECT = `${EMBEDDABLE_MEMORIES_FOR_PROJECT}
+      AND NOT EXISTS (
+          SELECT 1 FROM memory_embeddings me WHERE me.memory_id = m.id AND me.model_id = ?
+      )`;
+
 function getLoadUnembeddedMemoriesStatement(db: Database): PreparedStatement {
     let stmt = loadUnembeddedMemoriesStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            "SELECT m.id AS id, m.content AS content, m.normalized_hash AS normalized_hash FROM memories m LEFT JOIN memory_embeddings me ON m.id = me.memory_id AND me.model_id = ? WHERE m.project_path = ? AND m.status = 'active' AND me.memory_id IS NULL LIMIT ?",
+            `SELECT m.id, m.content, m.normalized_hash ${UNEMBEDDED_MEMORIES_FOR_PROJECT} LIMIT ?`,
         );
         loadUnembeddedMemoriesStatements.set(db, stmt);
     }
     return stmt;
+}
+
+export function countUnembeddedMemoriesForProject(db: Database, projectIdentity: string): number {
+    const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
+    if (!snapshot?.enabled) return 0;
+    const row = db
+        .prepare(`SELECT COUNT(*) AS count ${UNEMBEDDED_MEMORIES_FOR_PROJECT}`)
+        .get(projectIdentity, snapshot.modelId) as { count: number };
+    return row.count;
 }
 
 /**
@@ -2753,12 +3306,12 @@ function getLoadUnembeddedMemoriesStatement(db: Database): PreparedStatement {
 export type EmbedMemoriesOutcome =
     /** Embedding is not enabled for this project, so nothing was attempted. */
     | { kind: "disabled" }
-    /** No active memory in this project is missing a vector for the current model. */
+    /** No active or permanent memory in this project is missing a vector for the current model. */
     | { kind: "done" }
     /** A batch ran; `count` rows were saved. More rows may still be pending. */
-    | { kind: "embedded"; count: number }
-    /** The provider produced no result for the batch (for example, it is not loaded). */
-    | { kind: "unavailable" }
+    | { kind: "embedded"; count: number; missingCount?: number }
+    /** A busy host deferred the batch, or the provider produced no result. */
+    | { kind: "unavailable"; reason: "busy" | "provider"; missingCount?: number }
     /** The provider call threw. The error has already been logged. */
     | { kind: "failed"; error: unknown };
 
@@ -2777,15 +3330,20 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
     projectIdentity: string,
     batchSize = 10,
 ): Promise<EmbedMemoriesOutcome> {
-    if (isEmbeddingHostBusy()) return { kind: "unavailable" };
+    if (isEmbeddingHostBusy()) return { kind: "unavailable", reason: "busy" };
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.enabled) return { kind: "disabled" };
 
     const normalizedBatchSize = Math.max(1, Math.floor(batchSize));
-    const memories = getLoadUnembeddedMemoriesStatement(db)
-        .all(snapshot.modelId, projectIdentity, normalizedBatchSize)
-        .filter(isUnembeddedMemoryRow);
+    const rows = getLoadUnembeddedMemoriesStatement(db).all(
+        projectIdentity,
+        snapshot.modelId,
+        normalizedBatchSize,
+    );
+    const memories = rows.filter(isUnembeddedMemoryRow);
     if (memories.length === 0) return { kind: "done" };
+    // A full batch cannot tell us whether more memories are missing.
+    const backlog = rows.length < normalizedBatchSize ? { missingCount: rows.length } : {};
 
     try {
         const result = await embedItemsForProject(
@@ -2799,7 +3357,7 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
             db,
             projectIdentity,
         );
-        if (!result) return { kind: "unavailable" };
+        if (!result) return { kind: "unavailable", reason: "provider", ...backlog };
 
         let embeddedCount = 0;
         db.transaction(() => {
@@ -2826,9 +3384,14 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
                 .filter((memory) => result.vectors.has(`memory:${memory.id}`))
                 .map((memory) => String(memory.id)),
         );
-        return { kind: "embedded", count: embeddedCount };
+        return { kind: "embedded", count: embeddedCount, ...(embeddedCount === 0 ? backlog : {}) };
     } catch (error) {
-        log("[magic-context] failed to proactively embed missing memories:", error);
+        const missing =
+            backlog.missingCount === undefined ? "" : ` (${backlog.missingCount} missing at check)`;
+        log(
+            `[magic-context] proactive memory embedding failed for project ${projectIdentity}${missing}:`,
+            error,
+        );
         return { kind: "failed", error };
     }
 }
@@ -2912,13 +3475,15 @@ export async function drainCommitBacklogForProject(
 
     let total = 0;
     let leaseLost = false;
-    const renewal = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
-        } catch {
-            // A transient database error leaves the current TTL in force.
-        }
-    }, SESSION_EMBED_LEASE_RENEWAL_MS);
+    const renewal = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
+            } catch {
+                // A transient database error leaves the current TTL in force.
+            }
+        }, SESSION_EMBED_LEASE_RENEWAL_MS),
+    );
     (renewal as { unref?: () => void }).unref?.();
     try {
         while (
@@ -2944,11 +3509,15 @@ async function embedCompartmentChunkBatch(
     db: Database,
     projectIdentity: string,
     batchSize: number,
+    signal?: AbortSignal,
 ): Promise<number> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") return 0;
 
     repairMisScopedCompartmentChunkEmbeddingsForProject(db, projectIdentity);
+    const priorModels = db.prepare(`SELECT COUNT(*) AS total,
+        COALESCE(MAX(model_id = ?), 0) AS current
+        FROM compartment_chunk_embeddings WHERE compartment_id = ?`);
     const candidates = await loadUnembeddedCompartmentChunkCandidatesPolite(
         db,
         projectIdentity,
@@ -2956,6 +3525,22 @@ async function embedCompartmentChunkBatch(
         batchSize,
         getProjectEmbeddingMaxInputTokens(projectIdentity),
         true,
+        (candidate) => {
+            const activity = activeEmbeddingSessions.get(candidate.sessionId);
+            if (
+                activity?.project === projectIdentity &&
+                activity.model === snapshot.chunkModelId &&
+                !embedPauseBySession.has(candidate.sessionId)
+            )
+                return true;
+            const prior = priorModels.get(snapshot.chunkModelId, candidate.id) as {
+                total: number;
+                current: number;
+            };
+            // Failed first-time publication remains project-wide catch-up work.
+            // Only replacement of old-model-only history requires an active session.
+            return prior.total === 0 || prior.current !== 0;
+        },
     );
     if (candidates.length === 0) return 0;
     // Passive sweep ignores `failed`/`noWork` — it's bounded per tick and re-runs
@@ -2965,6 +3550,7 @@ async function embedCompartmentChunkBatch(
         projectIdentity,
         snapshot.chunkModelId,
         candidates,
+        signal,
     );
     return embedded;
 }
@@ -3001,6 +3587,7 @@ async function embedCandidateChunkBatch(
     modelId: string,
     candidates: CompartmentChunkBackfillCandidate[],
     signal?: AbortSignal,
+    writer?: ReturnType<typeof createChunkEmbeddingWriter>,
 ): Promise<CandidateChunkBatchResult> {
     const noWork: number[] = [];
     const failed: number[] = [];
@@ -3029,7 +3616,8 @@ async function embedCandidateChunkBatch(
         if (mappedText === null) continue;
         const canonicalText = mappedText || buildCompartmentSummaryFallbackText(db, candidate.id);
         if (canonicalText.length === 0) {
-            recordChunkEmbedBackoff(db, candidate, projectIdentity, modelId);
+            if (writer) await writer.backoff(candidate, projectIdentity, modelId);
+            else recordChunkEmbedBackoff(db, candidate, projectIdentity, modelId);
             noWork.push(candidate.id);
             continue;
         }
@@ -3134,6 +3722,11 @@ async function embedCandidateChunkBatch(
             if (result) {
                 let writeSliceStarted = performance.now();
                 for (const item of slice) {
+                    if (
+                        signal?.aborted ||
+                        getProjectChunkEmbeddingModelId(projectIdentity) !== modelId
+                    )
+                        break;
                     if (persistedIds.has(item.candidate.id)) continue;
                     const vectors = item.windows.map((window) =>
                         result.vectors.get(`chunk:${item.candidate.id}:${window.windowIndex}`),
@@ -3151,7 +3744,8 @@ async function embedCandidateChunkBatch(
                             vector: vectors[index] as Float32Array,
                         }),
                     );
-                    replaceCompartmentChunkEmbeddings(db, rows, item.windowSourceKey);
+                    if (writer) await writer.replace(rows, item.windowSourceKey);
+                    else replaceCompartmentChunkEmbeddings(db, rows, item.windowSourceKey);
                     persistedIds.add(item.candidate.id);
                     enqueueShadowEmbeddingItems(projectIdentity, "chunk", [
                         String(item.candidate.id),
@@ -3184,7 +3778,8 @@ async function embedCandidateChunkBatch(
         if (!signal?.aborted) {
             for (const item of slice) {
                 if (!persistedIds.has(item.candidate.id)) {
-                    recordChunkEmbedBackoff(db, item.candidate, projectIdentity, modelId);
+                    if (writer) await writer.backoff(item.candidate, projectIdentity, modelId);
+                    else recordChunkEmbedBackoff(db, item.candidate, projectIdentity, modelId);
                     failed.push(item.candidate.id);
                 }
             }
@@ -3209,17 +3804,25 @@ async function drainCompartmentChunkBacklogForProject(
 
     let total = 0;
     let leaseLost = false;
-    const renewal = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
-        } catch {
-            // A transient database error leaves the current TTL in force.
-        }
-    }, SESSION_EMBED_LEASE_RENEWAL_MS);
+    const drainAbort = new AbortController();
+    // Leave rate-limited rows for the next sweep instead of holding this lease
+    // beyond its wall-clock budget while waiting for a provider cooldown.
+    const deadlineTimer = setTimeout(() => drainAbort.abort(), Math.max(0, deadline - Date.now()));
+    (deadlineTimer as { unref?: () => void }).unref?.();
+    const renewal = inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
+            } catch {
+                // A transient database error leaves the current TTL in force.
+            }
+        }, SESSION_EMBED_LEASE_RENEWAL_MS),
+    );
     (renewal as { unref?: () => void }).unref?.();
     try {
         while (
             !leaseLost &&
+            !drainAbort.signal.aborted &&
             !isEmbeddingHostBusy() &&
             Date.now() < deadline &&
             total < CHUNK_DRAIN_MAX_PER_SWEEP
@@ -3228,6 +3831,7 @@ async function drainCompartmentChunkBacklogForProject(
                 db,
                 projectIdentity,
                 CHUNK_DRAIN_BATCH_SIZE,
+                drainAbort.signal,
             );
             if (!renewGitSweepLease(db, projectIdentity, holderId)) leaseLost = true;
             if (leaseLost || embedded === 0) break;
@@ -3235,6 +3839,7 @@ async function drainCompartmentChunkBacklogForProject(
             if (embedded < CHUNK_DRAIN_BATCH_SIZE) break;
         }
     } finally {
+        clearTimeout(deadlineTimer);
         clearInterval(renewal);
         releaseGitSweepLease(db, projectIdentity, holderId);
     }
@@ -3296,27 +3901,50 @@ export async function embedSessionCompartmentChunks(
         signal?: AbortSignal;
         onProgress?: (p: SessionChunkBackfillProgress) => void;
         batchSize?: number;
+        /** Active-session catch-up delays busy batches instead of abandoning the drain. */
+        automatic?: boolean;
+        /** Shared only by the recursive worker-backed automatic run. */
+        databaseWorker?: NonNullable<ReturnType<typeof createChunkEmbeddingWriter>>;
     },
 ): Promise<SessionChunkBackfillOutcome> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") {
         return { status: "disabled", embedded: 0, total: 0 };
     }
+    if (options?.automatic && !options.databaseWorker) {
+        const worker = createChunkEmbeddingWriter(db);
+        if (worker) {
+            try {
+                return await embedSessionCompartmentChunks(db, projectIdentity, sessionId, {
+                    ...options,
+                    databaseWorker: worker,
+                });
+            } finally {
+                await worker.close();
+            }
+        }
+    }
+    const writer = options?.databaseWorker ?? null;
     // The session command path resolves this identity from the host session;
     // persist it before counting so stale rows under another project cannot make
     // this session look already embedded forever.
-    recordSessionProjectIdentity(db, sessionId, projectIdentity);
+    if (writer) await writer.project(projectIdentity, sessionId);
+    else recordSessionProjectIdentity(db, sessionId, projectIdentity);
     const maxInputTokens = getProjectEmbeddingMaxInputTokens(projectIdentity);
-    const total = await countUnembeddedSessionCompartmentsPolite(
-        db,
-        projectIdentity,
-        sessionId,
-        snapshot.chunkModelId,
-        maxInputTokens,
-    );
+    const total = writer
+        ? await writer.count(projectIdentity, sessionId, snapshot.chunkModelId, maxInputTokens)
+        : await countUnembeddedSessionCompartmentsPolite(
+              db,
+              projectIdentity,
+              sessionId,
+              snapshot.chunkModelId,
+              maxInputTokens,
+          );
 
     const holderId = `session-embed-${randomUUID()}`;
-    const lease = acquireGitSweepLease(db, projectIdentity, holderId, { ignoreCooldown: true });
+    const lease = writer
+        ? await writer.acquire(projectIdentity, holderId)
+        : acquireGitSweepLease(db, projectIdentity, holderId, { ignoreCooldown: true });
     if (!lease.acquired) return { status: "busy", embedded: 0, total };
 
     // Unbounded run → renew the lease before the TTL lapses so a sibling process
@@ -3327,16 +3955,22 @@ export async function embedSessionCompartmentChunks(
     const forwardCallerAbort = (): void => drainAbort.abort();
     if (options?.signal?.aborted) drainAbort.abort();
     else options?.signal?.addEventListener("abort", forwardCallerAbort, { once: true });
-    const renewal = setInterval(() => {
-        try {
-            if (!renewGitSweepLease(db, projectIdentity, holderId)) {
-                leaseLost = true;
-                drainAbort.abort();
+    const renewal = inRootAsyncContext(() =>
+        setInterval(async () => {
+            try {
+                if (
+                    !(writer
+                        ? await writer.renew(projectIdentity, holderId)
+                        : renewGitSweepLease(db, projectIdentity, holderId))
+                ) {
+                    leaseLost = true;
+                    drainAbort.abort();
+                }
+            } catch {
+                /* best-effort; the current lease remains valid until its TTL */
             }
-        } catch {
-            /* best-effort; the current lease remains valid until its TTL */
-        }
-    }, SESSION_EMBED_LEASE_RENEWAL_MS);
+        }, SESSION_EMBED_LEASE_RENEWAL_MS),
+    );
     (renewal as { unref?: () => void }).unref?.();
 
     const batchSize = Math.max(1, options?.batchSize ?? CHUNK_DRAIN_BATCH_SIZE);
@@ -3362,20 +3996,45 @@ export async function embedSessionCompartmentChunks(
         // denominator; `embedded` is clamped to it in the callback in case the
         // historian published mid-run.
         for (;;) {
-            if (leaseLost || drainAbort.signal.aborted || isEmbeddingHostBusy()) {
+            if (
+                leaseLost ||
+                drainAbort.signal.aborted ||
+                (!options?.automatic && isEmbeddingHostBusy()) ||
+                getProjectEmbeddingSnapshot(projectIdentity)?.generation !== snapshot.generation
+            ) {
                 aborted = true;
                 break;
             }
-            const candidates = await loadUnembeddedSessionChunkCandidatesPolite(
-                db,
-                projectIdentity,
-                sessionId,
-                snapshot.chunkModelId,
-                batchSize,
-                [...skipIds, ...failedIds],
-                maxInputTokens,
-                true,
-            );
+            // An active agent can stay busy for hours. Give host work a gap before
+            // each eight-compartment batch, but do not require a global idle event
+            // that may never arrive. Provider calls still send at most two chunk
+            // texts each, using the existing token budget per chunk.
+            if (options?.automatic && isEmbeddingHostBusy()) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 100));
+                if (drainAbort.signal.aborted) {
+                    aborted = true;
+                    break;
+                }
+            }
+            const candidates = writer
+                ? await writer.candidates(
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      batchSize,
+                      [...skipIds, ...failedIds],
+                      maxInputTokens,
+                  )
+                : await loadUnembeddedSessionChunkCandidatesPolite(
+                      db,
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      batchSize,
+                      [...skipIds, ...failedIds],
+                      maxInputTokens,
+                      true,
+                  );
             if (candidates.length === 0) break;
             const {
                 embedded: n,
@@ -3388,8 +4047,14 @@ export async function embedSessionCompartmentChunks(
                 snapshot.chunkModelId,
                 candidates,
                 drainAbort.signal,
+                writer,
             );
-            if (leaseLost || !renewGitSweepLease(db, projectIdentity, holderId)) {
+            if (
+                leaseLost ||
+                !(writer
+                    ? await writer.renew(projectIdentity, holderId)
+                    : renewGitSweepLease(db, projectIdentity, holderId))
+            ) {
                 leaseLost = true;
                 drainAbort.abort();
                 aborted = true;
@@ -3428,7 +4093,8 @@ export async function embedSessionCompartmentChunks(
         clearInterval(renewal);
         options?.signal?.removeEventListener("abort", forwardCallerAbort);
         try {
-            releaseGitSweepLease(db, projectIdentity, holderId);
+            if (writer) await writer.release(projectIdentity, holderId);
+            else releaseGitSweepLease(db, projectIdentity, holderId);
         } catch (error) {
             // A release-time SQLite error (e.g. lock contention) must not mask the
             // drain's own result/throw. The lease TTL-expires on its own.
@@ -3444,13 +4110,20 @@ export async function embedSessionCompartmentChunks(
     if (providerDown || failedIds.length > 0) {
         const remaining = Math.max(
             failedIds.length,
-            (await countUnembeddedSessionCompartmentsPolite(
-                db,
-                projectIdentity,
-                sessionId,
-                snapshot.chunkModelId,
-                maxInputTokens,
-            )) - skipIds.length,
+            (writer
+                ? await writer.count(
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      maxInputTokens,
+                  )
+                : await countUnembeddedSessionCompartmentsPolite(
+                      db,
+                      projectIdentity,
+                      sessionId,
+                      snapshot.chunkModelId,
+                      maxInputTokens,
+                  )) - skipIds.length,
         );
         if (remaining > 0) {
             return {
@@ -3477,7 +4150,7 @@ export interface EmbeddingCoverageStatus {
     synapseDescriptor?: SynapseLaneDescriptor;
     /** This session's compartment-chunk coverage. */
     session: { embedded: number; total: number };
-    /** Project-wide active-memory coverage. `memoryEnabled: false` means memory
+    /** Project-wide active and permanent memory coverage. `memoryEnabled: false` means memory
      *  is turned off, so no memory rows are embedded. */
     memories: { embedded: number; total: number; memoryEnabled?: boolean };
     /** Project-wide git-commit coverage (only meaningful when gitEnabled). */
@@ -3651,6 +4324,27 @@ export function _setShadowBackfillNowForTests(now: (() => number) | null): void 
     shadowBackfillNow = now ?? (() => Date.now());
 }
 
+export function _getShadowOverflowOwnersForTests(projectIdentity: string, scope: ShadowScope) {
+    const deferred = deferredShadowScopes.get(`${projectIdentity}:${scope}`);
+    const heldIds = new Set(deferred?.ids);
+    for (const item of shadowQueue) {
+        if (item.projectIdentity !== projectIdentity || item.scope !== scope) continue;
+        for (const id of item.ids) heldIds.add(id);
+    }
+    return {
+        heldIds,
+        scanWillRetry: Boolean(
+            pendingShadowBackfills.get(projectIdentity)?.has(scope) ||
+                deferred?.scanNeeded ||
+                deferred?.scanParked,
+        ),
+    };
+}
+
+export function _setChunkScopeRepairNowForTests(now: () => number): void {
+    chunkScopeRepairNow = now;
+}
+
 export function _resetProjectEmbeddingRegistryForTests(): void {
     for (const registration of projectRegistrations.values()) {
         disposeProvider(registration.provider);
@@ -3659,9 +4353,15 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
         disposeProvider(registration.provider);
     }
     projectRegistrations.clear();
+    projectContextUsers.clear();
     shadowRegistrations.clear();
+    preferDeferred = false;
     shadowQueue.length = 0;
     pendingShadowBackfills.clear();
+    for (const deferred of deferredShadowScopes.values()) {
+        if (deferred.timer !== undefined) clearTimeout(deferred.timer);
+    }
+    deferredShadowScopes.clear();
     shadowBackfillLastIds.clear();
     shadowBackfillStopReasons.clear();
     shadowBackfillLastWriteOutcomes.clear();
@@ -3671,5 +4371,8 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
     projectSweepInProgress = false;
     testProviderFactory = null;
     shadowBackfillNow = () => Date.now();
+    chunkScopeRepairNow = () => performance.now();
     setBootQuietPeriodForTests(null);
 }
+
+import { inRootAsyncContext } from "../../shared/sqlite";

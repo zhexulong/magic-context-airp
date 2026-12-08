@@ -7,6 +7,10 @@ import { buildChannel1Reminder, decideChannel1 } from "./ctx-reduce-nudge";
 import * as formattingModule from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
 import {
+    countReclaimableToolOutputs,
+    currentReclaimableToolOutputCount,
+} from "./tail-hygiene-output-count";
+import {
     assertTailHygieneContentUnchanged,
     assertTailHygieneContentUnchangedIfEnabled,
     effectiveTailHygiene,
@@ -27,6 +31,11 @@ function message(
 
 function textMessage(id: string, text: string, role: "user" | "assistant" = "user"): MessageLike {
     return message(id, role, [{ type: "text", text }]);
+}
+
+/** A text attachment: prose leaves U (#954), so U fixtures use file parts as reclaimable mass. */
+function fileMessage(id: string, content: string): MessageLike {
+    return message(id, "user", [{ type: "file", mime: "text/plain", content }]);
 }
 
 function tag(
@@ -52,11 +61,122 @@ function tag(
     };
 }
 
-function nativeTool(ownerId: string, callID: string, input: unknown, output: string): MessageLike {
+function nativeTool(
+    ownerId: string,
+    callID: string,
+    input: unknown,
+    output: string,
+    tool = "read",
+): MessageLike {
     return message(ownerId, "assistant", [
-        { type: "tool", callID, tool: "read", state: { input, output } },
+        { type: "tool", callID, tool, state: { input, output } },
     ]);
 }
+
+function reminderTail(
+    toolNames: string[],
+    output = "stamped",
+    input: unknown = { drop: "reminder-count" },
+) {
+    return {
+        messages: toolNames.map((name, index) =>
+            nativeTool(`reminder-owner-${index}`, `reminder-call-${index}`, input, output, name),
+        ),
+        tags: toolNames.map((name, index) =>
+            tag(index + 1, `reminder-call-${index}`, "tool", {
+                toolName: name,
+                toolOwnerMessageId: `reminder-owner-${index}`,
+            }),
+        ),
+        protectedTagNumbers: new Set<number>(),
+    };
+}
+
+describe("tail hygiene reminder output count", () => {
+    it("counts three ordinary outputs but not the five older ctx_reduce results", () => {
+        const tail = reminderTail(["read", "bash", "grep", ...Array<string>(8).fill("ctx_reduce")]);
+        const input = { ...tail, cacheBusting: true };
+        const measured = measureTailHygiene(input);
+        const baseline = refreshTailHygieneBaseline(input);
+        const replay = refreshTailHygieneBaseline({
+            ...input,
+            cacheBusting: false,
+            previous: baseline,
+        });
+
+        expect(
+            measured.parts.filter((part) => part.kind === "toolOutput" && part.uTokens > 0),
+        ).toHaveLength(8);
+        expect([
+            countReclaimableToolOutputs(measured.parts),
+            currentReclaimableToolOutputCount(baseline),
+            currentReclaimableToolOutputCount(replay),
+        ]).toEqual([3, 3, 3]);
+    });
+
+    it("uses generic reminder copy for zero outputs without changing the file-weighted band", () => {
+        const tokenizer = spyOn(formattingModule, "estimateTokens").mockImplementation(
+            (content) => {
+                if (content === "reclaimable file for the reminder") return 40_000;
+                if (content === "kept prose for the reminder") return 45_000;
+                return content === "stamp response for the reminder" ? 4 : 1;
+            },
+        );
+        try {
+            const input = reminderTail(
+                Array<string>(8).fill("ctx_reduce"),
+                "stamp response for the reminder",
+                { drop: "generic-reminder" },
+            );
+            input.messages.push(
+                fileMessage("reminder-file", "reclaimable file for the reminder"),
+                textMessage("reminder-prose", "kept prose for the reminder"),
+            );
+            input.tags.push(tag(9, "reminder-file:file0", "file"));
+            const baseline = refreshTailHygieneBaseline({ ...input, cacheBusting: true });
+            const decision = decideChannel1({
+                ...baseline,
+                hasRecentReduce: false,
+                lastNudgeLevel: "",
+                lastNudgeUndropped: 0,
+            });
+
+            expect(effectiveTailHygiene(baseline)).toEqual({ u: 40_025, t: 85_040 });
+            expect(decision).toMatchObject({ fire: true, band: "firm", level: "firm" });
+            expect(
+                buildChannel1Reminder(
+                    decision.level,
+                    decision.undroppedTokens,
+                    currentReclaimableToolOutputCount(baseline),
+                ),
+            ).toBe(
+                "\n\n<system-reminder>\nspent tool outputs (~40k tokens) are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.\n</system-reminder>",
+            );
+        } finally {
+            tokenizer.mockRestore();
+        }
+    });
+
+    it("omits prefixed and mixed-case ctx_reduce outputs but not other ctx tools", () => {
+        const input = reminderTail([
+            "mcp_ctx_reduce",
+            "Ctx_Reduce",
+            "ctx_expand",
+            "ctx_reduce",
+            "ctx_reduce",
+            "ctx_reduce",
+        ]);
+        const measured = measureTailHygiene(input);
+        const eligibleOutputs = measured.parts.filter(
+            (part) => part.kind === "toolOutput" && part.uTokens > 0,
+        );
+
+        expect(eligibleOutputs.map((part) => part.tagNumber)).toEqual([1, 2, 3]);
+        expect(eligibleOutputs.map((part) => countReclaimableToolOutputs([part]))).toEqual([
+            0, 0, 1,
+        ]);
+    });
+});
 
 describe("tail hygiene single-walk instrument", () => {
     it("reproduces the live incident from rendered-tail coordinates", () => {
@@ -117,8 +237,8 @@ describe("tail hygiene single-walk instrument", () => {
             16_000,
         ).tagNumberSet.tagNumbers;
         const emptyWindowMeasured = measureTailHygiene({
-            messages: [textMessage("message", "still reclaimable")],
-            tags: [tag(5, "message:p0", "message")],
+            messages: [fileMessage("message", "still reclaimable")],
+            tags: [tag(5, "message:file0", "file")],
             protectedTagNumbers: emptyProtectedTagNumbers,
         });
         expect(emptyProtectedTagNumbers).toEqual(new Set());
@@ -348,19 +468,19 @@ describe("tail hygiene single-walk instrument", () => {
 
     it("treats multiple NULL-owner rows for one callID as ambiguous", () => {
         const messages = [
-            textMessage("before", "before"),
+            fileMessage("before", "before"),
             nativeTool("legacy-owner", "call-ambiguous", { n: 1 }, "legacy output"),
-            textMessage("after", "after"),
+            fileMessage("after", "after"),
         ];
         const tags = [
-            tag(9, "before:p0", "message"),
+            tag(9, "before:file0", "file"),
             tag(10, "call-ambiguous", "tool", { toolOwnerMessageId: null }),
             tag(10_000, "call-ambiguous", "tool", { toolOwnerMessageId: null }),
-            tag(11, "after:p0", "message"),
+            tag(11, "after:file0", "file"),
         ];
 
         const measured = measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() });
-        // The neighboring tagged prose still contributes U even though both orphan rows are rejected.
+        // The neighboring tagged files still contribute U even though both orphan rows are rejected.
         expect(measured.u).toBeGreaterThan(0);
         const textOnly = measureTailHygiene({
             messages: [messages[0], messages[2]],
@@ -397,11 +517,11 @@ describe("tail hygiene baseline and defer-window deltas", () => {
 
     it("subtracts queued-drop mass through the defer delta without changing T or the frozen baseline", () => {
         const messages = [
-            textMessage("queued", "mass ".repeat(25_000)),
-            textMessage("remaining", "mass ".repeat(45_000)),
+            fileMessage("queued", "mass ".repeat(25_000)),
+            fileMessage("remaining", "mass ".repeat(45_000)),
             textMessage("untagged", "mass ".repeat(30_000)),
         ];
-        const tags = [tag(1, "queued:p0", "message"), tag(2, "remaining:p0", "message")];
+        const tags = [tag(1, "queued:file0", "file"), tag(2, "remaining:file0", "file")];
         const initial = measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() });
         const queuedMass = measureTailHygiene({
             messages: [messages[0]],
@@ -574,10 +694,10 @@ describe("tail hygiene baseline and defer-window deltas", () => {
 
     it("adds exactly persisted mass when the protection boundary advances", () => {
         const before = [
-            textMessage("old", "old reclaimable mass ".repeat(100)),
-            textMessage("protected", "still protected ".repeat(100)),
+            fileMessage("old", "old reclaimable mass ".repeat(100)),
+            fileMessage("protected", "still protected ".repeat(100)),
         ];
-        const beforeTags = [tag(1, "old:p0", "message"), tag(2, "protected:p0", "message")];
+        const beforeTags = [tag(1, "old:file0", "file"), tag(2, "protected:file0", "file")];
         const baseline = refreshTailHygieneBaseline({
             messages: before,
             tags: beforeTags,
@@ -589,10 +709,10 @@ describe("tail hygiene baseline and defer-window deltas", () => {
             tags: [beforeTags[0]],
             protectedTagNumbers: new Set(),
         }).t;
-        const appended = textMessage("newest", "newest protected ".repeat(100));
+        const appended = fileMessage("newest", "newest protected ".repeat(100));
         const defer = refreshTailHygieneBaseline({
             messages: [...before, appended],
-            tags: [...beforeTags, tag(3, "newest:p0", "message")],
+            tags: [...beforeTags, tag(3, "newest:file0", "file")],
             protectedTagNumbers: new Set([2, 3]),
             cacheBusting: false,
             previous: baseline,
@@ -857,17 +977,8 @@ describe("tail hygiene image content memoization", () => {
 
 describe("tail hygiene walk performance", () => {
     it("tokenizes each rendered character exactly once, whatever the rendered size", () => {
-        // This is the load-invariant half of the linear-cost claim, and it is the one
-        // that always runs. "One pass over the rendered text" is a statement about
-        // WORK, not about elapsed time: the walk must hand every rendered character to
-        // the tokenizer exactly once and must not re-scan the text as it grows. Both
-        // of those are exact counts, so a busy machine cannot change the answer — a
-        // wall-clock ratio can be moved by a single scheduler stall, which is how the
-        // ratio form of this test kept reading red on shared runners (10.66ms against
-        // a 10.31ms bound derived from a 1.29ms small sample).
-        //
-        // A regression that re-read the text per tag, per part, or per pass would show
-        // up here as more calls or more characters, at any load.
+        // The text work is bounded separately from the traversal of message objects.
+        // Each rendered character should reach the tokenizer exactly once.
         const tags = [tag(1, "perf:p0", "message")];
         const workAt = (tokens: number, marker: string) => {
             // The walk memoizes token counts by content, so each size needs content no
@@ -903,32 +1014,27 @@ describe("tail hygiene walk performance", () => {
         );
     });
 
-    it("scales linearly with rendered size (250k tokens cost at most ~5x 50k)", () => {
-        // The wall-clock form of the same claim. Even measured as same-process medians
-        // the ratio starves on a loaded shared runner: the 50k sample is small enough
-        // (1–3ms) that one scheduler stall in the 250k sample moves the ratio past any
-        // honest bound. So the bound is asserted only where wall-clock budgets mean
-        // something and recorded otherwise; the count-based test above carries the
-        // invariant everywhere else.
-        const tags = [tag(1, "perf:p0", "message")];
-        const timeAt = (tokens: number): number => {
-            const messages = [textMessage("perf", "token ".repeat(tokens))];
-            const durations: number[] = [];
-            for (let iteration = 0; iteration < 25; iteration += 1) {
-                const start = performance.now();
-                measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() });
-                durations.push(performance.now() - start);
-            }
-            durations.sort((left, right) => left - right);
-            return durations[Math.floor(durations.length / 2)];
+    it("visits the message array a linear number of times as the rendered tail grows", () => {
+        const visitsAt = (count: number): number => {
+            let visits = 0;
+            const input = Array.from({ length: count }, (_, i) =>
+                textMessage(`perf-${i}`, "token ".repeat(1_000)),
+            );
+            const messages = new Proxy(input, {
+                get(target, key, receiver) {
+                    if (typeof key === "string" && /^\d+$/.test(key)) visits += 1;
+                    return Reflect.get(target, key, receiver);
+                },
+            });
+            const tags = input.map((_, i) => tag(i + 1, `perf-${i}:p0`, "message"));
+            expect(
+                measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() }).parts,
+            ).toHaveLength(count);
+            expect(visits).toBeGreaterThanOrEqual(count);
+            expect(visits).toBeLessThanOrEqual(12 * count);
+            return visits;
         };
-        const small = timeAt(50_000);
-        const large = timeAt(250_000);
-        console.log(`tail-hygiene-walk p50: 50k=${small.toFixed(3)}ms 250k=${large.toFixed(3)}ms`);
-        if (process.env.MC_PERF_GATE) {
-            expect(large).toBeLessThan(Math.max(small, 0.2) * 8);
-            expect(large).toBeLessThan(30);
-        }
+        expect(visitsAt(250)).toBe(5 * visitsAt(50));
     });
 });
 
@@ -1213,5 +1319,144 @@ describe("tail baseline replay memo", () => {
         });
         expect(rebuilt.generationInvalidated).toBe(false);
         expect(effectiveTailHygiene(rebuilt).u).toBe(0);
+    });
+});
+
+describe("prose stays in T but not in U (#954)", () => {
+    const reclaimableKinds = new Set(["toolInput", "toolOutput", "file"]);
+
+    function toolAndFileTokens(parts: ReturnType<typeof measureTailHygiene>["parts"]): number {
+        return parts
+            .filter((part) => reclaimableKinds.has(part.kind) && part.tagStatus === "active")
+            .reduce((sum, part) => sum + part.tokens, 0);
+    }
+
+    it("reads U = 0 for a tail of user and assistant prose with fully reduced tool output", () => {
+        const messages = [
+            textMessage("u1", "please look at the parser ".repeat(40)),
+            nativeTool("a1", "call-dropped", { path: "parser.ts" }, "[dropped §2§]"),
+            textMessage("a2", "the parser splits on commas ".repeat(40), "assistant"),
+        ];
+        const tags = [
+            tag(1, "u1:p0", "message"),
+            tag(2, "call-dropped", "tool", { toolOwnerMessageId: "a1" }),
+            tag(3, "a2:p0", "message"),
+        ];
+
+        const measured = measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() });
+
+        expect(measured.t).toBeGreaterThan(0);
+        expect(measured.u).toBe(0);
+        expect(measured.parts.filter((part) => part.kind === "text")).toHaveLength(2);
+        expect(
+            measured.parts
+                .filter((part) => part.kind === "text")
+                .every((part) => part.uTokens === 0),
+        ).toBe(true);
+    });
+
+    it("counts only tool input, tool output and files in U of a mixed tail", () => {
+        const messages = [
+            textMessage("u1", "read the config file ".repeat(30)),
+            nativeTool("a1", "call-read", { path: "config.json" }, "config body ".repeat(60)),
+            message("u2", "user", [
+                { type: "text", text: "here is the attachment" },
+                {
+                    type: "file",
+                    mime: "text/plain",
+                    url: "file://notes.txt",
+                    content: "note ".repeat(50),
+                },
+            ]),
+            textMessage("a2", "the config sets three keys ".repeat(30), "assistant"),
+        ];
+        const tags = [
+            tag(1, "u1:p0", "message"),
+            tag(2, "call-read", "tool", { toolOwnerMessageId: "a1" }),
+            tag(3, "u2:p0", "message"),
+            tag(4, "u2:file1", "file"),
+            tag(5, "a2:p0", "message"),
+        ];
+
+        const measured = measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() });
+        const textTokens = measured.parts
+            .filter((part) => part.kind === "text")
+            .reduce((sum, part) => sum + part.tokens, 0);
+
+        expect(textTokens).toBeGreaterThan(0);
+        expect(measured.parts.some((part) => part.kind === "file" && part.uTokens > 0)).toBe(true);
+        expect(measured.u).toBe(toolAndFileTokens(measured.parts));
+        expect(measured.t).toBe(measured.u + textTokens);
+    });
+
+    it("keeps a defer pass after appended prose equal to a full walk", () => {
+        const base = [
+            textMessage("u1", "start the migration ".repeat(30)),
+            nativeTool("a1", "call-1", { path: "schema.sql" }, "create table ".repeat(80)),
+            textMessage("a2", "the schema has two tables ".repeat(30), "assistant"),
+        ];
+        const baseTags = [
+            tag(1, "u1:p0", "message"),
+            tag(2, "call-1", "tool", { toolOwnerMessageId: "a1" }),
+            tag(3, "a2:p0", "message"),
+        ];
+        const first = refreshTailHygieneBaseline({
+            messages: base,
+            tags: baseTags,
+            protectedTagNumbers: new Set(),
+            cacheBusting: true,
+        });
+        const firstFull = measureTailHygiene({
+            messages: base,
+            tags: baseTags,
+            protectedTagNumbers: new Set(),
+        });
+        expect(effectiveTailHygiene(first).u).toBe(toolAndFileTokens(firstFull.parts));
+
+        const appended = [
+            ...base,
+            textMessage("u3", "now add an index ".repeat(30)),
+            textMessage("a4", "the index is on the id column ".repeat(30), "assistant"),
+        ];
+        const appendedTags = [...baseTags, tag(4, "u3:p0", "message"), tag(5, "a4:p0", "message")];
+        const deferred = refreshTailHygieneBaseline({
+            messages: appended,
+            tags: appendedTags,
+            protectedTagNumbers: new Set(),
+            cacheBusting: false,
+            previous: first,
+        });
+        const full = refreshTailHygieneBaseline({
+            messages: appended,
+            tags: appendedTags,
+            protectedTagNumbers: new Set(),
+            cacheBusting: true,
+        });
+
+        expect(deferred.lastPrefixMismatch).toBeUndefined();
+        expect(deferred.baselineGeneration).toBe(first.baselineGeneration);
+        expect(effectiveTailHygiene(deferred)).toEqual(effectiveTailHygiene(full));
+        expect(effectiveTailHygiene(deferred).u).toBe(effectiveTailHygiene(first).u);
+        expect(effectiveTailHygiene(deferred).t).toBeGreaterThan(effectiveTailHygiene(first).t);
+
+        // A second defer pass replays the unchanged prose messages from the memo.
+        const again = [...appended, textMessage("u5", "thanks ".repeat(20))];
+        const againTags = [...appendedTags, tag(6, "u5:p0", "message")];
+        const replayed = refreshTailHygieneBaseline({
+            messages: again,
+            tags: againTags,
+            protectedTagNumbers: new Set(),
+            cacheBusting: false,
+            previous: deferred,
+        });
+        const replayedFull = refreshTailHygieneBaseline({
+            messages: again,
+            tags: againTags,
+            protectedTagNumbers: new Set(),
+            cacheBusting: true,
+        });
+        expect(replayed.lastPrefixMismatch).toBeUndefined();
+        expect(effectiveTailHygiene(replayed)).toEqual(effectiveTailHygiene(replayedFull));
+        expect(effectiveTailHygiene(replayed).u).toBe(effectiveTailHygiene(first).u);
     });
 });

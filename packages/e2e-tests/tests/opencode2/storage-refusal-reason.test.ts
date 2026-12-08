@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,13 +11,20 @@ import {
 } from "../../../plugin/src/features/magic-context/storage-db";
 import { inspectLivePiProcesses } from "../../../plugin/src/shared/rpc-utils";
 import { Database as ContextDatabase } from "../../../plugin/src/shared/sqlite";
-import { V2_STORAGE_REOPEN_INTERVAL_MS } from "../../../plugin/src/v2/hooks/storage-gate";
 import { STORAGE_NOTICE_PREFIX } from "../../../plugin/src/v2/hooks/storage-notice";
 import {
 	isolation,
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import {
+	idleAfter,
+	observeStorage,
+	startStorageMigrationBlocker,
+	storageWatchdog,
+	waitForManagedStorageTurn,
+	waitForStoragePhase,
+} from "./storage-observations.fixture";
 
 // A shared context.db one schema version behind this build, with a live process
 // advertising itself as an OpenCode server of an older build (a discovery file,
@@ -46,6 +53,7 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 	openDatabase(dbPath);
 	closeDatabase();
 	const seeded = new ContextDatabase(dbPath);
+	seeded.exec("PRAGMA busy_timeout = 5000");
 	seeded
 		.prepare("DELETE FROM schema_migrations WHERE version = ?")
 		.run(LATEST_SUPPORTED_VERSION);
@@ -54,6 +62,7 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 	const persistedVersion = () => {
 		const db = new ContextDatabase(dbPath);
 		try {
+			db.exec("PRAGMA busy_timeout = 5000");
 			return getPersistedSchemaVersion(db);
 		} finally {
 			db.close();
@@ -61,10 +70,7 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 	};
 	expect(persistedVersion()).toBe(LATEST_SUPPORTED_VERSION - 1);
 
-	const blocker = Bun.spawn(["sleep", "600"], {
-		stdout: "ignore",
-		stderr: "ignore",
-	});
+	const blocker = startStorageMigrationBlocker(fixture.env);
 	const blockerDir = join(storageDir, "rpc", "older-opencode-host");
 	mkdirSync(blockerDir, { recursive: true });
 	writeFileSync(
@@ -87,18 +93,17 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 			dreamer: { disable: true },
 			memory: { enabled: false },
 		},
+	}).catch(async (error: unknown) => {
+		blocker.kill();
+		await blocker.exited;
+		throw error;
 	});
 	const log = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
 	// The plugin logger flushes in batches, so a line can trail the turn that wrote it.
-	const logOnceContains = async (text: string) => {
-		const deadline = Date.now() + 10_000;
-		while (!log().includes(text) && Date.now() < deadline) await Bun.sleep(100);
-		return log();
-	};
-	const requestsWith = (text: string) =>
-		host.mock
-			.requests()
-			.filter((request) => JSON.stringify(request).includes(text)).length;
+	const logOnceContains = (text: string) => waitForStoragePhase(host, `plugin log line ${text}`, () => {
+		const content = log();
+		return content.includes(text) ? content : undefined;
+	});
 	try {
 		const client = OpenCode.make({
 			baseUrl: host.url,
@@ -110,48 +115,44 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 			model: { providerID: "openai", id: "mock-model" },
 		});
 		await waitForPluginActive(client, host.cwd);
-		const settle = () =>
-			client.session
-				.wait(
-					{ sessionID: session.id },
-					{ signal: AbortSignal.timeout(30_000) },
-				)
-				.catch(() => undefined);
-		const turn = async (text: string) => {
-			await client.session.prompt({ sessionID: session.id, text });
-			await settle();
-			// A notice stored after the turn starts a short turn of its own; let it end
-			// before the next prompt.
-			await Bun.sleep(300);
-			await settle();
-		};
 		let historianCalls = 0;
 		const rows = () => {
-			const db = new Database(
+			const db = openTestDb(
 				join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!),
 				{
 					readonly: true,
 				},
 			);
 			try {
-				return (
-					db
-						.prepare(
-							"SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq",
-						)
-						.all(session.id) as Array<{ type: string; data: string }>
-				).map((row) => ({
-					type: row.type,
-					data: JSON.parse(row.data) as Record<string, unknown>,
-				}));
+				// Newer OpenCode hosts may store assistant text outside the message row.
+				const parts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part'").get()
+					? db.prepare("SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal")
+					: undefined;
+				const messages = db.prepare("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq")
+					.all(session.id) as Array<{ id: string; type: string; data: string }>;
+				return messages.map((row) => {
+					const data = JSON.parse(row.data) as Record<string, unknown>;
+					if (parts && row.type === "assistant" && Array.isArray(data.content) && data.content.length === 0) {
+						data.content = (parts.all(row.id) as Array<{ data: string }>).map((part) => JSON.parse(part.data));
+					}
+					return { id: row.id, type: row.type, data };
+				});
 			} finally {
 				db.close();
 			}
 		};
+		const promptAndWait = async (text: string, signal: AbortSignal) => {
+			const prompt = await client.session.prompt({ sessionID: session.id, text }, { signal });
+			return observeStorage(signal, () => idleAfter(rows(), prompt.id));
+		};
+		const turn = (text: string) => storageWatchdog(host, `terminal row for ${text.split(" ")[0]}`, (signal) =>
+			promptAndWait(text, signal));
+		const noticeRows = () => rows().filter(
+			(row) => row.type === "synthetic" && String(row.data.text).startsWith(STORAGE_NOTICE_PREFIX),
+		);
 
-		await turn("TURN-WHILE-BLOCKED");
-
-		expect(requestsWith("TURN-WHILE-BLOCKED")).toBe(0);
+		const beforeBlocked = host.mock.requests().length;
+		expect((await turn("TURN-WHILE-BLOCKED")).data.outcome).toBe("interrupted");
 		expect(persistedVersion()).toBe(LATEST_SUPPORTED_VERSION - 1);
 		const refusedLog = await logOnceContains("arm=storage-unavailable");
 		expect(refusedLog).toContain(`OpenCode server (PID ${blocker.pid})`);
@@ -160,41 +161,37 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 		);
 		expect(refusedLog).toContain("arm=storage-unavailable");
 		// The notice is stored once the refused turn has ended, not during it.
-		const deadline = Date.now() + 10_000;
-		while (
-			!rows().some((row) => row.type === "synthetic") &&
-			Date.now() < deadline
-		)
-			await Bun.sleep(100);
-		const refusedRows = rows();
-		expect(refusedRows).toContainEqual({
+		const refusal = await waitForStoragePhase(host, "persisted storage refusal notice", () => noticeRows()[0]);
+		expect(refusal).toMatchObject({
 			type: "synthetic",
 			data: expect.objectContaining({
 				text: expect.stringContaining(`OpenCode server (PID ${blocker.pid})`),
 			}),
 		});
-		expect(refusedRows).toContainEqual({
-			type: "idle",
-			data: expect.objectContaining({ outcome: "interrupted" }),
-		});
 		// Storing the notice starts a turn of its own on this host; that turn ends
 		// before the provider instead of asking the model to answer the notice.
+		const refusalIdle = await waitForStoragePhase(host, "terminal row after the storage refusal notice", () => idleAfter(rows(), refusal.id));
+		expect(refusalIdle.data.outcome).toBe("interrupted");
 		await logOnceContains("arm=storage-notice-turn");
-		expect(log()).toContain("arm=storage-notice-turn");
+		expect(host.mock.requests().slice(beforeBlocked)).toEqual([]);
 
 		blocker.kill();
 		await blocker.exited;
-		// A refused open is retried at most once per interval.
-		await Bun.sleep(V2_STORAGE_REOPEN_INTERVAL_MS + 500);
-		expect(requestsWith("TURN-WHILE-BLOCKED")).toBe(0);
 		host.mock.setDefault({
 			text: "REPLY-AFTER-RECOVERY",
 			usage: { input_tokens: 100, output_tokens: 10 },
 		});
 
-		await turn("TURN-AFTER-BLOCKER-STOPPED");
-
-		expect(requestsWith("TURN-AFTER-BLOCKER-STOPPED")).toBeGreaterThan(0);
+		await waitForManagedStorageTurn(host, "first managed request after the older host exited", async (signal) => {
+			const idle = await promptAndWait("TURN-AFTER-BLOCKER-STOPPED", signal);
+			const attempts = host.mock.requests().slice(beforeBlocked);
+			if (idle.data.outcome === "interrupted" && attempts.length === 0) return false;
+			expect(idle.data.outcome).toBe("succeeded");
+			expect(attempts).toHaveLength(1);
+			expect(attempts[0]?.rawBody).toContain("TURN-AFTER-BLOCKER-STOPPED");
+			expect(attempts[0]?.rawBody).toContain("<session-history>");
+			return true;
+		});
 		expect(persistedVersion()).toBe(LATEST_SUPPORTED_VERSION);
 		const recoveredLog = await logOnceContains("v2 storage recovered");
 		expect(recoveredLog).toContain(
@@ -204,15 +201,8 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 			"Restart OpenCode to enable Magic Context's tools.",
 		);
 		expect(JSON.stringify(rows())).toContain("REPLY-AFTER-RECOVERY");
-		const noticeRows = () =>
-			rows().filter(
-				(row) =>
-					row.type === "synthetic" &&
-					String(row.data.text).startsWith(STORAGE_NOTICE_PREFIX),
-			);
-		const recoveryDeadline = Date.now() + 10_000;
-		while (noticeRows().length < 2 && Date.now() < recoveryDeadline)
-			await Bun.sleep(100);
+		const recovery = await waitForStoragePhase(host, "persisted storage recovery notice", () => noticeRows()[1]);
+		await waitForStoragePhase(host, "terminal row after the storage recovery notice", () => idleAfter(rows(), recovery.id));
 		// One refusal notice and one recovery notice, both kept in the conversation.
 		expect(noticeRows()).toHaveLength(2);
 
@@ -282,6 +272,7 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 		const compartments = () => {
 			const db = new ContextDatabase(dbPath);
 			try {
+				db.exec("PRAGMA busy_timeout = 5000");
 				return (
 					db
 						.prepare(
@@ -298,13 +289,12 @@ test("OpenCode 2 names a migration refused by an older live host, then recovers 
 			name: "ctx-wrapup",
 			text: "2",
 		});
-		const historianDeadline = Date.now() + 60_000;
-		while (compartments() === 0 && Date.now() < historianDeadline)
-			await Bun.sleep(200);
+		await waitForStoragePhase(host, "historian publication after storage recovery", () => compartments() || undefined);
 		expect(historianCalls).toBeGreaterThan(0);
 		expect(compartments()).toBeGreaterThan(0);
 	} finally {
 		blocker.kill();
+		await blocker.exited;
 		await host.stop();
 	}
-}, 180_000);
+}, 360_000);

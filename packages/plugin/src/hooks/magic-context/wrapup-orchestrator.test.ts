@@ -25,6 +25,7 @@ import { executeContextRecompWithResult, registerActiveCompartmentRun } from "./
 import { runValidatedHistorianPass } from "./compartment-runner-historian";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
 import { createLiveSessionState, type LiveSessionState } from "./live-session-state";
+import { pendingMaterializationOrigin } from "./pending-materialization";
 import { setRawMessageProvider } from "./read-session-chunk";
 import { type ManagedWrapupContext, runManagedWrapup } from "./wrapup-orchestrator";
 
@@ -169,6 +170,34 @@ describe("runManagedWrapup", () => {
             closeQuietly(db);
         }
     });
+    it.each([
+        { label: "configured", cap: 65_536, expected: 65_536 },
+        { label: "unset", cap: undefined, expected: undefined },
+    ])("passes the $label historian output cap to wrapup runs", async ({ cap, expected }) => {
+        const db = createDb();
+        const sessionId = `ses-wrapup-output-cap-${String(expected ?? "unset")}`;
+        try {
+            const ctx = baseCtx(db);
+            ctx.historianMaxOutputTokens = cap;
+            const seenCaps: Array<number | undefined> = [];
+            ctx.runCompartmentAgentForWrapup = mock(async (deps) => {
+                seenCaps.push(deps.historianMaxOutputTokens);
+                const start = getLastCompartmentEndMessage(db, sessionId) + 1;
+                appendRange(db, sessionId, start, deps.boundarySnapshot.eligibleEndOrdinal - 1);
+                deps.onCompartmentStatePublished?.(sessionId);
+            });
+
+            const result = await withProvider(sessionId, 6, () =>
+                runManagedWrapup(ctx, sessionId, { messagesToKeep: 2 }),
+            );
+
+            expect(result).toContain("Wrapped up 4 messages into 1 compartment");
+            expect(seenCaps).toEqual([expected]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     it("promotes facts from every non-final wrapup window and skips only the final window", async () => {
         const db = createDb();
         try {
@@ -200,8 +229,14 @@ describe("runManagedWrapup", () => {
 
             expect(result).toContain("Wrapped up 9 messages into 3 compartments");
             expect(result).toContain(
-                "If you want it applied on the very next message, run /ctx-flush first.",
+                "The compacted history applies on your next message, or on the next rebuild if the host restarts first.",
             );
+            expect(
+                pendingMaterializationOrigin(
+                    ctx.liveSessionState.pendingMaterializationSessions,
+                    sessionId,
+                ),
+            ).toBe("user_wrapup");
             expect(forceKeepFlags).toEqual([false, false, true]);
             const promoted = getMemoriesByProject(db, project).map((memory) => memory.content);
             expect(promoted).toHaveLength(2);
@@ -234,6 +269,7 @@ describe("runManagedWrapup", () => {
 
             expect(result).toBe("Nothing to wrap up — only 3 messages above the last compartment.");
             expect(runner).not.toHaveBeenCalled();
+            expect(ctx.liveSessionState.pendingMaterializationSessions.has(sessionId)).toBe(false);
             expect(getWrapupInProgressState(db, sessionId)).toBeNull();
         } finally {
             closeQuietly(db);
@@ -378,6 +414,44 @@ describe("runManagedWrapup", () => {
         }
     });
 
+    it("succeeds with zero new compartments when an already-running historian covers the target", async () => {
+        const db = createDb();
+        const schedule = globalThis.setTimeout;
+        const waitSchedule = spyOn(globalThis, "setTimeout");
+        try {
+            const sessionId = "ses-wrapup-finished-by-active-historian";
+            const active = Promise.withResolvers<void>();
+            registerActiveCompartmentRun(sessionId, active.promise, "other");
+            const ctx = baseCtx(db);
+            const waiting = Promise.withResolvers<void>();
+            ctx.wrapupLeaseWaitTimeoutMs = 600_000;
+            waitSchedule.mockImplementation(((...args: Parameters<typeof setTimeout>) => {
+                if (args[1] === ctx.wrapupLeaseWaitTimeoutMs) waiting.resolve();
+                return schedule(...args);
+            }) as typeof setTimeout);
+            const runner = mock(async () => {});
+            ctx.runCompartmentAgentForWrapup = runner;
+            const result = await withProvider(sessionId, 8, async () => {
+                const run = runManagedWrapup(ctx, sessionId, { messagesToKeep: 2 });
+                try {
+                    await waiting.promise;
+                    expect(getWrapupInProgressState(db, sessionId)).not.toBeNull();
+                    appendRange(db, sessionId, 1, 6);
+                } finally {
+                    active.resolve();
+                }
+                return run;
+            });
+            expect(runner).not.toHaveBeenCalled();
+            expect(getLastCompartmentEndMessage(db, sessionId)).toBe(6);
+            expect(result).toBe("Wrapped up 0 messages into 0 compartments.");
+            expect(ctx.liveSessionState.pendingMaterializationSessions.has(sessionId)).toBe(false);
+        } finally {
+            waitSchedule.mockRestore();
+            closeQuietly(db);
+        }
+    });
+
     it("reports a mid-loop historian failure while preserving published chunks", async () => {
         const db = createDb();
         try {
@@ -458,14 +532,14 @@ describe("runManagedWrapup", () => {
         }
     });
 
-    it("suppresses the flush hint when a natural bust is already pending", async () => {
+    it("keeps published chunks deferred when a later chunk fails", async () => {
         const db = createDb();
         try {
-            const sessionId = "ses-wrapup-flush-hint";
+            const sessionId = "ses-wrapup-partial-no-rebuild";
             const ctx = baseCtx(db);
-            ctx.hasPendingNaturalBust = () => true;
             ctx.runCompartmentAgentForWrapup = mock(async (deps) => {
-                appendRange(db, sessionId, 1, deps.boundarySnapshot.eligibleEndOrdinal - 1);
+                if (getLastCompartmentEndMessage(db, sessionId) > 0) return;
+                appendRange(db, sessionId, 1, 1);
                 deps.onCompartmentStatePublished?.(sessionId);
             });
 
@@ -473,8 +547,10 @@ describe("runManagedWrapup", () => {
                 runManagedWrapup(ctx, sessionId, { messagesToKeep: 2 }),
             );
 
-            expect(result).toContain("materializes on your next message");
-            expect(result).not.toContain("ctx-flush");
+            expect(result).toContain("Magic Wrapup — Partial");
+            expect(getLastCompartmentEndMessage(db, sessionId)).toBe(1);
+            expect(ctx.liveSessionState.pendingMaterializationSessions.has(sessionId)).toBe(false);
+            expect(ctx.liveSessionState.deferredHistoryRefreshSessions.has(sessionId)).toBe(true);
         } finally {
             closeQuietly(db);
         }

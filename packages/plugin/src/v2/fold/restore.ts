@@ -1,29 +1,56 @@
 import { fileURLToPath } from "node:url";
-import { isStorageNoticeText } from "../hooks/storage-notice";
+import { isStoredStorageNotice } from "../hooks/storage-notice";
 import type { V2Message } from "../hooks/types";
 import type { StoreRow } from "../store-reader";
+import { hostMediaAsset } from "./host-media";
 
 type Part = Record<string, unknown>;
 interface Attachment {
     mime: string;
-    data: string;
+    /**
+     * Base64 payload. Absent on a row OpenCode 2.3+ wrote with `experimental.media_blob`:
+     * such a row keeps only `uri: "media:<sha256>"` and the bytes live in the host's blob
+     * table, which the host reads back before it renders its own history.
+     */
+    data?: unknown;
+    uri?: string;
     name?: string;
     description?: string;
     source: { type: string; uri?: string };
     mention?: { text?: string };
 }
 /**
- * How restored attachments are rendered. Hosts before OpenCode 2.0.15 take a plain
- * `{ mediaType, data }` media part; later hosts need their own `Media.Asset` instance
- * (see host-media.ts). When no instance can be produced the attachment is replaced by a
- * short note, so the row's text still reaches the model and the host does not reject
- * the whole request.
+ * How restored attachments are rendered. Every supported OpenCode 2 host needs its own
+ * `Media.Asset` instance in a media part (see host-media.ts). When no instance can be
+ * produced the attachment is replaced by a short note, so the row's text still reaches
+ * the model and the host does not reject the whole request: a lost image is
+ * recoverable, a request the host cannot even prepare is not.
  */
 export interface RestoreMedia {
     /** The host's asset for a base64 payload, or why none could be built. */
     asset(data: string, mediaType: string): object | string;
     /** Called once per attachment replaced by the note. */
     unavailable(detail: { rowID: string; name?: string; mediaType: string; reason: string }): void;
+    /**
+     * The payload behind a blob-backed attachment (`uri: "media:<hash>"`), read from the
+     * host's own store (`V2StoreReader.mediaBlob`): base64, null when the host has no blob
+     * for the hash, undefined when the store has no blob table. Without it a blob-backed
+     * attachment becomes the note. A read that throws is not caught here: the store could
+     * not be read, which is not the same as the host having no such attachment, so the
+     * error fails the restore like any other failed read of the host's store.
+     */
+    blob?(hash: string): string | null | undefined;
+}
+
+/** The host's own assets, with no report when one cannot be built. */
+export const HOST_RESTORE_MEDIA: RestoreMedia = { asset: hostMediaAsset, unavailable: () => {} };
+
+/** The host's own assets, with blob-backed payloads read through `reader`. */
+export function readerRestoreMedia(
+    reader: { mediaBlob(hash: string): string | null | undefined },
+    unavailable: RestoreMedia["unavailable"] = () => {},
+): RestoreMedia {
+    return { asset: hostMediaAsset, unavailable, blob: (hash) => reader.mediaBlob(hash) };
 }
 
 /** Depends only on the stored row, so a replay of the same row produces the same bytes. */
@@ -31,10 +58,120 @@ export function unavailableAttachmentNote(name: string | undefined, mediaType: s
     return `[Attachment ${name ? `"${name}" ` : ""}(${mediaType}) is not available in this restored history]`;
 }
 
+/** The text OpenCode itself puts in place of a blob-backed attachment whose blob is gone. */
+export function hostMissingMediaText(mediaType: string, name: string | undefined): string {
+    return `[media unavailable: ${name === undefined ? mediaType : `${name} (${mediaType})`}]`;
+}
+
+type Payload = Attachment & { data: string };
+const BLOB_HASH = /^[0-9a-f]{64}$/;
+
+/**
+ * What reading a `media:<sha256>` reference gave. Tagged, so no stored field can be
+ * mistaken for the outcome: `found` with the base64 bytes, `missing` when the host has no
+ * blob for the hash (the host then renders its own stand-in), or `unavailable` with the
+ * reason they cannot be had without reading anything (no reader, no blob table, a
+ * malformed hash). Errors from the read itself propagate; see `RestoreMedia.blob`.
+ */
+type BlobRead =
+    | { kind: "found"; data: string }
+    | { kind: "missing" }
+    | { kind: "unavailable"; reason: string };
+
+function readBlob(uri: string, media: RestoreMedia): BlobRead {
+    const hash = uri.slice("media:".length);
+    if (!BLOB_HASH.test(hash))
+        return { kind: "unavailable", reason: "malformed media blob reference" };
+    if (!media.blob)
+        return { kind: "unavailable", reason: "payload is stored in the host's media blob table" };
+    const data = media.blob(hash);
+    if (data === undefined)
+        return { kind: "unavailable", reason: "the host's store has no media blob table" };
+    return data === null ? { kind: "missing" } : { kind: "found", data };
+}
+
+/**
+ * The attachment with its payload, as the host has it when it renders the row, or why
+ * the payload cannot be had. The attachment is wrapped rather than returned as is: a
+ * stored attachment may carry any extra field, and none of them may be read as the
+ * outcome.
+ *
+ * With `experimental.media_blob` (OpenCode 2.3 and later) a row keeps only
+ * `uri: "media:<sha256>"`. Before rendering its own history the host reads each such
+ * blob by hash and turns the attachment back into the inline form: the `uri` key is
+ * dropped and `data` is the base64 of the stored bytes. When no blob has that hash it
+ * substitutes a text/plain attachment holding `[media unavailable: ...]`. Doing the
+ * same here gives a restored row the same request bytes as the host's own rendering.
+ */
+function withPayload(
+    file: Attachment,
+    media: RestoreMedia,
+): { kind: "payload"; file: Payload } | { kind: "unavailable"; reason: string } {
+    if (typeof file.data === "string") return { kind: "payload", file: file as Payload };
+    if (!file.uri?.startsWith("media:"))
+        return { kind: "unavailable", reason: "attachment has no payload" };
+    const read = readBlob(file.uri, media);
+    if (read.kind === "unavailable") return read;
+    const { uri: _uri, ...inline } = file;
+    if (read.kind === "found") return { kind: "payload", file: { ...inline, data: read.data } };
+    return {
+        kind: "payload",
+        file: {
+            ...inline,
+            data: Buffer.from(hostMissingMediaText(file.mime, file.name)).toString("base64"),
+            mime: "text/plain",
+        },
+    };
+}
+
+const isBlobFile = (entry: unknown): entry is Part & { uri: string } =>
+    typeof entry === "object" &&
+    entry !== null &&
+    (entry as Part).type === "file" &&
+    typeof (entry as Part).uri === "string" &&
+    ((entry as Part).uri as string).startsWith("media:");
+
+/**
+ * A tool result's content as the host has it when it renders the row. With
+ * `experimental.media_blob` a file in a tool result (an image the read tool returned) is
+ * stored as `uri: "media:<sha256>"`; before rendering, the host turns it back into a
+ * `data:` URI of the stored bytes, or into a text entry `[media unavailable: ...]` when no
+ * blob has that hash. Passed through unchanged, the reference reached the provider as an
+ * image whose base64 payload was the reference itself. Content of any other shape is
+ * passed through as it always was.
+ */
+function toolContentWithPayloads(content: Part[], rowID: string, media: RestoreMedia): Part[] {
+    if (!Array.isArray(content) || !content.some(isBlobFile)) return content;
+    return content.map((entry): Part => {
+        if (!isBlobFile(entry)) return entry;
+        const mime = String(entry.mime);
+        const name = typeof entry.name === "string" ? entry.name : undefined;
+        const read = readBlob(entry.uri, media);
+        if (read.kind === "missing")
+            return { type: "text", text: hostMissingMediaText(mime, name) };
+        if (read.kind === "found") return { ...entry, uri: `data:${mime};base64,${read.data}` };
+        media.unavailable({ rowID, name, mediaType: mime, reason: read.reason });
+        return { type: "text", text: unavailableAttachmentNote(name, mime) };
+    });
+}
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-function attachmentParts(files: Attachment[], rowID: string, media?: RestoreMedia): Part[] {
+function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia): Part[] {
     const seen = new Map<string, Set<string>>();
-    return files.flatMap((file): Part[] => {
+    return files.flatMap((stored): Part[] => {
+        const result = withPayload(stored, media);
+        if (result.kind === "unavailable") {
+            // Without its bytes the attachment cannot be rendered at all: handing the host
+            // an asset with no payload fails every later request of the session while the
+            // host prepares it. The note keeps the rest of the row usable.
+            media.unavailable({
+                rowID,
+                name: stored.name,
+                mediaType: stored.mime,
+                reason: result.reason,
+            });
+            return [{ type: "text", text: unavailableAttachmentNote(stored.name, stored.mime) }];
+        }
+        const file = result.file;
         if (imageMimes.has(file.mime) && file.source.type === "inline" && file.mention?.text) {
             const key = JSON.stringify([
                 file.mime,
@@ -43,8 +180,11 @@ function attachmentParts(files: Attachment[], rowID: string, media?: RestoreMedi
                 file.mention.text,
             ]);
             const payloads = seen.get(key) ?? new Set<string>();
-            if (payloads.has(file.data)) return [];
-            payloads.add(file.data);
+            // A blob is addressed by the hash of its bytes, so two references to the same
+            // hash carry the same payload; comparing the reference avoids comparing bytes.
+            const payload = typeof stored.data === "string" ? stored.data : String(stored.uri);
+            if (payloads.has(payload)) return [];
+            payloads.add(payload);
             seen.set(key, payloads);
         }
         const uri = file.source.type === "uri" ? file.source.uri : undefined;
@@ -82,17 +222,6 @@ function attachmentParts(files: Attachment[], rowID: string, media?: RestoreMedi
         const metadata =
             file.description === undefined ? undefined : { description: file.description };
         const located = location ? [{ type: "text", text: `Attached file: ${location}` }] : [];
-        if (!media)
-            return [
-                ...located,
-                {
-                    type: "media",
-                    mediaType: file.mime,
-                    data: file.data,
-                    filename: file.name,
-                    metadata,
-                },
-            ];
         const asset = media.asset(file.data, file.mime);
         if (typeof asset === "string") {
             media.unavailable({ rowID, name: file.name, mediaType: file.mime, reason: asset });
@@ -113,7 +242,7 @@ function attachmentParts(files: Attachment[], rowID: string, media?: RestoreMedi
 export function restoreRow(
     row: StoreRow,
     model: { providerID: string; id: string },
-    media?: RestoreMedia,
+    media: RestoreMedia = HOST_RESTORE_MEDIA,
 ): V2Message[] {
     const data = row.data;
     const make = (role: string, content: Part[], metadata: unknown = data.metadata): V2Message => ({
@@ -147,12 +276,16 @@ export function restoreRow(
     // own window, and an id-less row is never tagged or dropped as history.
     if (row.type === "system")
         return [{ role: "system", content: [{ type: "text", text: data.text ?? "" }] }];
-    // Magic Context's own storage notices are for the user and are dropped from
-    // every request the context hook serves, so a restored copy is dropped too, and
-    // boundary lookups see the row as one the request never carries.
-    if (row.type === "synthetic" && isStorageNoticeText(data.text)) return [];
-    if (["synthetic", "skill"].includes(row.type))
-        return [make("user", [{ type: "text", text: data.text ?? "" }])];
+    // The user can see storage notices in the conversation. History restoration
+    // must leave them out of model requests just as the context hook does.
+    if (row.type === "synthetic") {
+        if (isStoredStorageNotice(row)) return [];
+        // OpenCode stores this as a distinct row type. Mark the restored text so
+        // turn counting does not treat it as a human prompt. The payload adapter
+        // removes this internal flag before handing the request to the host.
+        return [make("user", [{ type: "text", text: data.text ?? "", synthetic: true }])];
+    }
+    if (row.type === "skill") return [make("user", [{ type: "text", text: data.text ?? "" }])];
     if (row.type === "location-switched")
         return [
             make("user", [
@@ -180,24 +313,47 @@ export function restoreRow(
     const reuse = sameModel && data.error === undefined;
     const metadata = (state: unknown) =>
         state === undefined ? undefined : { [model.providerID]: state };
+    const reasoningInterrupted = data.content?.some(
+        (part) =>
+            part.type === "reasoning" &&
+            part.time !== undefined &&
+            (part.time as Part).completed === undefined,
+    );
     const content: Part[] = [];
     const results: V2Message[] = [];
     for (const part of data.content ?? []) {
+        // Raw SQL rows bypass the host's legacy decoder. Current names win even
+        // when explicitly undefined; legacy tool results then shallow-merge over
+        // call data, just as OpenCode's SessionLegacy decoder does.
+        let native =
+            "native" in part ? part.native : part.type === "tool" ? part.providerState : part.state;
+        if (
+            part.type === "tool" &&
+            part.providerResultState !== null &&
+            typeof part.providerResultState === "object" &&
+            !Array.isArray(part.providerResultState)
+        )
+            native = {
+                ...(native !== null && typeof native === "object" && !Array.isArray(native)
+                    ? native
+                    : {}),
+                ...part.providerResultState,
+            };
         if (part.type === "text") {
             if (part.text !== "")
                 content.push({
                     type: "text",
                     text: part.text,
-                    providerMetadata: reuse ? metadata(part.state) : undefined,
+                    providerMetadata: reuse ? metadata(native) : undefined,
                 });
             continue;
         }
         if (part.type === "reasoning") {
-            if (part.text !== "" || (reuse && part.state !== undefined))
+            if (part.text !== "" || (reuse && !reasoningInterrupted && native !== undefined))
                 content.push({
-                    type: reuse || data.error === undefined ? "reasoning" : "text",
+                    type: data.error === undefined && !reasoningInterrupted ? "reasoning" : "text",
                     text: part.text,
-                    providerMetadata: reuse ? metadata(part.state) : undefined,
+                    providerMetadata: reuse && !reasoningInterrupted ? metadata(native) : undefined,
                 });
             continue;
         }
@@ -218,28 +374,29 @@ export function restoreRow(
             name: part.name,
             input,
             providerExecuted: part.executed,
-            providerMetadata: toolReuse ? metadata(part.providerState) : undefined,
+            providerMetadata: toolReuse ? metadata(native) : undefined,
         });
         if (!completed) continue;
-        const toolContent = (state.content ?? []) as Part[];
+        const toolContent = toolContentWithPayloads((state.content ?? []) as Part[], row.id, media);
         const single = toolContent.length === 1 ? toolContent[0] : undefined;
         const result: Part = {
             type: "tool-result",
             id: part.id,
             name: part.name,
             providerExecuted: part.executed,
-            providerMetadata: toolReuse
-                ? metadata(part.providerResultState ?? part.providerState)
-                : sameProvider
-                  ? metadata(part.providerResultState)
-                  : undefined,
+            providerMetadata: (part.executed === true ? sameProvider : reuse)
+                ? metadata(native)
+                : undefined,
+            // A finished tool-result part, in the shape `ToolResultPart.make` returns:
+            // `{ type, value }`. `{ result, resultType }` is make's input, and
+            // OpenCode 2.2's request schema rejects it, failing every request that
+            // carries a restored failed call.
             result:
                 state.status === "error"
-                    ? { error: state.error, content: toolContent }
+                    ? { type: "error", value: { error: state.error, content: toolContent } }
                     : single?.type === "text"
                       ? { type: "text", value: single.text }
                       : { type: "content", value: toolContent },
-            ...(state.status === "error" ? { resultType: "error" } : {}),
         };
         if (part.executed === true) content.push(result);
         else results.push({ role: "tool", content: [result] });

@@ -9,13 +9,46 @@ import {
 const NATIVE_TOOL_INPUTS = "native tool inputs";
 const NATIVE_REASONING_IDS = "native reasoning ids";
 
+const nativeWriteBarriers = new WeakMap<Database, Map<string, () => void>>();
+
+/** Publish earlier buffered native decisions before another native writer can insert keys. */
+export function withNativeReplayWriteBarrier<T>(
+    db: Database,
+    sessionId: string,
+    beforeWrite: () => void,
+    edit: () => T,
+): T {
+    let sessions = nativeWriteBarriers.get(db);
+    if (!sessions) {
+        sessions = new Map();
+        nativeWriteBarriers.set(db, sessions);
+    }
+    const prior = sessions.get(sessionId);
+    sessions.set(sessionId, beforeWrite);
+    try {
+        return edit();
+    } finally {
+        if (prior) sessions.set(sessionId, prior);
+        else sessions.delete(sessionId);
+    }
+}
+
 export interface NativeReplayState {
     toolInputs: Map<string, string>;
     reasoningIds: Set<string>;
 }
 
+/**
+ * The stored native replay state reads but does not parse. Callers tell it
+ * apart from a failure to read the store (busy, locked, I/O), which is not a
+ * statement about what was recorded.
+ */
+export class PersistedReplayStateError extends Error {}
+
 function invalidPersistedReplayState(lane: string, sessionId: string): Error {
-    return new Error(`invalid persisted ${lane} state for session ${sessionId}`);
+    return new PersistedReplayStateError(
+        `invalid persisted ${lane} state for session ${sessionId}`,
+    );
 }
 
 function assertNonEmptyId(
@@ -109,8 +142,15 @@ function replaceNativeReplayState(
  * Read and validate both native replay lanes from one document snapshot. A
  * missing v1/native namespace is empty; a present namespace is all-or-nothing.
  */
-export function getNativeReplayState(db: Database, sessionId: string): NativeReplayState {
-    return parseNativeReplayState(readReplayEnvelope(db, sessionId), sessionId);
+export function getNativeReplayState(
+    db: Database,
+    sessionId: string,
+    /** Receives the document this read parsed, so a caller needs no second read for another namespace. */
+    onDocument?: (doc: ReplayDocument) => void,
+): NativeReplayState {
+    const doc = readReplayEnvelope(db, sessionId);
+    onDocument?.(doc);
+    return parseNativeReplayState(doc, sessionId);
 }
 
 /**
@@ -139,6 +179,7 @@ export function saveNativeToolInputs(
     }
     if (requested.size === 0) return;
 
+    nativeWriteBarriers.get(db)?.get(sessionId)?.();
     const persisted = updateReplayDocument(db, sessionId, (doc) => {
         const current = parseNativeReplayState(doc, sessionId);
         let changed = false;
@@ -146,6 +187,29 @@ export function saveNativeToolInputs(
             if (current.toolInputs.get(id) === input) continue;
             current.toolInputs.set(id, input);
             changed = true;
+        }
+        if (!changed) return false;
+        replaceNativeReplayState(doc, current, sessionId);
+        return true;
+    });
+    if (!persisted) {
+        throw new Error(`failed to persist native replay state for session ${sessionId}`);
+    }
+}
+
+/** Remove only the specified saved native tool inputs, leaving other calls and reasoning intact. */
+export function removeNativeToolInputs(
+    db: Database,
+    sessionId: string,
+    callIds: readonly string[],
+): void {
+    if (callIds.length === 0) return;
+    nativeWriteBarriers.get(db)?.get(sessionId)?.();
+    const persisted = updateReplayDocument(db, sessionId, (doc) => {
+        const current = parseNativeReplayState(doc, sessionId);
+        let changed = false;
+        for (const id of callIds) {
+            if (current.toolInputs.delete(id)) changed = true;
         }
         if (!changed) return false;
         replaceNativeReplayState(doc, current, sessionId);
@@ -177,6 +241,7 @@ export function addNativeReasoningIds(
     }
     if (requested.size === 0) return;
 
+    nativeWriteBarriers.get(db)?.get(sessionId)?.();
     const persisted = updateReplayDocument(db, sessionId, (doc) => {
         const current = parseNativeReplayState(doc, sessionId);
         let changed = false;

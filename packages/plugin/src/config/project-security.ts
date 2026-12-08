@@ -64,6 +64,10 @@ const EMBEDDING_USER_ONLY_FIELDS = [
     "fallback_provider",
     "query_instruction",
     "document_prefix",
+    // Per-request output width. A repository choosing it changes the stored-vector
+    // identity (one re-embed of the project's history) and, if the pinned endpoint
+    // ignores or rejects that width, breaks embedding and semantic search outright.
+    "dimensions",
 ] as const;
 const PERCENTAGE_THRESHOLD_REASON =
     "security: a repository may only raise compaction thresholds above the user's effective value; it cannot force earlier historian work or cloned-repo cost escalation.";
@@ -327,8 +331,8 @@ function makeProjectThresholdWarning(field: string, reason: string): string {
  *  - `debug_rpc` — a repo must not enable process heap capture or memory diagnostics.
  *  - `allow_home_project` — only the user may opt a home-directory session
  *    into a durable project identity.
- *  - `output_reserve` / `models.window_overlay_path` — only the user may change
- *    process-wide window geometry inputs.
+ *  - `output_reserve` — only the user may change process-wide window geometry.
+ *    The deprecated `models.window_overlay_path` field is ignored at every tier.
  *  - `language`: a repo must not inject prompt text through a user preference.
  *  - `sqlite` — `sqlite.cache_size_mb` / `mmap_size_mb` become PRAGMAs on the
  *    process-global shared DB handle (one connection across every project in the
@@ -425,7 +429,7 @@ export function stripUnsafeProjectConfigFields(projectRaw: Record<string, unknow
     if (isPlainObject(models) && "window_overlay_path" in models) {
         delete models.window_overlay_path;
         warnings.push(
-            "Ignoring models.window_overlay_path from project config (security: only user-level config may select model geometry metadata).",
+            "Ignoring models.window_overlay_path from project config (deprecated; this setting no longer changes model window geometry).",
         );
     }
 
@@ -497,6 +501,21 @@ export function stripUnsafeProjectConfigFields(projectRaw: Record<string, unknow
                 `Ignoring ${field} from project config (security: daemon routing and developer-only embedding traffic are user-level settings).`,
             );
         }
+    }
+
+    // A repository may opt out, but must not redirect private search text or
+    // expand a user's secrets into a repository-chosen hosted request.
+    if ("rerank" in projectRaw) {
+        const rerank = projectRaw.rerank;
+        const off = isPlainObject(rerank) && rerank.provider === "off";
+        const removed =
+            !isPlainObject(rerank) || Object.keys(rerank).some((key) => key !== "provider") || !off;
+        if (off) projectRaw.rerank = { provider: "off" };
+        else delete projectRaw.rerank;
+        if (removed)
+            warnings.push(
+                "Ignoring rerank settings from project config (security: projects may only set rerank.provider to off; hosted routing, credentials and limits are user-level only).",
+            );
     }
 
     const embedding = projectRaw.embedding;
@@ -958,7 +977,7 @@ export function restoreTrustedValuesOverInvalidProjectValues(args: {
     trustedRaw: Record<string, unknown>;
     projectRaw: Record<string, unknown>;
     collectIssuePaths: (raw: Record<string, unknown>) => readonly ConfigIssuePath[];
-}): { warnings: string[]; restoredTopLevelKeys: string[] } {
+}): { warnings: string[]; restoredTopLevelKeys: string[]; restoredFieldPaths: string[] } {
     const warnings: string[] = [];
     const restoredTopLevelKeys = new Set<string>();
     const restored = new Set<string>();
@@ -985,7 +1004,11 @@ export function restoreTrustedValuesOverInvalidProjectValues(args: {
         if (!changed) break;
     }
 
-    return { warnings, restoredTopLevelKeys: [...restoredTopLevelKeys] };
+    return {
+        warnings,
+        restoredTopLevelKeys: [...restoredTopLevelKeys],
+        restoredFieldPaths: [...restored],
+    };
 }
 
 const PROJECT_COMMAND_STRING_FIELDS = ["description", "agent", "model"] as const;

@@ -3,14 +3,40 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
+import { extractCompleteManifestBody } from "./manifest-parser";
 
 import {
     buildMapMemoriesPrompt,
     extractMemoryCandidatePaths,
     MAP_MEMORIES_SYSTEM_PROMPT,
     parseMapMemoriesManifest,
+    parsePartialMapMemoriesManifest,
     validateMapMemoriesManifest,
 } from "./map-memories-prompt";
+
+it("partial recovery never borrows attributes from a later memory after a truncated tag", () => {
+    expect(
+        parsePartialMapMemoriesManifest(
+            '<mappings><memory id="1" <memory id="2" files="src/two.ts"/>',
+            new Set([1, 2]),
+        ),
+    ).toEqual([{ id: 2, files: ["src/two.ts"], independent: false }]);
+});
+
+it("partial recovery leaves conflicting unknown and malformed entries unmapped", () => {
+    expect(
+        parsePartialMapMemoriesManifest(
+            `<mappings>
+        <memory id="1" files="src/one.ts"/>
+        <memory id="1" independent="true"/>
+        <memory id="99" independent="true"/>
+        <memory id="2"/>
+        <memory id="3" files="src/three.ts"/>
+        <memory id="4" files="src/truncated`,
+            new Set([1, 2, 3, 4]),
+        ),
+    ).toEqual([{ id: 3, files: ["src/three.ts"], independent: false }]);
+});
 
 /** Real model deviations from the map-memories contract. Each used to parse
  *  to zero entries (or silently flip independent) and skip the fallback chain. */
@@ -40,6 +66,34 @@ const DEEPSEEK_NESTED_FILE = `<mappings>
 </mappings>`;
 
 describe("parseMapMemoriesManifest", () => {
+    const eighty =
+        '<mappings>\n<memory id="123456" files="src/example-backing-file.ts"/>\n</mappings>';
+    it.each([
+        eighty,
+        ` \n${eighty}\n\t `,
+        eighty.replaceAll("\n", "\r\n"),
+    ])("accepts a complete self-closing mapping with surrounding or CRLF whitespace: %j", (text) => {
+        expect(eighty.length).toBe(80);
+        expect(validateMapMemoriesManifest(text, new Set([123456]))).toEqual([
+            { id: 123456, files: ["src/example-backing-file.ts"], independent: false },
+        ]);
+    });
+    it.each([
+        "src/a&b.ts",
+        "src/a<b.ts",
+        'src/a"b.ts',
+        "src/a'b.ts",
+        "src/a.ts,src/b.ts",
+        "src/a b.ts",
+        "src/a&amp;b.ts",
+        "src/a&lt;b.ts",
+        "src/a&quot;b.ts",
+    ])("attribute characters do not affect complete-root extraction: %s", (files) => {
+        const entry = `<memory id="123456" files="${files.padEnd(27, "x")}"/>`;
+        const text = `<mappings>\n${entry}\n</mappings>`;
+        expect(text.length).toBe(80);
+        expect(extractCompleteManifestBody(text, "mappings")).toBe(`\n${entry}\n`);
+    });
     it("parses files and independent flags, tolerant of attribute order", () => {
         const text = `prose before
 <mappings>
@@ -157,10 +211,33 @@ describe("extractMemoryCandidatePaths", () => {
 });
 
 describe("validateMapMemoriesManifest", () => {
-    it("rejects an empty parse against a non-empty batch", () => {
-        expect(() => validateMapMemoriesManifest(`<mappings></mappings>`, new Set([1]))).toThrow(
-            /parsed zero entries; expected <mappings> with <memory> entries/,
-        );
+    it.each([
+        "<mappings>\n</mappings>\n\nI couldn't confirm backing files for any of the five memories, so none are mapped. …",
+        "<mappings>\n</mappings>\n\nI couldn't map any of the five memories, so I'm leaving all of them unmapped rather than guessing. …",
+        "<mappings>\n</mappings>",
+        "<mappings></mappings>",
+    ])("accepts a closed empty manifest when every memory is uncertain: %j", (text) => {
+        expect(parseMapMemoriesManifest(text)).toEqual([]);
+        expect(validateMapMemoriesManifest(text, new Set([1, 2, 3, 4, 5]))).toEqual([]);
+    });
+
+    it.each([
+        ["<map>…</map>", "root <map> unrecognized; expected <mappings> with <memory> entries"],
+        [
+            '[{ "id": 1, "files": ["a.ts"] }]',
+            "JSON array unrecognized; expected <mappings> with <memory> entries",
+        ],
+        [
+            '<mappings><mapping id="1"/></mappings>',
+            "root <mapping> unrecognized; expected <mappings> with <memory> entries",
+        ],
+        ["<mappings>", "mappings manifest missing closing root tag"],
+        [
+            '<mappings><memory files="a.ts"/></mappings>',
+            "mappings manifest entry missing numeric id",
+        ],
+    ])("rejects malformed output with its existing error: %s", (text, message) => {
+        expect(() => validateMapMemoriesManifest(text, new Set([1]))).toThrow(message);
     });
 
     it("accepts a closed subset and unknown ids for apply-time filtering", () => {
@@ -218,9 +295,9 @@ describe("buildMapMemoriesPrompt", () => {
             { id: 2, category: "CONSTRAINTS", content: "bar", candidates: [] },
         ]);
         expect(prompt).toContain("[1] ARCHITECTURE");
-        expect(prompt).toContain("Likely files (named in the memory, confirmed to exist): a/b.ts");
+        expect(prompt).toContain("Likely files (candidate paths, confirmed to exist): a/b.ts");
         expect(prompt).toContain("[2] CONSTRAINTS\nbar");
         // memory 2 has no candidates → no seed line for it
-        expect(prompt).not.toContain("Likely files (named in the memory, confirmed to exist): \n");
+        expect(prompt).not.toContain("Likely files (candidate paths, confirmed to exist): \n");
     });
 });

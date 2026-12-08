@@ -1,10 +1,10 @@
 import { sessionLog } from "../../shared/logger";
-import { Database } from "../../shared/sqlite";
+import { Database, isTransientSqliteError } from "../../shared/sqlite";
 import { configureContextDatabasePragmas } from "../../shared/sqlite-context-pragmas";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { getDatabasePath } from "./storage-db";
 
-export type TransformDecisionHarness = "opencode" | "pi";
+export type TransformDecisionHarness = "opencode" | "opencode2" | "pi";
 export type TransformSchedulerDecision =
     | "execute"
     | "defer"
@@ -28,6 +28,16 @@ export type CanonicalMaterializeReason =
     | "project_memory_epoch"
     | "ttl_idle"
     | "explicit_flush"
+    | "user_flush"
+    | "user_wrapup"
+    | "fit_retry"
+    | "pending_materialization"
+    | "variant_change"
+    | "recomp"
+    | "boundary_repair"
+    | "host_history_change"
+    | "thinking_hold"
+    | "mutation_drift"
     | "max_mutation_id"
     | "first_render"
     | "pressure_refold"
@@ -41,7 +51,10 @@ export type CanonicalMaterializeReason =
     | "coverage_fold"
     | "profile_transition"
     | "host_compaction"
-    | "tag_identity_repair";
+    | "tag_identity_repair"
+    // The provider rejected the latest assistant turn's thinking and the pass
+    // removed that thinking: bytes change from that turn on, nothing before it.
+    | "latest_turn_thinking_removed";
 
 export interface PendingTransformDecision {
     tsMs: number;
@@ -90,6 +103,8 @@ export interface PendingTransformDecision {
     droppedCount: number;
     inputTokens: number;
     bustedThisPass: boolean;
+    /** Why the host stopped serving its frozen last-known-good replay, persisted in materialize_reason without a schema change. */
+    lkgFrozenReleaseReason?: string;
 }
 
 interface TransformDecisionRow extends PendingTransformDecision {
@@ -111,6 +126,16 @@ const canonicalReasons = new Set<string>([
     "project_memory_epoch",
     "ttl_idle",
     "explicit_flush",
+    "user_flush",
+    "user_wrapup",
+    "fit_retry",
+    "pending_materialization",
+    "variant_change",
+    "recomp",
+    "boundary_repair",
+    "host_history_change",
+    "thinking_hold",
+    "mutation_drift",
     "max_mutation_id",
     "first_render",
     "pressure_refold",
@@ -125,6 +150,7 @@ const canonicalReasons = new Set<string>([
     "profile_transition",
     "host_compaction",
     "tag_identity_repair",
+    "latest_turn_thinking_removed",
 ]);
 
 const piReasonAliases: Record<string, CanonicalMaterializeReason> = {
@@ -144,6 +170,43 @@ const pendingDecisionBySession = new Map<string, PendingTransformDecision>();
 const pendingPiDecisionBySession = new Map<string, PendingPiTransformDecision>();
 const lastBoundMessageIdBySession = new Map<string, string>();
 const scheduledWriteTokensBySession = new Map<string, Set<symbol>>();
+const scheduledWriteWaitersBySession = new Map<string, Set<() => void>>();
+
+/**
+ * A changed system prompt rewrites the provider's whole prompt cache on the
+ * first request that carries it, whatever Magic Context did to the messages.
+ * The pass that served that request may not have changed any message bytes
+ * itself (a deferred pass in the middle of a tool loop, or a Rust raw
+ * pass-through), so it would stage no decision, or one naming an unrelated
+ * reason. The system hook marks the session here and the decision bound to
+ * that request's assistant names `system_hash`, unless the provider cache had
+ * already expired from idle time on that request. In-memory only: nothing is
+ * written to the database until a decision is bound to an assistant message.
+ */
+const systemHashChangedSessions = new Set<string>();
+const piSystemHashChangedSessions = new Set<string>();
+/**
+ * The latest OpenCode TypeScript pass that changed no message bytes. It stages
+ * no row by itself; it only supplies the scheduler decision when a system
+ * prompt change needs a row for that pass. Cleared when a pass starts.
+ */
+const unbustedPassBySession = new Map<string, PendingTransformDecision>();
+/**
+ * Newest assistant id in the input of the latest OpenCode 1 messages pass. Only
+ * a reply newer than this can answer that pass's request, so a late completion
+ * event for an earlier reply never takes a system prompt change's cause.
+ * OpenCode message ids sort by creation time.
+ */
+const newestInputAssistantBySession = new Map<string, string>();
+/**
+ * OpenCode 2 has no per-message completion event. A pass's decision is kept
+ * with the store sequence captured before the request was sent, and the next
+ * context pass binds it to the first assistant written after that sequence.
+ */
+const stagedV2DecisionBySession = new Map<
+    string,
+    { decision: PendingTransformDecision; responseAfterSequence: number }
+>();
 
 let writerOverrideForTests: TransformDecisionWriter | null = null;
 
@@ -187,10 +250,11 @@ export function writeRustTransformDecision(args: {
     materializeReason: string | null;
     inputTokens: number;
     tsMs?: number;
+    lkgFrozenReleaseReason?: string;
 }): void {
     const rawDecision = args.decision.trim();
     const decisionUpper = rawDecision.toUpperCase();
-    const mapped =
+    const scheduled =
         decisionUpper === "HARD" || decisionUpper === "MIGRATE_HARD"
             ? { decision: "execute" as const, materialized: true, bustedThisPass: true }
             : decisionUpper === "SOFT" ||
@@ -205,6 +269,12 @@ export function writeRustTransformDecision(args: {
                       materialized: false,
                       bustedThisPass: false,
                   };
+    // Removing the latest turn's thinking after a provider rejection changes
+    // bytes on whatever the module decided; the scheduler decision stays as is.
+    const mapped =
+        args.materializeReason === "latest_turn_thinking_removed"
+            ? { ...scheduled, bustedThisPass: true }
+            : scheduled;
     pendingDecisionBySession.set(args.sessionId, {
         tsMs: args.tsMs ?? Date.now(),
         decision: mapped.decision,
@@ -221,11 +291,24 @@ export function writeRustTransformDecision(args: {
         droppedCount: 0,
         inputTokens: args.inputTokens,
         bustedThisPass: mapped.bustedThisPass,
+        lkgFrozenReleaseReason: args.lkgFrozenReleaseReason,
     });
 }
 
-export function clearOpenCodePendingTransformDecision(sessionId: string): void {
+export function clearOpenCodePendingTransformDecision(
+    sessionId: string,
+    inputMessages?: readonly { info?: { id?: unknown; role?: unknown } }[],
+): void {
     pendingDecisionBySession.delete(sessionId);
+    unbustedPassBySession.delete(sessionId);
+    if (!inputMessages) return;
+    let newestAssistant = "";
+    for (const message of inputMessages) {
+        const id = message.info?.id;
+        if (message.info?.role !== "assistant" || typeof id !== "string") continue;
+        if (id > newestAssistant) newestAssistant = id;
+    }
+    newestInputAssistantBySession.set(sessionId, newestAssistant);
 }
 
 export function clearTransformDecisionSession(sessionId: string): void {
@@ -233,6 +316,106 @@ export function clearTransformDecisionSession(sessionId: string): void {
     pendingPiDecisionBySession.delete(sessionId);
     lastBoundMessageIdBySession.delete(sessionId);
     scheduledWriteTokensBySession.delete(sessionId);
+    for (const resolve of scheduledWriteWaitersBySession.get(sessionId) ?? []) resolve();
+    scheduledWriteWaitersBySession.delete(sessionId);
+    systemHashChangedSessions.delete(sessionId);
+    piSystemHashChangedSessions.delete(sessionId);
+    unbustedPassBySession.delete(sessionId);
+    newestInputAssistantBySession.delete(sessionId);
+    stagedV2DecisionBySession.delete(sessionId);
+}
+
+/**
+ * Called by the OpenCode system hook (OpenCode 1 and 2) when the system prompt
+ * hash differs from the stored one. The decision for the request that carries
+ * the new prompt then names `system_hash`, whether or not its pass busted.
+ */
+export function noteSystemPromptHashChange(sessionId: string): void {
+    systemHashChangedSessions.add(sessionId);
+}
+
+/** Pi counterpart of {@link noteSystemPromptHashChange}, set in before_agent_start. */
+export function notePiSystemPromptHashChange(sessionId: string): void {
+    piSystemHashChangedSessions.add(sessionId);
+}
+
+/** True while a Pi system prompt change still waits for its pass's decision. */
+export function hasPendingPiSystemPromptHashChange(sessionId: string): boolean {
+    return piSystemHashChangedSessions.has(sessionId);
+}
+
+/**
+ * Remember an OpenCode TypeScript pass that staged no decision, so a system
+ * prompt change on the same request can still record that pass's scheduler
+ * decision. Memory only.
+ */
+export function noteOpenCodeUnbustedPass(
+    sessionId: string,
+    decision: PendingTransformDecision,
+): void {
+    unbustedPassBySession.set(sessionId, decision);
+}
+
+/**
+ * Reasons meaning the provider's cached prompt had already expired from idle
+ * time before this request was sent. That request rebuilds the provider cache
+ * whatever else changed, so a system prompt change arriving on the same request
+ * costs nothing extra: the expiry keeps the cause.
+ */
+const IDLE_EXPIRY_REASONS: ReadonlySet<CanonicalMaterializeReason | null> = new Set([
+    "ttl_idle",
+    "ttl_expiry",
+]);
+
+/**
+ * The decision recorded for a request that carried a changed system prompt.
+ * `system_hash` becomes the cause unless the pass already named an idle expiry:
+ * then the provider cache was dead before the new prompt arrived, and the row
+ * keeps a single cause column, so the expiry stays the recorded reason.
+ */
+function withSystemHashReason(decision: PendingTransformDecision): PendingTransformDecision {
+    if (IDLE_EXPIRY_REASONS.has(decision.materializeReason)) return decision;
+    return { ...decision, materializeReason: "system_hash" };
+}
+
+/** A row for a request whose pass left no decision of its own (for example an early return). */
+function unknownPassDecision(): PendingTransformDecision {
+    return {
+        tsMs: Date.now(),
+        decision: "unknown",
+        materialized: false,
+        materializeReason: null,
+        systemHashPrev: null,
+        systemHashNew: null,
+        m0ModelKeyPrev: null,
+        m0ModelKeyNew: null,
+        emergency: false,
+        droppedTokens: 0,
+        droppedCount: 0,
+        inputTokens: 0,
+        bustedThisPass: false,
+    };
+}
+
+/**
+ * The decision to record for the request now being bound, or undefined when
+ * none applies. Without a system prompt change this is exactly the staged
+ * busting decision. With one, the request rewrote the provider cache anyway,
+ * so it always gets a row, built from the staged decision, else the pass's
+ * unbusted decision, else an `unknown` placeholder. The row names `system_hash`
+ * unless the pass named an idle expiry (see withSystemHashReason).
+ */
+function takeOpenCodeDecisionForBinding(
+    sessionId: string,
+    applySystemHashChange: boolean,
+): PendingTransformDecision | undefined {
+    const pending = pendingDecisionBySession.get(sessionId);
+    const unbusted = unbustedPassBySession.get(sessionId);
+    pendingDecisionBySession.delete(sessionId);
+    unbustedPassBySession.delete(sessionId);
+    if (!applySystemHashChange || !systemHashChangedSessions.has(sessionId)) return pending;
+    systemHashChangedSessions.delete(sessionId);
+    return withSystemHashReason(pending ?? unbusted ?? unknownPassDecision());
 }
 
 export function recordPendingTransformDecision(
@@ -253,9 +436,13 @@ export function recordPendingPiTransformDecision(
     publicationGuard?: () => void,
 ): void {
     publicationGuard?.();
-    if (!decision.bustedThisPass) return;
+    // A system prompt change noted in before_agent_start belongs to the first
+    // main context pass after it: that pass serves the request that rewrites the
+    // provider's prompt cache, so it records a row whether or not it busted.
+    const systemHashChanged = piSystemHashChangedSessions.delete(sessionId);
+    if (!decision.bustedThisPass && !systemHashChanged) return;
     pendingPiDecisionBySession.set(sessionId, {
-        ...decision,
+        ...(systemHashChanged ? withSystemHashReason(decision) : decision),
         snapshotNewestAssistantEntryId,
         publicationGuard,
     });
@@ -267,31 +454,114 @@ export function scheduleOpenCodeTransformDecisionWrite(args: {
     messageId: string;
     inputTokens: number;
 }): boolean {
-    const pending = pendingDecisionBySession.get(args.sessionId);
-    if (!pending) return false;
+    // Message ids sort by creation time. A reply whose id is not newer than the
+    // newest assistant id in the latest messages pass's input was already part of
+    // that input, so it answers an earlier request; a repeated or late completion
+    // event for it must not take the system prompt change.
+    const newestInput = newestInputAssistantBySession.get(args.sessionId) ?? "";
+    const systemHashChanged =
+        args.messageId > newestInput && systemHashChangedSessions.has(args.sessionId);
+    if (!pendingDecisionBySession.has(args.sessionId) && !systemHashChanged) return false;
     if (lastBoundMessageIdBySession.get(args.sessionId) === args.messageId) {
         return false;
     }
     const dbPath = getDatabasePath(args.db);
     if (!dbPath) return false;
 
+    const pending = takeOpenCodeDecisionForBinding(args.sessionId, systemHashChanged);
+    if (!pending) return false;
     lastBoundMessageIdBySession.set(args.sessionId, args.messageId);
-    pendingDecisionBySession.delete(args.sessionId);
     const token = addScheduledWriteToken(args.sessionId);
-    setTimeout(() => {
-        try {
-            if (!hasScheduledWriteToken(args.sessionId, token)) return;
-            writeTransformDecisionBestEffort(dbPath, {
-                ...pending,
-                sessionId: args.sessionId,
-                harness: "opencode",
-                messageId: args.messageId,
-                inputTokens: args.inputTokens,
-            });
-        } finally {
-            deleteScheduledWriteToken(args.sessionId, token);
-        }
-    }, 0);
+    inRootAsyncContext(() =>
+        setTimeout(
+            () =>
+                writeQueuedTransformDecision(dbPath, token, {
+                    ...pending,
+                    sessionId: args.sessionId,
+                    harness: "opencode",
+                    messageId: args.messageId,
+                    inputTokens: args.inputTokens,
+                }),
+            0,
+        ),
+    );
+    return true;
+}
+
+/** The parts of an OpenCode 2 assistant row that the decision binder reads. */
+export interface V2DecisionAssistant {
+    id: string;
+    /** `running` while the reply has neither a failure marker nor a completion. */
+    state: "succeeded" | "failed" | "running";
+    inputTokens: number;
+}
+
+/**
+ * OpenCode 2, after a context pass served its request: keep the decision
+ * OpenCode 1 would bind to that request's assistant. That is a busting pass's
+ * decision, or any pass of a request that carried a system prompt change. A
+ * non-busting pass keeps nothing, so ordinary passes never write a row.
+ * `responseAfterSequence` is the store's newest sequence captured before the
+ * request was sent; the reply is the first assistant written after it.
+ */
+export function stageOpenCodeV2TransformDecision(args: {
+    sessionId: string;
+    responseAfterSequence: number | undefined;
+}): boolean {
+    const systemHashChanged = systemHashChangedSessions.has(args.sessionId);
+    const decision = takeOpenCodeDecisionForBinding(args.sessionId, true);
+    // A newer pass replaces an unbound decision: that earlier request's reply
+    // never completed, and its row is dropped rather than bound to a later reply.
+    stagedV2DecisionBySession.delete(args.sessionId);
+    if (!decision || args.responseAfterSequence === undefined) return false;
+    if (!decision.bustedThisPass && !systemHashChanged) return false;
+    stagedV2DecisionBySession.set(args.sessionId, {
+        decision,
+        responseAfterSequence: args.responseAfterSequence,
+    });
+    return true;
+}
+
+/**
+ * OpenCode 2: write the staged decision against the reply to its request.
+ * Called when a context pass starts (`passStarting`, so the staged request is
+ * over) and after an execution succeeds. Binds only a successful reply; a
+ * failed or aborted reply, or no reply by the time the next pass starts, drops
+ * the decision so it can never attach to another request's message.
+ */
+export function bindOpenCodeV2TransformDecision(args: {
+    db: Database;
+    sessionId: string;
+    firstAssistantAfter: (sequence: number) => V2DecisionAssistant | undefined;
+    passStarting: boolean;
+}): boolean {
+    const staged = stagedV2DecisionBySession.get(args.sessionId);
+    if (!staged) return false;
+    const reply = args.firstAssistantAfter(staged.responseAfterSequence);
+    if (!reply || reply.state === "running") {
+        if (args.passStarting) stagedV2DecisionBySession.delete(args.sessionId);
+        return false;
+    }
+    stagedV2DecisionBySession.delete(args.sessionId);
+    if (reply.state === "failed") return false;
+    const dbPath = getDatabasePath(args.db);
+    if (!dbPath) return false;
+    const token = addScheduledWriteToken(args.sessionId);
+    inRootAsyncContext(() =>
+        setTimeout(
+            () =>
+                writeQueuedTransformDecision(dbPath, token, {
+                    ...staged.decision,
+                    sessionId: args.sessionId,
+                    harness: "opencode2",
+                    messageId: reply.id,
+                    inputTokens: Number.isFinite(reply.inputTokens)
+                        ? reply.inputTokens
+                        : staged.decision.inputTokens,
+                }),
+            0,
+        ),
+    );
     return true;
 }
 
@@ -322,7 +592,20 @@ export function schedulePiTransformDecisionResolve(args: {
     db: Database;
     sessionId: string;
     branchEntries: readonly unknown[] | null;
+    /** The resolving pass's guard while it reads the branch: it must still be current. */
     assertCurrentPass?: () => void;
+    /**
+     * The resolving pass's guard when the queued write runs; defaults to
+     * `assertCurrentPass`. The write runs on a 0 ms timer, and Bun runs I/O
+     * callbacks before due timers, so by then the resolving pass may have
+     * finished, its request been answered and its run ended. A guard that
+     * requires the pass to still be running would drop the row of every pass
+     * whose next turn ends that quickly, and nothing else can write it: the
+     * pending decision is removed when the write is queued. Pi passes its
+     * decision-publication guard here: a completed resolving pass keeps the
+     * write, while a superseded, refused or cancelled one still discards it.
+     */
+    assertQueuedWrite?: () => void;
 }): boolean {
     const pending = pendingPiDecisionBySession.get(args.sessionId);
     if (!pending) return false;
@@ -344,29 +627,29 @@ export function schedulePiTransformDecisionResolve(args: {
 
     pendingPiDecisionBySession.delete(args.sessionId);
     const token = addScheduledWriteToken(args.sessionId);
-    setTimeout(() => {
-        try {
+    const assertQueuedWrite = args.assertQueuedWrite ?? args.assertCurrentPass;
+    inRootAsyncContext(() =>
+        setTimeout(() => {
             if (!hasScheduledWriteToken(args.sessionId, token)) return;
             try {
                 pending.publicationGuard?.();
-                args.assertCurrentPass?.();
+                assertQueuedWrite?.();
             } catch {
+                deleteScheduledWriteToken(args.sessionId, token);
                 sessionLog(
                     args.sessionId,
                     "DISCARDED CONTEXT RESULT: queued Pi transform decision",
                 );
                 return;
             }
-            writeTransformDecisionBestEffort(dbPath, {
+            writeQueuedTransformDecision(dbPath, token, {
                 ...pending,
                 sessionId: args.sessionId,
                 harness: "pi",
                 messageId: targetMessageId,
             });
-        } finally {
-            deleteScheduledWriteToken(args.sessionId, token);
-        }
-    }, 0);
+        }, 0),
+    );
     return true;
 }
 
@@ -389,7 +672,11 @@ function deleteScheduledWriteToken(sessionId: string, token: symbol): void {
     const tokens = scheduledWriteTokensBySession.get(sessionId);
     if (!tokens) return;
     tokens.delete(token);
-    if (tokens.size === 0) scheduledWriteTokensBySession.delete(sessionId);
+    if (tokens.size === 0) {
+        scheduledWriteTokensBySession.delete(sessionId);
+        for (const resolve of scheduledWriteWaitersBySession.get(sessionId) ?? []) resolve();
+        scheduledWriteWaitersBySession.delete(sessionId);
+    }
 }
 
 function findNewestPiAssistantEntryIdAfter(
@@ -444,14 +731,46 @@ function findNewestPiAssistantEntryIdAfter(
     return null;
 }
 
-function writeTransformDecisionBestEffort(dbPath: string, row: TransformDecisionRow): void {
+/**
+ * Wait before each new attempt at a queued decision row that found context.db's
+ * write lock held by another connection; about two seconds in all.
+ */
+const DECISION_WRITE_RETRY_DELAYS_MS = [10, 25, 50, 100, 250, 500, 1_000] as const;
+
+/**
+ * Write one queued decision row, then release its write token.
+ *
+ * The row is written on its own connection with busy_timeout=0, because a
+ * SQLite busy wait would block the host's event loop. So the write fails at
+ * once whenever another connection holds context.db's write lock, and the host
+ * itself runs writers on other connections: worker threads index completed
+ * messages and write embeddings. A busy or locked failure is therefore retried
+ * on a timer instead of dropping the row; any other failure, or a lock still
+ * held after the last retry, drops it.
+ * The row is best-effort telemetry, so nothing here ever throws into a host
+ * hook. Deleting the session withdraws the token and stops further attempts.
+ */
+function writeQueuedTransformDecision(
+    dbPath: string,
+    token: symbol,
+    row: TransformDecisionRow,
+    attempt = 0,
+): void {
+    let retryInMs: number | undefined;
     try {
-        const writer = writerOverrideForTests ?? writeTransformDecisionRow;
-        writer(dbPath, row);
-    } catch {
-        // Best-effort telemetry only. Never throw into OpenCode/Pi event or
-        // context hooks; a locked/missing DB just drops this attribution row.
+        if (!hasScheduledWriteToken(row.sessionId, token)) return;
+        try {
+            (writerOverrideForTests ?? writeTransformDecisionRow)(dbPath, row);
+        } catch (error) {
+            if (isTransientSqliteError(error)) retryInMs = DECISION_WRITE_RETRY_DELAYS_MS[attempt];
+        }
+    } finally {
+        if (retryInMs === undefined) deleteScheduledWriteToken(row.sessionId, token);
     }
+    if (retryInMs === undefined) return;
+    inRootAsyncContext(() =>
+        setTimeout(() => writeQueuedTransformDecision(dbPath, token, row, attempt + 1), retryInMs),
+    );
 }
 
 function writeTransformDecisionRow(dbPath: string, row: TransformDecisionRow): void {
@@ -459,18 +778,13 @@ function writeTransformDecisionRow(dbPath: string, row: TransformDecisionRow): v
     try {
         db.exec("PRAGMA busy_timeout=0");
         configureContextDatabasePragmas(db);
-        writeTransformDecisionRowOnDatabase(db, row, true);
+        writeTransformDecisionRowOnDatabase(db, row);
     } finally {
         closeQuietly(db);
     }
 }
 
-function writeTransformDecisionRowOnDatabase(
-    db: Database,
-    row: TransformDecisionRow,
-    configureBusyTimeout: boolean,
-): void {
-    if (configureBusyTimeout) db.exec("PRAGMA busy_timeout=0");
+function writeTransformDecisionRowOnDatabase(db: Database, row: TransformDecisionRow): void {
     // Trigger operands only describe a materialized baseline. Tool-set
     // comparison is different: it is deliberately observational rather than a
     // fold trigger, so its evidence must survive a non-materialized bust.
@@ -480,6 +794,10 @@ function writeTransformDecisionRowOnDatabase(
     const m0ModelKeyNew = row.materialized ? row.m0ModelKeyNew : null;
     const m0ToolSetHashPrev = row.m0ToolSetHashPrev ?? null;
     const m0ToolSetHashNew = row.m0ToolSetHashNew ?? null;
+    const persistedMaterializeReason = row.lkgFrozenReleaseReason
+        ? `lkg_frozen_release:${row.lkgFrozenReleaseReason}` +
+          (row.materializeReason ? `;materialize_reason=${row.materializeReason}` : "")
+        : row.materializeReason;
     db.prepare(
         `INSERT OR REPLACE INTO transform_decisions (
                 session_id, harness, message_id, ts_ms, decision, materialized,
@@ -495,7 +813,7 @@ function writeTransformDecisionRowOnDatabase(
         row.tsMs,
         row.decision,
         row.materialized ? 1 : 0,
-        row.materializeReason,
+        persistedMaterializeReason,
         systemHashPrev,
         systemHashNew,
         m0ToolSetHashPrev,
@@ -531,17 +849,43 @@ function writeTransformDecisionRowOnDatabase(
 }
 
 export const __test = {
+    /** Resolves after the queued decision callbacks finish, including their database writes. */
+    waitForWrites(sessionId: string): Promise<void> {
+        if (!scheduledWriteTokensBySession.has(sessionId)) return Promise.resolve();
+        return new Promise((resolve) => {
+            let waiters = scheduledWriteWaitersBySession.get(sessionId);
+            if (!waiters) {
+                waiters = new Set();
+                scheduledWriteWaitersBySession.set(sessionId, waiters);
+            }
+            waiters.add(resolve);
+        });
+    },
     getPending(sessionId: string): PendingTransformDecision | undefined {
         return pendingDecisionBySession.get(sessionId);
     },
     getPendingPi(sessionId: string): PendingPiTransformDecision | undefined {
         return pendingPiDecisionBySession.get(sessionId);
     },
+    getStagedV2(sessionId: string): PendingTransformDecision | undefined {
+        return stagedV2DecisionBySession.get(sessionId)?.decision;
+    },
+    hasSystemHashChange(sessionId: string): boolean {
+        return systemHashChangedSessions.has(sessionId);
+    },
     reset(): void {
+        for (const waiters of scheduledWriteWaitersBySession.values())
+            for (const resolve of waiters) resolve();
+        scheduledWriteWaitersBySession.clear();
         pendingDecisionBySession.clear();
         pendingPiDecisionBySession.clear();
         lastBoundMessageIdBySession.clear();
         scheduledWriteTokensBySession.clear();
+        systemHashChangedSessions.clear();
+        piSystemHashChangedSessions.clear();
+        unbustedPassBySession.clear();
+        newestInputAssistantBySession.clear();
+        stagedV2DecisionBySession.clear();
         writerOverrideForTests = null;
         retentionOverrideForTests = null;
     },
@@ -556,3 +900,5 @@ export const __test = {
     },
     findNewestPiAssistantEntryIdAfter,
 };
+
+import { inRootAsyncContext } from "../../shared/sqlite";

@@ -1,5 +1,21 @@
 [
     {
+        "class": "cache_scope_changed",
+        "decision": {},
+        "input": {
+            "previousModel": "model-a",
+            "currentModel": "model-b",
+            "idleCacheExpiry": true,
+            "threadEvidence": "thread_break_unchanged_client_bytes"
+        }
+    },
+    {
+        "class": "host_messages_removed",
+        "decisionTimestampOffsetMs": -300001,
+        "decision": {},
+        "input": { "hostMessagesRemoved": true }
+    },
+    {
         "class": "system_row_shift",
         "decision": { "decision": "defer" },
         "input": {
@@ -11,7 +27,7 @@
     },
     {
         "class": "no_mc_pass_row",
-        "decisionTimestampOffsetMs": -30001,
+        "decisionTimestampOffsetMs": -300001,
         "decision": { "decision": "defer" },
         "input": {}
     },
@@ -73,6 +89,15 @@
         "input": {}
     },
     {
+        "class": "accounted_latest_turn_thinking_removed",
+        "decision": {
+            "decision": "defer",
+            "canonicalDecision": "defer",
+            "materializeReason": "latest_turn_thinking_removed"
+        },
+        "input": {}
+    },
+    {
         "class": "accounted_ctx_reduce",
         "decision": { "decision": "defer", "droppedCount": 2 },
         "input": { "contentEvidence": "assistant tool name=ctx_reduce" }
@@ -108,7 +133,7 @@
             "providerComparableRead": 0,
             "previousTotal": 594149,
             "previousModel": "claude-opus-5",
-            "currentModel": "claude-opus-4-8"
+            "currentModel": "claude-opus-5"
         }
     },
     {
@@ -140,6 +165,15 @@
         "input": { "precedingDisruption": null }
     },
     {
+        "class": "accounted_lkg_frozen_release",
+        "decision": {
+            "decision": "defer",
+            "canonicalDecision": "defer",
+            "lkgFrozenReleaseReason": "lkg_unsafe_seam"
+        },
+        "input": {}
+    },
+    {
         "class": "unaccounted_defer_pass",
         "decision": { "decision": "defer", "canonicalDecision": "defer" },
         "input": {}
@@ -163,5 +197,53 @@
         "class": "unaccounted_rewrite",
         "decision": { "decision": "unknown", "canonicalDecision": "unknown" },
         "input": { "divergenceIndex": 2, "previousMessageCount": 10 }
+    },
+    {
+        "class": "provider_short_read_after_reclaim",
+        "decision": { "decision": "defer", "canonicalDecision": "defer" },
+        "input": {
+            "providerShortReadWithIdenticalPrefix": true,
+            "previousBustClass": "accounted_execute_published_history"
+        }
+    },
+    {
+        "class": "double_bust_after_reclaim",
+        "decision": { "decision": "defer", "droppedCount": 2 },
+        "input": { "previousBustClass": "accounted_hard_marker_drain" }
+    },
+    {
+        "class": "idle_cache_expiry",
+        "decision": { "decision": "execute", "canonicalDecision": "execute" },
+        "input": {
+            "idleCacheExpiry": true,
+            "missingBreakpointAfterRead": true,
+            "previousBustClass": "accounted_hard_marker_drain"
+        }
+    },
+    {
+        "class": "missing_breakpoint_after_read",
+        "decision": { "decision": "execute", "canonicalDecision": "execute" },
+        "input": {
+            "missingBreakpointAfterRead": true,
+            "providerShortReadWithIdenticalPrefix": true,
+            "providerComparableRead": 47083,
+            "directInput": 474788,
+            "previousTotal": 521668
+        }
+    },
+    {
+        "class": "continuation_short_read",
+        "decision": {},
+        "input": { "threadEvidence": "continuation_short_read" }
+    },
+    {
+        "class": "thread_break_unchanged_client_bytes",
+        "decision": {},
+        "input": { "threadEvidence": "thread_break_unchanged_client_bytes" }
+    },
+    {
+        "class": "full_body_no_baseline",
+        "decision": {},
+        "input": { "threadEvidence": "full_body_no_baseline" }
     }
 ]

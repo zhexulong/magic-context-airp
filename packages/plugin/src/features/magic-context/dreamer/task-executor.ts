@@ -13,6 +13,7 @@ import {
 } from "../../../config/schema/magic-context";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
 import {
+    type HiddenCompletion,
     type HiddenCompletionExecutor,
     HiddenCompletionRefusal,
     type HiddenRunHandle,
@@ -24,9 +25,13 @@ import {
 } from "../../../hooks/magic-context/single-store-refusal";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
-import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
+import {
+    extractLatestAssistantText,
+    isLatestAssistantLengthCapped,
+} from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
+import { getHarness } from "../../../shared/harness";
 import { log } from "../../../shared/logger";
 import type { ModelInput } from "../../../shared/model-resolution";
 import { getSdkContextLimit } from "../../../shared/models-dev-cache";
@@ -39,6 +44,10 @@ import {
 } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import { dreamFailureCode, userFacingFailureCode } from "../../../shared/user-facing-codes";
+import {
+    CTX_MEMORY_CURATE_TOOL_NAME,
+    CTX_MEMORY_TOOL_NAME,
+} from "../../../tools/ctx-memory/constants";
 import { getCompartmentEvents } from "../compartment-events";
 import {
     getMemoriesByProject,
@@ -49,20 +58,29 @@ import {
 import type { MemoryDomain } from "../memory/domain";
 import { runCompressCues } from "../mural/compress-cues";
 import { detectOverflow } from "../overflow-detection";
-import { recordChildInvocation } from "../subagent-token-capture";
+import {
+    emptyTokenTotals,
+    failedInvocationStatus,
+    recordChildInvocation,
+} from "../subagent-token-capture";
 import { reviewUserMemories } from "../user-memory/review-user-memories";
 import { type ClassifyModuleClient, runClassify } from "./classify";
 import {
     beginCurateCategoryRun,
     type CurateMemoryCategory,
     curateCategoryForMemoryCategory,
-    curateTaskStateAfterSuccess,
+    curateTaskStateAfterCategoryTurn,
 } from "./curate-category-rotation";
-import { takeCurateSafetyRefusalCount } from "./curate-memory-safety";
+import {
+    type CurateSafetyRefusalReason,
+    parseCurateSafetyRefusal,
+    takeCurateSafetyRefusalCount,
+} from "./curate-memory-safety";
 import {
     docsBaseHashes,
     docsChangeSet,
     hasCurrentDocsProposal,
+    parseDocsProposalOutput,
     writeDocsProposal,
 } from "./docs-proposals";
 import { evaluateSmartNotes } from "./evaluate-smart-notes";
@@ -109,6 +127,7 @@ import {
 } from "./storage-task-schedule";
 import { getDreamTaskBacklog } from "./task-gates";
 import {
+    buildCurateSystemPrompt,
     buildDreamTaskPrompt,
     buildFrictionGatePrompt,
     buildRetrospectivePrompt,
@@ -134,9 +153,12 @@ import type {
     TaskExecutorContext,
 } from "./task-scheduler";
 import { DreamTokenBudgetExceeded } from "./token-budget";
-import { runVerify } from "./verify";
+import { runVerify, VERIFY_RUN_TOKEN_BUDGET } from "./verify";
+import { verifyCheckoutSkipReason } from "./verify-checkout";
 
 export interface DreamTaskExecutorDeps {
+    /** Instance shutdown signal for OpenCode 2 manual and scheduled runs. */
+    manualShutdown?: AbortSignal;
     client?: PluginContext["client"];
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
     /** Existing user session used by a completion-only host. */
@@ -244,7 +266,8 @@ function dreamRunFailureDetail(error: unknown): DreamRunFailureDetail {
             child_session_id: null,
         };
     }
-    const localRefusal = error instanceof HiddenCompletionRefusal;
+    const localRefusal =
+        error instanceof HiddenCompletionRefusal || error instanceof DreamerModuleFailureError;
     const providerFailure =
         error instanceof Error && error.name === "DreamerProviderOutputFailureError";
     return {
@@ -252,9 +275,11 @@ function dreamRunFailureDetail(error: unknown): DreamRunFailureDetail {
             ? "local_refusal"
             : providerFailure
               ? "provider_error"
-              : /no models?|model chain is empty/i.test(message)
-                ? "no_models"
-                : "unknown",
+              : /lease_(?:lost|expired)|Dream lease (?:lost|unavailable)/i.test(message)
+                ? "child_aborted"
+                : /no models?|model chain is empty/i.test(message)
+                  ? "no_models"
+                  : "unknown",
         model_attempted: null,
         models_tried: [],
         provider_error: providerFailure ? sanitizeDiagnosticText(message).slice(0, 500) : null,
@@ -266,6 +291,15 @@ function dreamRunFailureDetail(error: unknown): DreamRunFailureDetail {
               }
             : {}),
     };
+}
+
+/** Handled incomplete work still has a known cause even without a thrown prompt error. */
+function incompleteFailure(
+    error: unknown,
+    fallback: DreamRunFailureDetail["failure_class"] = "parse_failed",
+): DreamRunFailureDetail {
+    const detail = dreamRunFailureDetail(error);
+    return detail.failure_class === "unknown" ? { ...detail, failure_class: fallback } : detail;
 }
 
 function classifyFailure(error: unknown): { transient: boolean; brief: string } {
@@ -284,6 +318,21 @@ function classifyFailure(error: unknown): { transient: boolean; brief: string } 
             combined,
         );
     return { transient, brief };
+}
+
+function sumCompletionUsages(usages: HiddenCompletion["usage"][]): HiddenCompletion["usage"] {
+    return usages.reduce<HiddenCompletion["usage"]>(
+        (total, usage) => ({
+            input: total.input + usage.input,
+            output: total.output + usage.output,
+            cacheRead: total.cacheRead + usage.cacheRead,
+            cacheWrite: total.cacheWrite + usage.cacheWrite,
+            ...(total.reasoning !== undefined || usage.reasoning !== undefined
+                ? { reasoning: (total.reasoning ?? 0) + (usage.reasoning ?? 0) }
+                : {}),
+        }),
+        emptyTokenTotals(),
+    );
 }
 
 /** Ids present in `afterIds` but not in `beforeIds` (set difference). */
@@ -343,15 +392,15 @@ function validateCurateAssistantText(text: string): string {
 interface CurateMemoryOperationSummary {
     totalCalls: number;
     completedActions: string[];
+    refusals: CurateSafetyRefusalReason[][];
 }
 
-interface CurateValidatedOutput {
-    text: string | null;
-    memoryOperations: CurateMemoryOperationSummary;
+function emptyCurateMemoryOperations(): CurateMemoryOperationSummary {
+    return { totalCalls: 0, completedActions: [], refusals: [] };
 }
 
 export function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOperationSummary {
-    const summary: CurateMemoryOperationSummary = { totalCalls: 0, completedActions: [] };
+    const summary = emptyCurateMemoryOperations();
     if (!Array.isArray(messages)) return summary;
 
     for (const message of messages) {
@@ -362,38 +411,102 @@ export function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOp
         for (const part of message.parts) {
             if (!isRecord(part) || part.type !== "tool") continue;
             const toolName = part.tool ?? part.name;
-            if (toolName !== "ctx_memory") continue;
-            summary.totalCalls += 1;
-            if (!isRecord(part.state) || part.state.status !== "completed") continue;
-            const input = isRecord(part.state.input) ? part.state.input : null;
+            if (toolName !== CTX_MEMORY_TOOL_NAME && toolName !== CTX_MEMORY_CURATE_TOOL_NAME)
+                continue;
+            const state = isRecord(part.state) ? part.state : null;
+            const input = isRecord(state?.input) ? state.input : null;
             const action = input?.action;
-            const output = typeof part.state.output === "string" ? part.state.output : "";
+            const output =
+                state?.status === "completed" && typeof state.output === "string"
+                    ? state.output
+                    : null;
             if (
-                (output === "completed" &&
-                    (action === "merge" || action === "archive" || action === "update")) ||
+                output &&
+                (action === "get" || action === "list") &&
+                /^(?:Found \d+ (?:active )?memor(?:y|ies):|No active memories found\.$|id -?\d+: not found or not visible from this project)/.test(
+                    output,
+                )
+            )
+                continue;
+            summary.totalCalls += 1;
+            if (!output) continue;
+            if (
                 (action === "merge" && output.startsWith("Merged memories")) ||
                 (action === "archive" && output.startsWith("Archived memor")) ||
                 (action === "update" && output.startsWith("Updated memory"))
-            )
+            ) {
                 summary.completedActions.push(action);
+            } else {
+                const reasons = parseCurateSafetyRefusal(action, output);
+                if (reasons) summary.refusals.push(reasons);
+            }
         }
     }
 
     return summary;
 }
 
+function unrecognisedCurateOperations(operations: CurateMemoryOperationSummary): number {
+    return operations.totalCalls - operations.completedActions.length - operations.refusals.length;
+}
+
+function validateCurateOutput(
+    messages: unknown,
+    text: string | null,
+    transport: "hidden" | "child",
+): CurateMemoryOperationSummary {
+    const operations = inspectCurateMemoryOperations(messages);
+    if (text) validateCurateAssistantText(text);
+    // Applied changes are already in the store; don't run a fallback against a
+    // partly changed pool. Without applied changes, every mutation must be refused.
+    if (
+        operations.completedActions.length ||
+        (operations.refusals.length && !unrecognisedCurateOperations(operations))
+    )
+        return operations;
+
+    // Preserve the child-session empty-completion classification and the hidden
+    // carrier's missing-tool-result diagnostic, even when both lack prose.
+    if (!text && transport === "child") throw new Error("Dreamer returned no assistant output.");
+    if (operations.totalCalls > 0)
+        throw new Error("Curate returned no completed ctx_memory tool result.");
+    if (!text) throw new Error("Dreamer returned no assistant output.");
+    return operations;
+}
+
 function formatExpiredArchiveProgress(count: number): string {
     return `curate: archived ${count} expired ${count === 1 ? "memory" : "memories"}`;
 }
 
-function formatCurateMemoryOperations(actions: readonly string[]): string {
+function formatCurateMemoryOperations(operations: CurateMemoryOperationSummary): string | null {
+    const { completedActions: actions, refusals } = operations;
+    if (!actions.length && !refusals.length) return null;
     const actionCounts = new Map<string, number>();
     for (const action of actions) actionCounts.set(action, (actionCounts.get(action) ?? 0) + 1);
     const actionDetail = [...actionCounts]
         .map(([action, count]) => (count === 1 ? action : `${action} ×${count}`))
         .join(", ");
-    const noun = actions.length === 1 ? "operation" : "operations";
-    return `curate: ${actions.length} memory ${noun} applied${actionDetail ? ` (${actionDetail})` : ""}`;
+    const applied = actions.length
+        ? `${actions.length} memory ${actions.length === 1 ? "operation" : "operations"} applied (${actionDetail})`
+        : "no changes";
+    const detail = [`curate: ${applied}`];
+    if (refusals.length) {
+        const reasonCounts = new Map<CurateSafetyRefusalReason, number>();
+        for (const reasons of refusals) {
+            for (const reason of reasons)
+                reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+        }
+        const countedReasons = [...reasonCounts]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([reason, count]) => `${reason} ×${count}`)
+            .join(", ");
+        detail.push(
+            `${refusals.length} ${refusals.length === 1 ? "operation" : "operations"} refused (${countedReasons})`,
+        );
+    }
+    const unrecognised = unrecognisedCurateOperations(operations);
+    if (unrecognised) detail.push(`${unrecognised} with an unrecognised result`);
+    return detail.join("; ");
 }
 
 function requireDreamClient(client: PluginContext["client"] | undefined): PluginContext["client"] {
@@ -533,6 +646,10 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 | undefined
         )?.resetDreamTokenBudget?.(config.task);
         const startedAt = Date.now();
+        const effectiveTokenBudget =
+            config.task === "verify" || config.task === "verify-broad"
+                ? Math.min(config.tokenBudget ?? VERIFY_RUN_TOKEN_BUDGET, VERIFY_RUN_TOKEN_BUDGET)
+                : config.tokenBudget;
         const leaseAcquisition: LeaseAcquisition =
             ctx.leaseAcquisition ??
             acquireLeaseWithAcquisition(db, holderId, leaseKey) ??
@@ -544,6 +661,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             memoryDomain,
         });
         const reportProgress = (processed: number, refused?: number): void => {
+            if (deps.manualShutdown?.aborted) return;
             deps.onProgress?.({
                 task: config.task,
                 processed: Math.max(0, processed),
@@ -553,7 +671,11 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 ...(refused === undefined ? {} : { refused: Math.max(0, refused) }),
             });
         };
-        reportProgress(0);
+        const checkoutSkipReason =
+            config.task === "verify" || config.task === "verify-broad"
+                ? await verifyCheckoutSkipReason(deps.sessionDirectory)
+                : undefined;
+        if (!checkoutSkipReason) reportProgress(0);
         const incompleteMessage = (remaining: number): string => {
             const processed = processedDreamTaskItems(backlogAtStart.pending, remaining);
             return `${config.task} incomplete: ${remaining} remain (was ${backlogAtStart.pending} at run start; processed ${processed} this run)`;
@@ -561,6 +683,8 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         const migrationRequired = projectNeedsSingleStoreMigration(db, projectIdentity);
         let moduleRoute: Awaited<ReturnType<typeof resolveDreamerModuleRoute>>;
         if (
+            !checkoutSkipReason &&
+            !migrationRequired &&
             !config.modelChainUnavailable &&
             (config.task === "curate" ||
                 config.task === "map-memories" ||
@@ -589,9 +713,10 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         // the handling, and the refusal is the fallback.
         const migrationRefusal = migrationRequired && !moduleRoute;
         const parent =
-            migrationRefusal || config.modelChainUnavailable
+            checkoutSkipReason || migrationRefusal || config.modelChainUnavailable
                 ? deps.parentSessionId
                 : await resolveParentSessionId(deadline);
+        deps.manualShutdown?.throwIfAborted();
         if (!leaseOwnershipMatches(db, holderId, leaseAcquisition.generation, leaseKey)) {
             throw new Error("Dream lease lost during executor setup");
         }
@@ -604,10 +729,11 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             finalizeFired: boolean;
             sessionId?: string;
         }) => {
+            if (deps.manualShutdown?.aborted) return;
             if (state.sessionId) {
                 const previous = childSpending.get(state.sessionId) ?? 0;
                 budgetSpent += Math.max(0, state.spent - previous);
-                childSpending.set(state.sessionId, state.spent);
+                childSpending.set(state.sessionId, Math.max(previous, state.spent));
             } else budgetSpent = Math.max(budgetSpent, state.spent);
             budgetFinalized ||= state.finalizeFired;
         };
@@ -628,6 +754,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 failure?: DreamRunFailureDetail;
             },
         ): void => {
+            if (deps.manualShutdown?.aborted) return;
             try {
                 const hostBudget =
                     deps.readTokenBudget?.(config.task) ??
@@ -662,10 +789,20 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                                   }
                                 : {}),
                             ...(extra?.progress ? { progress: extra.progress } : {}),
-                            ...(config.tokenBudget
+                            ...(childSpending.size
+                                ? {
+                                      children: [...childSpending].map(
+                                          ([sessionId, promptTokens]) => ({
+                                              sessionId,
+                                              promptTokens,
+                                          }),
+                                      ),
+                                  }
+                                : {}),
+                            ...(effectiveTokenBudget
                                 ? {
                                       tokenBudget: {
-                                          budget: config.tokenBudget,
+                                          budget: effectiveTokenBudget,
                                           spent: budgetSpent,
                                           finalizeFired: budgetFinalized,
                                           banked:
@@ -745,12 +882,14 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 : null;
         }
 
+        let curateCategory: CurateMemoryCategory | undefined;
         try {
             const skip = (reason: string): TaskExecOutcome => {
                 log(`[dreamer] ${config.task}: skipped (${reason})`);
                 recordRun("skipped", reason);
                 return { status: "skipped", detail: reason };
             };
+            if (checkoutSkipReason) return skip(checkoutSkipReason);
             if (config.modelChainUnavailable)
                 return skip("Pi model chain is empty (no configured model resolves in Pi)");
             if (migrationRefusal) return skip(renderSingleStoreMigrationRequiredRefusal());
@@ -821,8 +960,20 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     `[dreamer] compress-cues: compressed=${result.compressed} skipped=${result.skipped} chunks=${result.chunks} remaining=${result.remaining}`,
                 );
                 if (!result.complete) {
-                    const error = incompleteMessage(result.remaining);
-                    recordRun("failed", error);
+                    if (result.stopReason === "deadline" && result.chunks === 0)
+                        return skip("compress-cues: insufficient time to start a chunk");
+                    const error = `${incompleteMessage(result.remaining)}; ${result.failureStage ? `${result.failureStage}: ` : ""}${result.failure ? describeError(result.failure).brief : `${result.skipped} cues rejected by validation`}`;
+                    recordRun("failed", error, {
+                        banked: result.compressed,
+                        failure: incompleteFailure(
+                            result.failure,
+                            result.failureStage === "child-start"
+                                ? "local_refusal"
+                                : result.stopReason === "timeout-circuit-breaker"
+                                  ? "provider_timeout"
+                                  : "parse_failed",
+                        ),
+                    });
                     return { status: "failed", transient: true, error };
                 }
                 recordRun("completed", null);
@@ -878,26 +1029,40 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     `[dreamer] map-memories: committed=${result.mapped + result.independent} mapped=${result.mapped} independent=${result.independent} batches=${result.batches} remaining=${result.remaining} complete=${result.complete}${result.stopReason ? ` stop_reason=${result.stopReason}` : ""}`,
                 );
                 if (!result.complete) {
+                    if (result.deferred)
+                        return skip(
+                            "map-memories: all pending mappings are in content-keyed retry backoff; no child started",
+                        );
+                    if (result.stopReason === "deadline" && result.batches === 0 && !result.failure)
+                        return skip("map-memories: insufficient time to start a batch");
                     if (result.stopReason === "timeout-circuit-breaker") {
-                        // A repeated timeout is a model-capacity starvation signal, not
-                        // a normal deadline remainder. Keep its failed status loud so
-                        // /ctx-dream and dreamer history expose why it stopped.
+                        // The mapper stopped after two timed-out batches committed
+                        // nothing, rather than simply running out of overall time.
+                        // Record a failure so /ctx-dream and history show that distinction.
                         const error = `map-memories starvation: timeout circuit breaker stopped the run with ${result.remaining} remain`;
-                        recordRun("failed", error);
+                        recordRun("failed", error, {
+                            failure: incompleteFailure(result.failure, "provider_timeout"),
+                        });
                         return { status: "failed", transient: true, error };
                     }
                     const processed = result.mapped + result.independent;
-                    if (processed > 0) {
-                        // Mappings are persisted one completed host batch at a time.
-                        // Like a resumable verify-broad cycle, bank real progress as a
-                        // completed scheduled run so lastRunAt advances, while the
-                        // remaining gate set drives the next scheduled run.
+                    if (processed > 0 || result.failure === undefined) {
+                        // Bank committed progress or a valid answer with no confirmed
+                        // mappings. Uncertain ids remain unmapped for the mapper's
+                        // retry/backoff policy rather than becoming a parse failure.
                         const progress = `map-memories: committed ${processed} mapping(s) (mapped ${result.mapped}, independent ${result.independent}); ${result.remaining} remain`;
                         recordRun("completed", null, { progress });
                         return { status: "completed" };
                     }
-                    const error = incompleteMessage(result.remaining);
-                    recordRun("failed", error);
+                    const error = `${incompleteMessage(result.remaining)}; ${result.failureStage ? `${result.failureStage}: ` : ""}${result.failure ? describeError(result.failure).brief : "manifest returned no accepted mapping decisions"}`;
+                    recordRun("failed", error, {
+                        failure: incompleteFailure(
+                            result.failure,
+                            result.failureStage === "child-start"
+                                ? "local_refusal"
+                                : "parse_failed",
+                        ),
+                    });
                     return { status: "failed", transient: true, error };
                 }
                 recordRun("completed", null);
@@ -933,25 +1098,24 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     result.skipped +
                     result.refused;
                 const verificationProgress = `${config.task}${config.task === "verify-broad" ? ` cycle ${result.broadCycleStartAt ?? "open"}` : ""}: processed ${processed} (verified ${result.verified}, updated ${result.updated}, archived ${result.archived}, skipped ${result.skipped}, refused ${result.refused}); ${result.remaining} remain`;
-                const broadProgress = config.task === "verify-broad" ? verificationProgress : null;
                 const backlogAfter =
                     config.task === "verify-broad"
                         ? { pending: result.remaining, total: backlogAtStart.total }
                         : undefined;
                 if (!result.complete) {
-                    // A broad cycle is intentionally resumable: ordinary progress
-                    // is a successful scheduled run, even though this deadline did
-                    // not drain the complete cycle. Only a zero-progress broad run
-                    // is a failure that should raise the dashboard's red status.
-                    if (broadProgress && processed > 0) {
+                    // Incremental verify and verify-broad resume from per-memory stamps; a bounded run that
+                    // banked decisions is useful work, not an incomplete-run failure.
+                    if (processed > 0) {
                         recordRun("completed", null, {
-                            progress: broadProgress,
+                            progress: verificationProgress,
                             memoryChanges: computeMemoryDelta(memoryBefore),
                             backlogAfter,
                             banked: result.verified + result.updated + result.archived,
                         });
                         return { status: "completed" };
                     }
+                    if (result.stopReason === "deadline")
+                        return skip(`${config.task}: insufficient time to start a batch`);
                     const batchTimedOut = result.stopReason === "batch-timeout";
                     const error = batchTimedOut
                         ? `${config.task}: a batch timed out within its time slice; ${result.remaining} remain`
@@ -961,6 +1125,14 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                         memoryChanges: computeMemoryDelta(memoryBefore),
                         backlogAfter,
                         banked: result.verified + result.updated + result.archived,
+                        failure: incompleteFailure(
+                            error,
+                            batchTimedOut
+                                ? "provider_timeout"
+                                : result.stopReason === "token-budget"
+                                  ? "token_budget"
+                                  : "parse_failed",
+                        ),
                     });
                     // A hot retry would split the deadline the same way and time out
                     // again, so a batch timeout waits for the next scheduled run.
@@ -1113,6 +1285,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 });
                 if (retro.skipReason) return skip(retro.skipReason);
                 recordRun("completed", null, {
+                    progress: retro.noOpReason,
                     memoryChanges: computeMemoryDelta(memoryBefore),
                     backlogAfter:
                         retro.retrospectiveWatermarkMs == null
@@ -1125,6 +1298,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 // runs) so the next run only scans newer messages.
                 return {
                     status: "completed",
+                    ...(retro.noOpReason ? { detail: retro.noOpReason } : {}),
                     schedulePatch:
                         retro.retrospectiveWatermarkMs != null || retro.taskStateJson !== undefined
                             ? {
@@ -1175,8 +1349,12 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 reportProgress,
                 leaseAcquisition,
                 moduleRoute,
+                onCurateCategory: (category) => {
+                    curateCategory = category;
+                },
             });
         } catch (error) {
+            deps.manualShutdown?.throwIfAborted();
             if (error instanceof DreamTokenBudgetExceeded) {
                 budgetSpent = Math.max(budgetSpent, error.spent);
             }
@@ -1197,7 +1375,18 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 failureDetail: formatDreamRunFailure(failure),
                 ...(retrospectiveOverflow
                     ? { schedulePatch: retrospectiveOverflow.schedulePatch }
-                    : {}),
+                    : curateCategory && !transient
+                      ? {
+                            schedulePatch: {
+                                taskStateJson: curateTaskStateAfterCategoryTurn(
+                                    db,
+                                    projectIdentity,
+                                    curateCategory,
+                                    memoryDomain,
+                                ),
+                            },
+                        }
+                      : {}),
             };
         } finally {
             deps.onProgress?.(null, config.task);
@@ -1445,6 +1634,7 @@ async function runRetrospectiveTask(
     retrospectiveWatermarkMs: number | null;
     taskStateJson?: string;
     skipReason?: string;
+    noOpReason?: string;
 }> {
     const { db, projectIdentity, holderId, leaseKey } = ctx;
     const { deps, deadline, parent, onBudgetUpdate } = helpers;
@@ -1475,36 +1665,64 @@ async function runRetrospectiveTask(
         projectIdentity,
         watermarkMs,
         RETROSPECTIVE_OVERLAP_USER_LINES,
-        { usableInputTokens, recencyCutoffMs },
+        { usableInputTokens, recencyCutoffMs, signal: deps.manualShutdown },
     );
+    deps.manualShutdown?.throwIfAborted();
+    ctx.onRetrospectiveScan?.({
+        watermarkMs,
+        maxScannedTs: scan.maxScannedTs,
+        usableInputTokens,
+        recencyCutoffMs,
+        budgetTruncated: scan.budgetTruncated,
+    });
     const clearedTaskStateJson = activeOverflow
         ? writeRetrospectiveOverflowState(taskState.root, null)
         : undefined;
     const completedWindow = (
         retrospectiveWatermarkMs: number | null,
-    ): { retrospectiveWatermarkMs: number | null; taskStateJson?: string } => ({
+        noOpReason?: string,
+    ): {
+        retrospectiveWatermarkMs: number | null;
+        taskStateJson?: string;
+        noOpReason?: string;
+    } => ({
         retrospectiveWatermarkMs,
         ...(clearedTaskStateJson ? { taskStateJson: clearedTaskStateJson } : {}),
+        ...(noOpReason ? { noOpReason } : {}),
     });
     const messages = withGlobalOrdinals(scan.messages);
     const userMessages = messages.filter(
         (message) => message.role === "user" && message.text.trim().length > 0,
     );
     if (userMessages.length === 0) {
-        log("[dreamer] retrospective: no user messages in window");
-        return completedWindow(scan.maxScannedTs);
+        const noOpReason = "no reply-following user lines";
+        log(`[dreamer] retrospective: ${noOpReason}`);
+        return completedWindow(scan.maxScannedTs, noOpReason);
     }
 
     // Only POST-watermark user lines are genuinely new; the rest are the overlap
     // re-read. If nothing is new, the window was already handled last run.
-    const postWatermarkOrdinals = new Set(
+    const newUserOrdinals = new Set(
         userMessages
             .filter((message) => message.ts > watermarkMs)
             .map((message) => message.ordinal),
     );
-    if (postWatermarkOrdinals.size === 0) {
+    if (newUserOrdinals.size === 0) {
         log("[dreamer] retrospective: only overlap lines, nothing new");
-        return completedWindow(scan.maxScannedTs);
+        return completedWindow(scan.maxScannedTs, "only overlap lines, nothing new");
+    }
+
+    // First user messages cannot show a correction to an assistant response.
+    // Hosts retain this source-history fact without exposing assistant text.
+    const postWatermarkOrdinals = new Set(
+        userMessages
+            .filter((message) => message.ts > watermarkMs && message.followsAssistantReply === true)
+            .map((message) => message.ordinal),
+    );
+    if (postWatermarkOrdinals.size === 0) {
+        const noOpReason = "no reply-following user lines";
+        log(`[dreamer] retrospective: ${noOpReason}`);
+        return completedWindow(scan.maxScannedTs, noOpReason);
     }
 
     const abortController = new AbortController();
@@ -1522,7 +1740,36 @@ async function runRetrospectiveTask(
 
     let childSessionId: string | null = null;
     let hiddenHandle: HiddenRunHandle | null = null;
+    const hiddenUsages: HiddenCompletion["usage"][] = [];
     let promptSettled = false;
+    let invocationRecorded = false;
+    const recordInvocation = (
+        status: ReturnType<typeof failedInvocationStatus> | "completed",
+        messages?: unknown[],
+        error?: unknown,
+    ): void => {
+        if (deps.manualShutdown?.aborted || !parent || !childSessionId || invocationRecorded)
+            return;
+        invocationRecorded = true;
+        recordChildInvocation({
+            db,
+            parentSessionId: parent,
+            harness: deps.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
+            subagent: "dreamer",
+            task: config.task,
+            startedAt: helpers.invocationStartedAt,
+            status,
+            messages,
+            tokens:
+                deps.hiddenCompletionExecutor?.capabilities.harness === "opencode2" &&
+                hiddenUsages.length
+                    ? sumCompletionUsages(hiddenUsages)
+                    : undefined,
+            attemptedModel: config.model,
+            configuredModels: config.fallbackModels,
+            error,
+        });
+    };
     try {
         if (deps.hiddenCompletionExecutor) {
             hiddenHandle = await deps.hiddenCompletionExecutor.open({
@@ -1566,6 +1813,7 @@ async function runRetrospectiveTask(
         // message fetch includes both turns; the OpenCode 2 carrier returns
         // only the current turn's tool history.
         const runChildTurn = async (system: string, userText: string) => {
+            deps.manualShutdown?.throwIfAborted();
             const remainingMs = Math.max(0, deadline - Date.now());
             promptSettled = false;
             const run = await shared.promptSyncWithValidatedOutputRetry(
@@ -1582,7 +1830,9 @@ async function runRetrospectiveTask(
                 },
                 {
                     timeoutMs: Math.min(remainingMs, config.timeoutMinutes * 60 * 1000),
-                    signal: abortController.signal,
+                    signal: deps.manualShutdown
+                        ? AbortSignal.any([deps.manualShutdown, abortController.signal])
+                        : abortController.signal,
                     fallbackModels: config.fallbackModels,
                     callContext: "dreamer:retrospective",
                     ...(!hiddenHandle && deps.client
@@ -1623,8 +1873,18 @@ async function runRetrospectiveTask(
                         });
                     },
                     validateOutput: (outputMessages) => {
-                        const text = hiddenHandle
-                            ? (outputMessages as { text: string | null }).text
+                        const completion = hiddenHandle
+                            ? (outputMessages as HiddenCompletion)
+                            : null;
+                        if (
+                            completion
+                                ? completion.lengthCapped
+                                : isLatestAssistantLengthCapped(outputMessages)
+                        ) {
+                            throw new Error("Retrospective child returned length-capped output");
+                        }
+                        const text = completion
+                            ? completion.text
                             : extractLatestAssistantText(outputMessages);
                         if (!text) throw new Error("Retrospective child returned no output.");
                         return text;
@@ -1632,6 +1892,8 @@ async function runRetrospectiveTask(
                 },
             );
             promptSettled = true;
+            deps.manualShutdown?.throwIfAborted();
+            if (hiddenHandle) hiddenUsages.push((run.output as HiddenCompletion).usage);
             const output: unknown[] = hiddenHandle
                 ? ((run.output as { messages?: unknown[] }).messages ?? [])
                 : (run.output as unknown[]);
@@ -1642,18 +1904,7 @@ async function runRetrospectiveTask(
             run: { output: unknown[] } | null,
             watermark: number | null,
         ): { retrospectiveWatermarkMs: number | null; taskStateJson?: string } => {
-            if (parent && run) {
-                recordChildInvocation({
-                    db,
-                    parentSessionId: parent,
-                    harness: "opencode",
-                    subagent: "dreamer",
-                    task: config.task,
-                    startedAt: helpers.invocationStartedAt,
-                    status: "completed",
-                    messages: run.output,
-                });
-            }
+            if (run) recordInvocation("completed", run.output);
             return completedWindow(watermark);
         };
 
@@ -1780,6 +2031,12 @@ async function runRetrospectiveTask(
         );
         return finish(deepenRun, scan.maxScannedTs);
     } catch (error) {
+        deps.manualShutdown?.throwIfAborted();
+        recordInvocation(
+            abortController.signal.aborted ? "aborted" : failedInvocationStatus(error),
+            undefined,
+            error,
+        );
         if (!detectOverflow(error).isOverflow) throw error;
 
         const failures = (activeOverflow?.failures ?? 0) + 1;
@@ -1872,6 +2129,7 @@ async function runAgenticTask(
         onBudgetUpdate: (state: { spent: number; finalizeFired: boolean }) => void;
         leaseAcquisition: LeaseAcquisition;
         moduleRoute?: DreamerModuleRoute;
+        onCurateCategory: (category: CurateMemoryCategory) => void;
     },
 ): Promise<TaskExecOutcome> {
     const { db, projectIdentity, holderId, leaseKey } = ctx;
@@ -1895,6 +2153,11 @@ async function runAgenticTask(
         /* legacy task state */
     }
     const changes = task === "maintain-docs" ? docsChangeSet(docsDir, anchor) : null;
+    if (changes?.recoveredAnchor !== undefined) {
+        log(
+            "[dreamer] maintain-docs: stored checkpoint was no longer a commit; restarted from the docs files' last commit, if any",
+        );
+    }
     const existingDocs =
         task === "maintain-docs"
             ? {
@@ -1919,6 +2182,35 @@ async function runAgenticTask(
     let childSessionId: string | null = null;
     let promptSettled = false;
     let expiredArchived = 0;
+    const hiddenUsages: HiddenCompletion["usage"][] = [];
+    let invocationRecorded = false;
+    const recordInvocation = (
+        status: ReturnType<typeof failedInvocationStatus> | "completed",
+        messages?: unknown[],
+        error?: unknown,
+    ): void => {
+        if (deps.manualShutdown?.aborted || !parent || !childSessionId || invocationRecorded)
+            return;
+        invocationRecorded = true;
+        recordChildInvocation({
+            db,
+            parentSessionId: parent,
+            harness: deps.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
+            subagent: "dreamer",
+            task,
+            startedAt: invocationStartedAt,
+            status,
+            messages,
+            tokens:
+                deps.hiddenCompletionExecutor?.capabilities.harness === "opencode2" &&
+                hiddenUsages.length
+                    ? sumCompletionUsages(hiddenUsages)
+                    : undefined,
+            attemptedModel: config.model,
+            configuredModels: config.fallbackModels,
+            error,
+        });
+    };
     try {
         // Curate owns the TTL lifecycle transition. It runs after the memory-domain
         // lease heartbeat starts and uses the same authority-specific archive path
@@ -1943,6 +2235,7 @@ async function runAgenticTask(
             );
             curateMemories = scope?.memories ?? [];
             curateCategory = scope?.category;
+            if (curateCategory) helpers.onCurateCategory(curateCategory);
             log(
                 `[dreamer] curate pool: category=${curateCategory ?? "none"} in_scope=${curateMemories.length} expired_archived=${expiredArchived}`,
             );
@@ -1965,9 +2258,12 @@ async function runAgenticTask(
             return { status: "completed", detail: reason };
         }
         if (task === "maintain-docs" && changes && (changes.unchanged || !changes.relevant)) {
+            // An empty recovery keeps the first-run skip message even though HEAD is known.
             const reason = changes.unchanged
                 ? "no commits since last run"
-                : "diff does not describe a documented area";
+                : changes.recoveredAnchor !== undefined
+                  ? "no relevant commits or no git repository"
+                  : "diff does not describe a documented area";
             helpers.recordRun("completed", null, { progress: reason });
             return {
                 status: "completed",
@@ -1978,11 +2274,16 @@ async function runAgenticTask(
         if (task === "maintain-docs" && hasCurrentDocsProposal(docsDir)) {
             const reason = "pending proposal matches current docs";
             helpers.recordRun("completed", null, { progress: reason });
+            // Replace a stale checkpoint without marking the deferred changes as reviewed.
             return {
                 status: "completed",
                 detail: reason,
-                ...(changes
-                    ? { schedulePatch: { taskStateJson: JSON.stringify({ head: changes.head }) } }
+                ...(changes?.recoveredAnchor
+                    ? {
+                          schedulePatch: {
+                              taskStateJson: JSON.stringify({ head: changes.recoveredAnchor }),
+                          },
+                      }
                     : {}),
             };
         }
@@ -1999,9 +2300,18 @@ async function runAgenticTask(
             task === "curate"
                 ? curateChunks
                 : [{ memories: [] as CuratePromptMemory[], crossChunkCandidates: [] as string[] }];
-        const completedActions: string[] = [];
+        const curateOperations = emptyCurateMemoryOperations();
+        const harness = getHarness();
+        const curateMemoryTool =
+            harness === "pi" || harness === "omp"
+                ? CTX_MEMORY_TOOL_NAME
+                : CTX_MEMORY_CURATE_TOOL_NAME;
+        const taskSystemPrompt =
+            task === "maintain-docs"
+                ? MAINTAIN_DOCS_SYSTEM_PROMPT
+                : buildCurateSystemPrompt(curateMemoryTool);
         let curateRefused = 0;
-        let run: { output: unknown[]; validated: string | CurateValidatedOutput } = {
+        let run: { output: unknown[]; validated: string | CurateMemoryOperationSummary } = {
             output: [],
             validated: "",
         };
@@ -2033,6 +2343,7 @@ async function runAgenticTask(
                               category: curateCategory,
                               memories: batch.memories,
                               crossChunkCandidates: batch.crossChunkCandidates,
+                              memoryTool: curateMemoryTool,
                           }
                         : undefined,
             });
@@ -2045,12 +2356,17 @@ async function runAgenticTask(
                     system:
                         task === "maintain-docs"
                             ? MAINTAIN_DOCS_SYSTEM_PROMPT
-                            : curateSystemPromptForDomain(memoryDomain),
+                            : memoryDomain === "ongoing-interaction"
+                              ? curateSystemPromptForDomain(memoryDomain)
+                              : taskSystemPrompt,
                     prompt: taskPrompt,
                     title: `magic-context-dream-${task}`,
                     callContext: `dreamer:${task}`,
                     metadata: { tokenBudget: config.tokenBudget, onBudgetUpdate },
                     allowEmpty: task === "curate",
+                    onOpened: (sessionId) => {
+                        childSessionId = sessionId;
+                    },
                     model: config.model,
                     fallbackModels: config.fallbackModels,
                     language: task === "curate" ? (config.language ?? deps.language) : undefined,
@@ -2058,22 +2374,17 @@ async function runAgenticTask(
                         Math.max(0, deadline - Date.now()),
                         config.timeoutMinutes * 60 * 1000,
                     ),
-                    signal: abortController.signal,
-                    parse: (text, completion): string | CurateValidatedOutput => {
+                    signal: deps.manualShutdown
+                        ? AbortSignal.any([deps.manualShutdown, abortController.signal])
+                        : abortController.signal,
+                    parse: (text, completion): string | CurateMemoryOperationSummary => {
+                        if (task === "maintain-docs") parseDocsProposalOutput(text);
                         if (task !== "curate") return text;
-                        const memoryOperations = inspectCurateMemoryOperations(completion.messages);
-                        if (text) validateCurateAssistantText(text);
-                        if (
-                            memoryOperations.totalCalls > 0 &&
-                            memoryOperations.completedActions.length === 0
-                        )
-                            throw new Error("Curate returned no completed ctx_memory tool result.");
-                        if (!text && memoryOperations.completedActions.length === 0)
-                            throw new Error("Dreamer returned no assistant output.");
-                        return { text: text || null, memoryOperations };
+                        return validateCurateOutput(completion.messages, text, "hidden");
                     },
                 });
                 childSessionId = hidden.childSessionId;
+                hiddenUsages.push(hidden.completion.usage);
                 run = { output: hidden.completion.messages ?? [], validated: hidden.validated };
                 promptSettled = true;
             } else {
@@ -2104,14 +2415,16 @@ async function runAgenticTask(
                         body: {
                             // Each agentic task gets its OWN scoped agent + system prompt so
                             // it never sees another task's tools/rules: curate runs on the
-                            // base `dreamer` (ctx_memory only, no codebase tools);
+                            // base `dreamer` (memory tools only, no codebase tools);
                             // maintain-docs uses a locked read-only agent; the host validates final text.
                             agent: task === "maintain-docs" ? DREAMER_DOCS_AGENT : DREAMER_AGENT,
                             system:
                                 task === "maintain-docs"
-                                    ? MAINTAIN_DOCS_SYSTEM_PROMPT
+                                    ? taskSystemPrompt
                                     : withContentLanguageDirective(
-                                          curateSystemPromptForDomain(memoryDomain),
+                                          memoryDomain === "ongoing-interaction"
+                                              ? curateSystemPromptForDomain(memoryDomain)
+                                              : taskSystemPrompt,
                                           config.language ?? deps.language,
                                       ),
                             ...modelBodyField(config.model),
@@ -2144,34 +2457,25 @@ async function runAgenticTask(
                                 preferResponseOnMissingData: true,
                             });
                         },
-                        validateOutput: (messages): string | CurateValidatedOutput => {
+                        validateOutput: (messages): string | CurateMemoryOperationSummary => {
                             const text = extractLatestAssistantText(messages);
                             if (task !== "curate") {
                                 if (!text) throw new Error("Dreamer returned no assistant output.");
+                                if (task === "maintain-docs") parseDocsProposalOutput(text);
                                 return text;
                             }
 
-                            const memoryOperations = inspectCurateMemoryOperations(messages);
-                            if (text) validateCurateAssistantText(text);
-                            if (memoryOperations.completedActions.length > 0) {
-                                return { text, memoryOperations };
-                            }
-                            if (!text) throw new Error("Dreamer returned no assistant output.");
-                            if (memoryOperations.totalCalls > 0) {
-                                throw new Error(
-                                    "Curate returned no completed ctx_memory tool result.",
-                                );
-                            }
-                            return { text, memoryOperations };
+                            return validateCurateOutput(messages, text, "child");
                         },
                     },
                 );
                 promptSettled = true;
             }
-            if (task === "curate") {
-                completedActions.push(
-                    ...(run.validated as CurateValidatedOutput).memoryOperations.completedActions,
-                );
+            deps.manualShutdown?.throwIfAborted();
+            if (typeof run.validated !== "string") {
+                curateOperations.totalCalls += run.validated.totalCalls;
+                curateOperations.completedActions.push(...run.validated.completedActions);
+                curateOperations.refusals.push(...run.validated.refusals);
                 curateRefused += takeCurateSafetyRefusalCount(childSessionId ?? "");
             }
             if (childSessionId && !deps.hiddenCompletionExecutor) {
@@ -2187,53 +2491,34 @@ async function runAgenticTask(
                 childSessionId = null;
             }
         }
-        if (task === "curate")
-            run.validated = {
-                text: null,
-                memoryOperations: { totalCalls: completedActions.length, completedActions },
-            };
-
         if (leaseLost) throw new Error("Dream lease lost during task");
 
         if (curateRefused > 0) {
             helpers.reportProgress(curateRefused, curateRefused);
             log(`[dreamer] curate safety summary: refused=${curateRefused}`);
         }
+        const unrecognised = unrecognisedCurateOperations(curateOperations);
+        if (unrecognised > 0) log(`[dreamer] curate result summary: unrecognised=${unrecognised}`);
 
-        if (parent) {
-            recordChildInvocation({
-                db,
-                parentSessionId: parent,
-                harness: "opencode",
-                subagent: "dreamer",
-                task,
-                startedAt: invocationStartedAt,
-                status: "completed",
-                messages: run.output,
-            });
-        }
+        recordInvocation("completed", run.output);
 
         if (task === "maintain-docs" && docsHashes && changes) {
             try {
-                if (run.validated === "[]") {
-                    helpers.recordRun("completed", null, { progress: "no corrections proposed" });
-                    return {
-                        status: "completed",
-                        detail: "no corrections proposed",
-                        schedulePatch: { taskStateJson: JSON.stringify({ head: changes.head }) },
-                    };
-                }
-                const path = writeDocsProposal(
+                const { path, dropped } = writeDocsProposal(
                     docsDir,
                     String(run.validated),
                     config.docsMaxTokens ?? 12000,
                     docsHashes,
                     changes.head,
                 );
-                helpers.recordRun("completed", null, { progress: `proposal: ${path}` });
+                const outcome = path ? `proposal: ${path}` : "no corrections proposed";
+                const detail = dropped.length
+                    ? `${outcome}; dropped ${dropped.map(({ index, reason }) => `entry ${index + 1}: ${reason}`).join("; ")}`
+                    : outcome;
+                helpers.recordRun("completed", null, { progress: detail });
                 return {
                     status: "completed",
-                    detail: `proposal: ${path}`,
+                    detail,
                     schedulePatch: { taskStateJson: JSON.stringify({ head: changes.head }) },
                 };
             } catch (error) {
@@ -2244,8 +2529,6 @@ async function runAgenticTask(
             }
         }
 
-        const curateOutput =
-            task === "curate" ? (run.validated as CurateValidatedOutput) : undefined;
         const curateScopeProgress =
             task === "curate" && curateCategory && curateMemories
                 ? `curate: ${curateCategory} (${curateMemories.length})`
@@ -2253,10 +2536,10 @@ async function runAgenticTask(
         const progress = [
             curateScopeProgress,
             expiredArchived > 0 ? formatExpiredArchiveProgress(expiredArchived) : null,
-            curateOutput && curateOutput.memoryOperations.completedActions.length > 0
-                ? formatCurateMemoryOperations(curateOutput.memoryOperations.completedActions)
+            formatCurateMemoryOperations(curateOperations),
+            curateRefused > 0 && !curateOperations.refusals.length
+                ? `curate: refused ${curateRefused} unsafe mutation(s)`
                 : null,
-            curateRefused > 0 ? `curate: refused ${curateRefused} unsafe mutation(s)` : null,
         ]
             .filter((value): value is string => Boolean(value))
             .join("; ");
@@ -2288,7 +2571,7 @@ async function runAgenticTask(
             ...(curateCategory
                 ? {
                       schedulePatch: {
-                          taskStateJson: curateTaskStateAfterSuccess(
+                          taskStateJson: curateTaskStateAfterCategoryTurn(
                               db,
                               projectIdentity,
                               curateCategory,
@@ -2298,6 +2581,13 @@ async function runAgenticTask(
                   }
                 : {}),
         };
+    } catch (error) {
+        recordInvocation(
+            abortController.signal.aborted ? "aborted" : failedInvocationStatus(error),
+            undefined,
+            error,
+        );
+        throw error;
     } finally {
         heartbeat.stop();
         if (childSessionId) takeCurateSafetyRefusalCount(childSessionId);

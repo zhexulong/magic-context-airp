@@ -1,10 +1,15 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import * as localPooling from "../../features/magic-context/memory/local-embedding-pooling";
 import * as projectIdentity from "../../features/magic-context/memory/project-identity";
 import * as registry from "../../features/magic-context/project-embedding-registry";
+import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import * as bootstrap from "../../plugin/embedding-bootstrap";
 import type { Database } from "../../shared/sqlite";
+import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import type { RecompProgress } from "./compartment-runner-types";
 import { runEmbedHistoryDrain } from "./embed-history-runner";
 import { embedRunStateBySession } from "./embed-session-state";
@@ -51,6 +56,51 @@ function deps(progress: Map<string, RecompProgress>) {
 }
 
 describe("runEmbedHistoryDrain", () => {
+    it("starts with legacy mean pooling when the local metadata fetch fails", async () => {
+        const { dir } = createTestTempDir("oc-embed-offline-");
+        const model = "fixtures/oc-offline-pooling";
+        const db = openDatabase(join(dir, "context.db"));
+        writeFileSync(
+            join(dir, "magic-context.jsonc"),
+            JSON.stringify({ embedding: { provider: "local", model } }),
+        );
+        localPooling.__setLocalEmbeddingPoolingForTests(
+            model,
+            localPooling.UNRESOLVED_LOCAL_EMBEDDING_POOLING,
+        );
+        const fetchMetadata = spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+        const embed = spyOn(registry, "embedSessionCompartmentChunks").mockImplementation(
+            async (_db, identity) => {
+                expect(fetchMetadata).toHaveBeenCalledTimes(1);
+                expect(registry.getProjectEmbeddingSnapshot(identity)).toMatchObject({
+                    provider: "local",
+                    historyEnabled: true,
+                });
+                expect(localPooling.getCachedLocalEmbeddingPooling(model)).toMatchObject({
+                    status: "unresolved",
+                    pooling: "mean",
+                });
+                return { status: "done", embedded: 1, total: 1, failed: 0 };
+            },
+        );
+        try {
+            expect(
+                await runEmbedHistoryDrain(
+                    { db, resolveDirectory: () => dir, recompProgressBySession: new Map() },
+                    "oc-offline-pooling-session",
+                ),
+            ).toBe("Embedded 1 compartment of history for semantic search.");
+            expect(embed).toHaveBeenCalledTimes(1);
+        } finally {
+            embed.mockRestore();
+            fetchMetadata.mockRestore();
+            registry._resetProjectEmbeddingRegistryForTests();
+            localPooling.__resetLocalEmbeddingPoolingForTests();
+            closeDatabase();
+            cleanupTestTempDir(dir);
+        }
+    });
+
     it("leaves a failed progress entry, not a running one, when the drain throws", async () => {
         stubProjectResolution();
         const embed = spyOn(registry, "embedSessionCompartmentChunks");
@@ -82,8 +132,6 @@ describe("runEmbedHistoryDrain", () => {
         const embed = spyOn(registry, "embedSessionCompartmentChunks");
         embed.mockImplementation(async (_db, _identity, _session, options) => {
             if (options?.signal) signals.push(options.signal);
-            // Let the competing start run to completion before this drain reads its signal.
-            await new Promise((resolve) => setTimeout(resolve, 10));
             return options?.signal?.aborted
                 ? { status: "aborted" as const, embedded: 1, total: 4, failed: 0 }
                 : { status: "done" as const, embedded: 3, total: 4, failed: 0 };
@@ -93,11 +141,17 @@ describe("runEmbedHistoryDrain", () => {
 
         const first = runEmbedHistoryDrain(deps(progress), "ses-race");
         const second = runEmbedHistoryDrain(deps(progress), "ses-race");
-        finishRegistration();
 
-        expect(await second).toBe("Embedding is already running for this session.");
+        try {
+            // While the first registration is held, the competing start must
+            // return without requesting project registration again.
+            expect(registrations()).toBe(1);
+            expect(await second).toBe("Embedding is already running for this session.");
+        } finally {
+            finishRegistration();
+            await Promise.allSettled([first, second]);
+        }
         expect(await first).toBe("Embedded 3 compartments of history for semantic search.");
-        expect(registrations()).toBe(1);
         expect(signals).toHaveLength(1);
         expect(signals[0]?.aborted).toBe(false);
     });

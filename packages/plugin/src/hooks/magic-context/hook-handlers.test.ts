@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, jest, mock, spyOn, test } from "bun:test";
 
 import { __resetMessageIndexAsyncForTests } from "../../features/magic-context/message-index-async";
 import { runMigrations } from "../../features/magic-context/migrations";
@@ -45,6 +45,7 @@ function createTestHook(db: Database): ReturnType<typeof createToolExecuteAfterH
 }
 
 describe("createToolExecuteAfterHook todo snapshots", () => {
+    const PREVIOUS_TODO_STATE = '[{"content":"Older plan","status":"pending","priority":"medium"}]';
     test("native task hook surfaces an empty completed child result", async () => {
         const db = createTestDb();
         try {
@@ -241,60 +242,102 @@ describe("createToolExecuteAfterHook todo snapshots", () => {
         }
     });
 
-    test("foreign todowrite statuses leave state unchanged", async () => {
+    test("a custom status such as blocked replaces the snapshot", async () => {
         const db = createTestDb();
         try {
             const hook = createTestHook(db);
-            updateSessionMeta(db, "ses-foreign", { lastTodoState: "[]" });
+            updateSessionMeta(db, "ses-blocked", { lastTodoState: PREVIOUS_TODO_STATE });
 
             await hook({
                 tool: "todowrite",
-                sessionID: "ses-foreign",
-                args: { todos: [{ content: "Third-party", status: "done" }] },
+                sessionID: "ses-blocked",
+                args: {
+                    todos: [
+                        { content: "Wait for review", status: "blocked", priority: "high" },
+                        { content: "Third-party", status: "done" },
+                    ],
+                },
             });
 
-            expect(getOrCreateSessionMeta(db, "ses-foreign").lastTodoState).toBe("[]");
+            expect(getOrCreateSessionMeta(db, "ses-blocked").lastTodoState).toBe(
+                '[{"content":"Wait for review","status":"blocked","priority":"high"},' +
+                    '{"content":"Third-party","status":"done","priority":"medium"}]',
+            );
         } finally {
             closeQuietly(db);
         }
     });
 
-    test("missing or non-array todowrite todos leave state unchanged", async () => {
+    test("a custom priority replaces the snapshot", async () => {
         const db = createTestDb();
         try {
             const hook = createTestHook(db);
-            updateSessionMeta(db, "ses-malformed", { lastTodoState: "[]" });
+            updateSessionMeta(db, "ses-priority", { lastTodoState: PREVIOUS_TODO_STATE });
 
             await hook({
                 tool: "todowrite",
-                sessionID: "ses-malformed",
-                args: {},
-            });
-            await hook({
-                tool: "todowrite",
-                sessionID: "ses-malformed",
-                args: { todos: { content: "Not an array", status: "pending" } },
+                sessionID: "ses-priority",
+                args: { todos: [{ content: "Hotfix", status: "pending", priority: "urgent" }] },
             });
 
-            expect(getOrCreateSessionMeta(db, "ses-malformed").lastTodoState).toBe("[]");
+            expect(getOrCreateSessionMeta(db, "ses-priority").lastTodoState).toBe(
+                '[{"content":"Hotfix","status":"pending","priority":"urgent"}]',
+            );
         } finally {
             closeQuietly(db);
         }
     });
 
-    test("malformed todowrite args leave state unchanged", async () => {
+    test("todowrite lists that can't be read clear the snapshot", async () => {
+        const unreadableArgs: Array<{ label: string; args: Record<string, unknown> }> = [
+            { label: "missing todos", args: {} },
+            { label: "non-array todos", args: { todos: { content: "Not an array" } } },
+            { label: "missing status", args: { todos: [{ content: "Missing status" }] } },
+            { label: "empty status", args: { todos: [{ content: "Empty", status: "" }] } },
+            { label: "non-string content", args: { todos: [{ content: 7, status: "pending" }] } },
+        ];
+        for (const { label, args } of unreadableArgs) {
+            const db = createTestDb();
+            try {
+                const hook = createTestHook(db);
+                updateSessionMeta(db, "ses-unreadable", { lastTodoState: PREVIOUS_TODO_STATE });
+
+                await hook({ tool: "todowrite", sessionID: "ses-unreadable", args });
+
+                expect({
+                    label,
+                    state: getOrCreateSessionMeta(db, "ses-unreadable").lastTodoState,
+                }).toEqual({ label, state: "[]" });
+            } finally {
+                closeQuietly(db);
+            }
+        }
+    });
+
+    test("rust mode forwards a cleared snapshot to the module", async () => {
         const db = createTestDb();
         try {
-            const hook = createTestHook(db);
-            updateSessionMeta(db, "ses-malformed", { lastTodoState: "[]" });
+            const calls: Array<{ sessionId: string; stateJson: string; ownerMessageId: string }> =
+                [];
+            const hook = createToolExecuteAfterHook({
+                db,
+                channel1StateBySession: new Map(),
+                transformMode: "rust",
+                todoStateSet: async (input) => {
+                    calls.push(input);
+                },
+            });
+            updateSessionMeta(db, "ses-rust-clear", { lastTodoState: PREVIOUS_TODO_STATE });
 
             await hook({
                 tool: "todowrite",
-                sessionID: "ses-malformed",
-                args: { todos: [{ content: "Missing status" }] },
+                sessionID: "ses-rust-clear",
+                args: { todos: [{ content: "Empty", status: "" }], owner_message_id: "msg-owner" },
             });
 
-            expect(getOrCreateSessionMeta(db, "ses-malformed").lastTodoState).toBe("[]");
+            expect(calls).toEqual([
+                { sessionId: "ses-rust-clear", stateJson: "[]", ownerMessageId: "msg-owner" },
+            ]);
         } finally {
             closeQuietly(db);
         }
@@ -307,6 +350,7 @@ describe("createEventHook incremental indexing", () => {
         const db = createTestDb();
         const sessionId = "ses-streaming-index";
         let partReads = 0;
+        const read = Promise.withResolvers<void>();
         const rawMessage = {
             id: "msg-streaming",
             ordinal: 1,
@@ -333,13 +377,16 @@ describe("createEventHook incremental indexing", () => {
             lastHeuristicsTurnId: new Map(),
             readIncrementalMessage: () => {
                 partReads += 1;
+                read.resolve();
                 return rawMessage;
             },
             client: undefined as never,
         });
 
         try {
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
             for (let index = 0; index < 8; index += 1) {
+                if (index > 0) jest.advanceTimersByTime(20);
                 await hook({
                     event: {
                         type: "message.updated",
@@ -353,12 +400,18 @@ describe("createEventHook incremental indexing", () => {
                         },
                     },
                 });
-                await new Promise((resolve) => setTimeout(resolve, 20));
             }
-            await new Promise((resolve) => setTimeout(resolve, 140));
+            // The whole burst exceeded one settle window, but the latest update
+            // is what sets the deadline for the authoritative read.
+            jest.advanceTimersByTime(99);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(partReads).toBe(0);
+            jest.advanceTimersByTime(1);
+            await read.promise;
 
             expect(partReads).toBe(1);
         } finally {
+            jest.useRealTimers();
             clearProvider();
             __resetMessageIndexAsyncForTests();
             closeQuietly(db);
@@ -747,7 +800,7 @@ describe("createChatMessageHook variant-change flush is provider-aware", () => {
 
     // Pins current behavior on the Anthropic family. Deleting the predicate
     // call (so the gate always takes the TRUE arm) must leave this test green.
-    test("anthropic provider: variant flip signals all three sets + clears lastHeuristicsTurnId", async () => {
+    test("older Claude: variant flip signals all three sets + clears lastHeuristicsTurnId", async () => {
         const sets = freshSets();
         sets.lastHeuristicsTurnId.set("ses", "turn-1");
         const { hook, db } = makeHook(sets);
@@ -755,12 +808,12 @@ describe("createChatMessageHook variant-change flush is provider-aware", () => {
             await hook({
                 sessionID: "ses",
                 variant: "low",
-                model: { providerID: "anthropic", modelID: "claude" },
+                model: { providerID: "anthropic", modelID: "claude-opus-4-1" },
             });
             await hook({
                 sessionID: "ses",
                 variant: "high",
-                model: { providerID: "anthropic", modelID: "claude" },
+                model: { providerID: "anthropic", modelID: "claude-opus-4-1" },
             });
 
             expect(sets.historyRefreshSessions.has("ses")).toBe(true);
@@ -1021,7 +1074,7 @@ describe("createToolExecuteAfterHook Channel-1 dampening", () => {
                         call[0] === sessionId && String(call[1]).startsWith("channel1 evaluation:"),
                 )
                 .map((call) => String(call[1]));
-            expect(evaluations).toHaveLength(4);
+            expect(evaluations).toHaveLength(3);
             for (const evaluation of evaluations) {
                 expect(evaluation).toContain(" U=");
                 expect(evaluation).toContain(" T=");

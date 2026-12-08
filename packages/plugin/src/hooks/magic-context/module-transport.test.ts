@@ -2,7 +2,7 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { SingleStoreMigrationRequiredError } from "./single-store-refusal";
 /// <reference types="bun-types" />
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
@@ -122,6 +122,37 @@ function deferred<T = void>(): {
     });
     return { promise, resolve, reject };
 }
+
+function freezeTransportTime() {
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+}
+
+function flushTransport() {
+    return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function settlementOf(call: Promise<unknown>) {
+    let settled = false;
+    const finish = () => {
+        settled = true;
+    };
+    void call.then(finish, finish);
+    return () => settled;
+}
+
+async function assertTransportDeadline(call: Promise<unknown>, deadline: number) {
+    const settled = settlementOf(call);
+    await flushTransport();
+    jest.advanceTimersByTime(deadline - 1);
+    await flushTransport();
+    expect(settled()).toBe(false);
+    jest.advanceTimersByTime(1);
+    await flushTransport();
+    expect(settled()).toBe(true);
+}
+
+afterEach(() => jest.useRealTimers());
 
 describe("SubcModuleTransport", () => {
     it("serializes management dispatch from the call method over the real socket and preserves facade envelopes", async () => {
@@ -687,6 +718,7 @@ describe("SubcModuleTransport", () => {
     });
 
     it("bounds a half-open transform route without retrying", async () => {
+        freezeTransportTime();
         const timeoutMs = 30;
         const transport = new SubcModuleTransport(
             "unused-connection-file",
@@ -715,8 +747,6 @@ describe("SubcModuleTransport", () => {
             internals.client = client;
             return client;
         };
-        const startedAt = performance.now();
-
         const failure = transport.call({
             sessionId: "session-half-open-client",
             projectRoot: "/workspace/project",
@@ -724,13 +754,14 @@ describe("SubcModuleTransport", () => {
             body: { method: "transform", v: 1 },
         });
 
+        await assertTransportDeadline(failure, timeoutMs);
         await expect(failure).rejects.toMatchObject({ code: "ETIMEDOUT" });
-        expect(performance.now() - startedAt).toBeLessThan(1_000);
         expect(connectionCount).toBe(1);
         expect(routeOpenCount).toBe(1);
     });
 
     it("bounds a hung transform without a fresh-connection resend", async () => {
+        freezeTransportTime();
         const timeoutMs = 30;
         const transport = new SubcModuleTransport(
             "unused-connection-file",
@@ -761,8 +792,6 @@ describe("SubcModuleTransport", () => {
             internals.client = client;
             return client;
         };
-        const startedAt = performance.now();
-
         const failure = transport.call({
             sessionId: "session-hung-client",
             projectRoot: "/workspace/project",
@@ -770,11 +799,11 @@ describe("SubcModuleTransport", () => {
             body: { method: "transform", v: 1 },
         });
 
+        await assertTransportDeadline(failure, timeoutMs);
         await expect(failure).rejects.toMatchObject({
             code: "transform_transport_interrupted",
             cause: { code: "ETIMEDOUT" },
         });
-        expect(performance.now() - startedAt).toBeLessThan(1_000);
         expect(connectionCount).toBe(1);
         expect(requestCount).toBe(1);
         const interrupted = await failure.catch((error: Error) => error);
@@ -844,6 +873,24 @@ describe("SubcModuleTransport", () => {
     });
 
     it("fails a completed-series deadline without reconnecting or retrying", async () => {
+        let now = 1_000;
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        const scheduled = Promise.withResolvers<void>();
+        let expire!: () => void;
+        const realTimeout = globalThis.setTimeout;
+        const schedule = ((
+            callback: (...args: unknown[]) => void,
+            ms?: number,
+            ...args: unknown[]
+        ) => {
+            if (ms !== 25) return realTimeout(callback, ms, ...args);
+            expire = () => callback(...args);
+            scheduled.resolve();
+            const handle = realTimeout(() => {}, 0);
+            clearTimeout(handle);
+            return handle;
+        }) as typeof setTimeout;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(schedule);
         const transport = new SubcModuleTransport("unused-connection-file", "magic-context", 1_000);
         const route = { channel: 8, epoch: 88 } as RouteHandle;
         let requestCount = 0;
@@ -874,8 +921,8 @@ describe("SubcModuleTransport", () => {
             generation: 0,
         });
 
-        await expect(
-            transport.call({
+        try {
+            const pending = transport.call({
                 sessionId: "session-execute-timeout",
                 projectRoot: "/workspace/project",
                 method: "transform",
@@ -883,11 +930,20 @@ describe("SubcModuleTransport", () => {
                 generationSensitive: true,
                 attemptClass: "transform_series_execute",
                 timeoutMs: 25,
-            }),
-        ).rejects.toMatchObject({ code: "ETIMEDOUT" });
-        expect(requestCount).toBe(1);
-        expect(closeCount).toBe(0);
-        expect(internals.client).toBe(client);
+            });
+            void pending.catch(() => {});
+            await scheduled.promise;
+            expect(requestCount).toBe(1);
+            now += 25;
+            expire();
+            await expect(pending).rejects.toMatchObject({ code: "ETIMEDOUT" });
+            expect(requestCount).toBe(1);
+            expect(closeCount).toBe(0);
+            expect(internals.client).toBe(client);
+        } finally {
+            timer.mockRestore();
+            clock.mockRestore();
+        }
     });
 
     it.each([
@@ -1485,6 +1541,15 @@ describe("SubcModuleTransport", () => {
 });
 
 describe("connection backoff in-pass wait", () => {
+    let random: ReturnType<typeof spyOn<typeof Math, "random">>;
+
+    afterEach(() => random?.mockRestore());
+
+    function freezeBackoffTime() {
+        freezeTransportTime();
+        random = spyOn(Math, "random").mockReturnValue(0.5);
+    }
+
     function makeBackoffTransport(): {
         transport: SubcModuleTransport;
         internals: {
@@ -1518,52 +1583,45 @@ describe("connection backoff in-pass wait", () => {
     }
 
     it("waits out an under-budget backoff remainder and serves the pass", async () => {
+        freezeBackoffTime();
         const { transport, internals, connectCount } = makeBackoffTransport();
         // A latch armed by an earlier failure with only 300ms left — far under
         // the wait budget. The pass must wait and connect, not fail.
         internals.nextProbeMs = Date.now() + 300;
-        const startedAt = performance.now();
-
-        await expect(
-            transport.call({
-                sessionId: "session-backoff-wait",
-                projectRoot: "/workspace/project",
-                method: "transform",
-                body: { method: "transform", v: 1, session_id: "session-backoff-wait" },
-            }),
-        ).resolves.toEqual({ result: { sessionId: "session-backoff-wait" } });
-
-        const elapsedMs = performance.now() - startedAt;
-        expect(elapsedMs).toBeGreaterThanOrEqual(280);
-        // Remainder plus jitter only — no retry ladder, no budget overrun.
-        expect(elapsedMs).toBeLessThan(1_000);
+        const call = transport.call({
+            sessionId: "session-backoff-wait",
+            projectRoot: "/workspace/project",
+            method: "transform",
+            body: { method: "transform", v: 1, session_id: "session-backoff-wait" },
+        });
+        // The 300ms remainder plus 50ms of fixed jitter takes one wait, not a series of retries.
+        await assertTransportDeadline(call, 350);
+        expect(await call).toEqual({ result: { sessionId: "session-backoff-wait" } });
         expect(connectCount()).toBe(1);
     });
 
     it("fails fast when the backoff remainder exceeds the wait budget", async () => {
+        freezeBackoffTime();
         const { transport, internals, connectCount } = makeBackoffTransport();
         internals.nextProbeMs = Date.now() + 20_000;
-        const startedAt = performance.now();
-
-        await expect(
-            transport.call({
-                sessionId: "session-backoff-over-budget",
-                projectRoot: "/workspace/project",
-                method: "transform",
-                body: { method: "transform", v: 1 },
-            }),
-        ).rejects.toMatchObject({ code: "SUBC_CONNECTION_BACKOFF" });
-
-        expect(performance.now() - startedAt).toBeLessThan(1_000);
+        const call = transport.call({
+            sessionId: "session-backoff-over-budget",
+            projectRoot: "/workspace/project",
+            method: "transform",
+            body: { method: "transform", v: 1 },
+        });
+        const settled = settlementOf(call);
+        await flushTransport();
+        expect(settled()).toBe(true);
+        await expect(call).rejects.toMatchObject({ code: "SUBC_CONNECTION_BACKOFF" });
         expect(connectCount()).toBe(0);
     });
 
     it("does not serialize sibling sessions behind one session's backoff wait", async () => {
+        freezeBackoffTime();
         const { transport, internals, connectCount } = makeBackoffTransport();
         internals.nextProbeMs = Date.now() + 500;
-        const startedAt = performance.now();
-
-        const [responseA, responseB] = await Promise.all([
+        const calls = Promise.all([
             transport.call({
                 sessionId: "session-backoff-a",
                 projectRoot: "/workspace/project",
@@ -1578,21 +1636,19 @@ describe("connection backoff in-pass wait", () => {
             }),
         ]);
 
-        const wallMs = performance.now() - startedAt;
+        // Both wait 500ms plus 50ms of jitter, not two consecutive waits.
+        await assertTransportDeadline(calls, 550);
+        const [responseA, responseB] = await calls;
         expect(responseA).toEqual({ result: { sessionId: "session-backoff-a" } });
         expect(responseB).toEqual({ result: { sessionId: "session-backoff-b" } });
-        // Each pass waits on its own timer; a serialized (global) wait would pay
-        // the ~500ms remainder twice. The connection itself coalesces once.
-        expect(wallMs).toBeGreaterThanOrEqual(450);
-        expect(wallMs).toBeLessThan(900);
         expect(connectCount()).toBe(1);
     });
 
     it("stops waiting when the pass is aborted mid-backoff", async () => {
+        freezeBackoffTime();
         const { transport, internals, connectCount } = makeBackoffTransport();
         internals.nextProbeMs = Date.now() + 2_000;
         const controller = new AbortController();
-        const startedAt = performance.now();
         const call = transport.call({
             sessionId: "session-backoff-abort",
             projectRoot: "/workspace/project",
@@ -1600,10 +1656,15 @@ describe("connection backoff in-pass wait", () => {
             body: { method: "transform", v: 1 },
             signal: controller.signal,
         });
-        setTimeout(() => controller.abort(new Error("turn cancelled")), 50);
-
+        const settled = settlementOf(call);
+        await flushTransport();
+        jest.advanceTimersByTime(50);
+        await flushTransport();
+        expect(settled()).toBe(false);
+        controller.abort(new Error("turn cancelled"));
+        await flushTransport();
+        expect(settled()).toBe(true);
         await expect(call).rejects.toThrow("turn cancelled");
-        expect(performance.now() - startedAt).toBeLessThan(1_000);
         expect(connectCount()).toBe(0);
     });
 });
@@ -1789,8 +1850,18 @@ it("attributes encode, route, request issue, response wait and settlement on one
     const transport = new SubcModuleTransport("unused");
     const route = { channel: 7, epoch: 77 } as RouteHandle;
     const samples: import("./module-transport").ModuleCallTimings[] = [];
+    let now = 0;
+    let resolveResponse!: (response: { ok: boolean }) => void;
+    let signalRequestIssued!: () => void;
+    const requestIssued = new Promise<void>((resolve) => {
+        signalRequestIssued = resolve;
+    });
     const client = {
-        request: async (_route: RouteHandle, body: unknown, options: { binary?: boolean }) => {
+        request: (_route: RouteHandle, body: unknown, options: { binary?: boolean }) => {
+            const response = new Promise<{ ok: boolean }>((resolve) => {
+                resolveResponse = resolve;
+            });
+            signalRequestIssued();
             expect(body).toBeInstanceOf(Uint8Array);
             expect(options.binary).not.toBe(true);
             expect(decodedBody(body)).toEqual({
@@ -1798,8 +1869,7 @@ it("attributes encode, route, request issue, response wait and settlement on one
                 text: "🚀",
                 accept_reply_pages: true,
             });
-            await Bun.sleep(20);
-            return { ok: true };
+            return response;
         },
     } as unknown as SubcClient;
     const internals = transport as unknown as {
@@ -1813,32 +1883,37 @@ it("attributes encode, route, request issue, response wait and settlement on one
     };
     internals.client = client;
     internals.ensureRoute = async () => {
-        await Bun.sleep(10);
+        now += 10;
         return { client, route, routeKey: "timing", generation: 0 };
     };
-    const start = performance.now();
-    expect(
-        await transport.call({
+    __moduleTransportTest.setMonotonicClockForTests(() => now);
+    const startedAt = now;
+    try {
+        const pending = transport.call({
             sessionId: "timing",
             projectRoot: ".",
             method: "transform",
             body: { method: "transform", text: "🚀" },
             onTimings: (timings) => samples.push(timings),
-        }),
-    ).toEqual({ ok: true });
-    const elapsed = performance.now() - start;
-    expect(samples).toHaveLength(1);
-    expect(samples[0].route).toBeGreaterThanOrEqual(8);
-    expect(samples[0].responseWait).toBeGreaterThanOrEqual(18);
-    expect(Object.keys(samples[0]).sort()).toEqual([
-        "encode",
-        "issue",
-        "lane",
-        "responseWait",
-        "route",
-        "settle",
-    ]);
-    const sum = Object.values(samples[0]).reduce((a, b) => a + b, 0);
-    expect(sum).toBeLessThanOrEqual(elapsed);
-    expect(elapsed - sum).toBeLessThan(10);
+        });
+        await requestIssued;
+        now += 20;
+        resolveResponse({ ok: true });
+        expect(await pending).toEqual({ ok: true });
+
+        const elapsed = now - startedAt;
+        expect(samples).toHaveLength(1);
+        expect(samples[0]).toEqual({
+            lane: 0,
+            route: 10,
+            encode: 0,
+            issue: 0,
+            responseWait: 20,
+            settle: 0,
+        });
+        const sum = Object.values(samples[0]).reduce((a, b) => a + b, 0);
+        expect(sum).toBe(elapsed);
+    } finally {
+        __moduleTransportTest.setMonotonicClockForTests(null);
+    }
 });

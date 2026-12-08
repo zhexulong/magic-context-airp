@@ -6,9 +6,11 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-/// Digest of the system prompt, user prompt, and model sent to the provider.
+/// Digest of the system prompt, user prompt, and model sent to the provider,
+/// including the rule that when every message belongs to a compartment,
+/// unprocessed_from is the chunk's last ordinal plus one.
 const EXPECTED_REQUEST_DIGEST: &str =
-    "297ecdb7d65bd894b72d532032378d5c808e37e838fbd5209b01d5d9d4ab343b";
+    "d29ed9e8d91e031f44439bef9270f740e0bd556348e653a2e293ac47ee3085fe";
 
 /// Digest of the message array returned by a fold pass.
 const BASELINE_SERVED_DIGEST: &str =
@@ -18,8 +20,10 @@ const BASELINE_SERVED_DIGEST: &str =
 /// protected-tool policy fields were added.
 const BASELINE_META_DIGEST: &str =
     "6d9f28bd0253565e8175ad3d26a4f7e490b01d577f188c8299b0321ee502caeb";
-// Expected earlier-format metadata length before the two fields checked below.
-const BASELINE_META_BYTES: usize = 22_404;
+// Metadata length with last_execute_ordinal=0 (no output was distant yet),
+// excluding the additional fields checked below. With prose no longer counted
+// as reclaimable, its per-part and aggregate reclaimable counts serialize as zero.
+const BASELINE_META_BYTES: usize = 22_235;
 const ATTEMPT_FIELD: &str = ",\"producer_attempt\":0";
 // The saved nudge baseline includes the default keep counts for ctx_reduce and
 // todowrite. This fragment includes the comma that follows the first field.

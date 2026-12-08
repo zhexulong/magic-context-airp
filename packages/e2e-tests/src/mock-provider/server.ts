@@ -7,48 +7,63 @@
  * Supports each API's SSE stream plus single-shot JSON responses for direct probes.
  */
 
+import { LatestTurnThinkingValidator } from "./latest-turn-thinking";
+
 /**
- * Gap between keep-alive `ping` events while a `streamHoldMs` answer is held.
+ * Gap between keep-alive `ping` events while a streamed answer is held.
  * Shorter than the mock server's own idle timeout (Bun.serve closes a request
  * that sends nothing for 10 s).
  */
-import { LatestTurnThinkingValidator } from "./latest-turn-thinking";
-
 const STREAM_PING_INTERVAL_MS = 5_000;
 
 /**
  * Forward the first SSE event of `source` at once, send `ping` events while
- * `holdMs` elapses, then forward the rest. The request stays open the whole time.
+ * `hold` lasts (that many milliseconds, or until the promise resolves), then
+ * forward the rest. The request stays open the whole time.
  */
 function holdAfterFirstEvent(
     source: ReadableStream<Uint8Array>,
-    holdMs: number,
+    hold: number | Promise<void>,
 ): ReadableStream<Uint8Array> {
     const reader = source.getReader();
     const ping = new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n');
     let held = false;
+    let cancelled = false;
+    const disconnect = Promise.withResolvers<void>();
     return new ReadableStream<Uint8Array>({
         async pull(controller) {
             if (!held) {
                 const first = await reader.read();
+                if (cancelled) return;
                 if (first.done) {
                     controller.close();
                     return;
                 }
                 controller.enqueue(first.value);
                 held = true;
-                const until = Date.now() + holdMs;
-                while (Date.now() < until) {
-                    await Bun.sleep(Math.min(STREAM_PING_INTERVAL_MS, until - Date.now()));
-                    if (Date.now() < until) controller.enqueue(ping);
+                const timer = Promise.withResolvers<void>();
+                const release = typeof hold === "number" ? timer.promise : hold;
+                const timeout =
+                    typeof hold === "number" ? setTimeout(timer.resolve, hold) : undefined;
+                const keepAlive = setInterval(() => {
+                    if (!cancelled) controller.enqueue(ping);
+                }, STREAM_PING_INTERVAL_MS);
+                try {
+                    await Promise.race([release, disconnect.promise]);
+                } finally {
+                    clearTimeout(timeout);
+                    clearInterval(keepAlive);
                 }
                 return;
             }
             const next = await reader.read();
+            if (cancelled) return;
             if (next.done) controller.close();
             else controller.enqueue(next.value);
         },
         cancel(reason) {
+            cancelled = true;
+            disconnect.resolve();
             return reader.cancel(reason);
         },
     });
@@ -70,6 +85,14 @@ export interface MockResponse {
     openaiOutput?: unknown[];
     /** Simulate the Responses API ending at the provider's output-token limit. */
     openaiIncomplete?: boolean;
+    /**
+     * Test-only: stream each Responses `output_text` as several deltas, cut at
+     * these UTF-16 offsets (offsets outside the text are ignored). By default
+     * the whole text goes out as one delta. Used to check that a host that
+     * parses tags in the streamed text gets the same result when a tag is
+     * split across deltas.
+     */
+    openaiTextDeltaCuts?: readonly number[];
     /** Stop reason reported to the caller. */
     stop_reason?: "end_turn" | "tool_use" | "max_tokens" | "stop_sequence";
     /**
@@ -80,6 +103,12 @@ export interface MockResponse {
     /** Delay before responding (simulate slow historian). */
     delayMs?: number;
     /**
+     * Hold the response until this settles (after any `delayMs`). A test uses it
+     * to answer only after another event has happened, where a fixed delay would
+     * race that event on a slow machine.
+     */
+    until?: Promise<unknown>;
+    /**
      * Anthropic streams only: send the headers and `message_start` at once, then
      * hold the rest of the answer this long, sending a `ping` event every
      * `STREAM_PING_INTERVAL_MS`. Simulates a slow model that keeps its stream
@@ -87,6 +116,8 @@ export interface MockResponse {
      * default) never fire while the answer takes longer than that in total.
      */
     streamHoldMs?: number;
+    /** Anthropic streams only: send `message_start` immediately; hold the rest until released. */
+    streamHoldUntil?: Promise<void>;
     /** Optional model name echoed back in the response. Defaults to request's model. */
     model?: string;
     /**
@@ -113,18 +144,52 @@ export interface CapturedRequest {
     receivedAt: number;
     /** Exact provider request payload, before JSON parsing. */
     rawBody?: string;
-    /** Set when the mock has finished producing the response for this request. */
+    /** Set when scripted delay/gates before response construction have cleared. */
     responseCompletedAt?: number;
+    /** The full reply body was handed to the HTTP server, not necessarily read by the peer. */
+    replyFinishedAt?: number;
+    /** The HTTP server cancelled its read of the reply before the body finished. */
+    replyCancelledAt?: number;
     method: string;
     path: string;
     headers: Record<string, string>;
     body: {
         model?: string;
+        input?: unknown;
         messages?: Array<{ role: string; content: unknown }>;
         system?: unknown;
         tools?: unknown;
         [k: string]: unknown;
     };
+}
+
+function observeReply(response: Response, request: CapturedRequest): Response {
+    if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+        // JSON replies are already built in full. Leave their response framing alone.
+        request.replyFinishedAt = Date.now();
+        return response;
+    }
+
+    const reader = response.body.getReader();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            const chunk = await reader.read();
+            if (cancelled) return;
+            if (chunk.done) {
+                request.replyFinishedAt = Date.now();
+                controller.close();
+            } else {
+                controller.enqueue(chunk.value);
+            }
+        },
+        cancel(reason) {
+            cancelled = true;
+            request.replyCancelledAt = Date.now();
+            return reader.cancel(reason);
+        },
+    }, { highWaterMark: 0 });
+    return new Response(body, response);
 }
 
 export interface MockServerOptions {
@@ -207,6 +272,10 @@ export class MockProvider {
         this.thinkingValidator.resumeLegacy(scope, userTurns, returnedThinking);
     }
 
+    requestCount(): number {
+        return this.captured.length;
+    }
+
     /** All captured requests, in order. */
     requests(): CapturedRequest[] {
         return [...this.captured];
@@ -236,7 +305,12 @@ export class MockProvider {
 
         // Accept paths with and without /v1; AI SDK providers differ in how they join baseURL.
         const isMessages = url.pathname === "/messages" || url.pathname === "/v1/messages";
-        const isResponses = url.pathname === "/responses" || url.pathname === "/v1/responses";
+        // Oh My Pi's Codex provider appends /codex/responses to its base URL and
+        // speaks the same Responses stream.
+        const isResponses =
+            url.pathname === "/responses" ||
+            url.pathname === "/v1/responses" ||
+            url.pathname === "/codex/responses";
         const isChat =
             url.pathname === "/chat/completions" || url.pathname === "/v1/chat/completions";
 
@@ -269,6 +343,7 @@ export class MockProvider {
                 rawBody,
             };
             this.captured.push(captured);
+            const reply = (response: Response) => observeReply(response, captured);
 
             const scope = isMessages ? this.thinkingScope?.(body) : undefined;
             if (scope !== undefined) {
@@ -276,7 +351,7 @@ export class MockProvider {
                 if (error) {
                     captured.thinkingViolation = error;
                     captured.responseCompletedAt = Date.now();
-                    return Response.json({ type: "error", error: { type: "invalid_request_error", message: error } }, { status: 400 });
+                    return reply(Response.json({ type: "error", error: { type: "invalid_request_error", message: error } }, { status: 400 }));
                 }
             }
 
@@ -292,7 +367,7 @@ export class MockProvider {
             }
             const scripted = matcherResponse ?? this.responses.shift() ?? this.defaultResponse;
             if (!scripted) {
-                return new Response(
+                return reply(new Response(
                     JSON.stringify({
                         type: "error",
                         error: { type: "mock_error", message: "No scripted response available" },
@@ -301,14 +376,15 @@ export class MockProvider {
                         status: 500,
                         headers: { "content-type": "application/json" },
                     },
-                );
+                ));
             }
 
             if (scripted.delayMs && scripted.delayMs > 0) {
                 await Bun.sleep(scripted.delayMs);
             }
-            // Record completion after any scripted delay. Tests can therefore
-            // prove request overlap without making wall-clock claims.
+            if (scripted.until) await scripted.until;
+            // Quiescence and overlap checks use this point, when the scripted
+            // delay and gate have cleared, not when the reply stream finishes.
             captured.responseCompletedAt = Date.now();
 
             // Error response: emit an Anthropic-shaped error body with the
@@ -316,7 +392,7 @@ export class MockProvider {
             // because Anthropic itself returns non-SSE JSON errors even when
             // stream=true was requested.
             if (scripted.error) {
-                return new Response(
+                return reply(new Response(
                     JSON.stringify({
                         type: "error",
                         error: {
@@ -328,12 +404,12 @@ export class MockProvider {
                         status: scripted.error.status,
                         headers: { "content-type": "application/json" },
                     },
-                );
+                ));
             }
 
             const usage = scripted.usage;
             if (!usage) {
-                return new Response(
+                return reply(new Response(
                     JSON.stringify({
                         type: "error",
                         error: {
@@ -342,7 +418,7 @@ export class MockProvider {
                         },
                     }),
                     { status: 500, headers: { "content-type": "application/json" } },
-                );
+                ));
             }
 
             const content =
@@ -355,10 +431,10 @@ export class MockProvider {
                 (typeof body.model === "string" ? body.model : "mock-model");
 
             if (isResponses) {
-                return this.openAIResponsesResponse(body, scripted, usage, respModel, content);
+                return reply(this.openAIResponsesResponse(body, scripted, usage, respModel, content));
             }
             if (isChat) {
-                return this.openAIChatCompletionsResponse(scripted, usage, respModel);
+                return reply(this.openAIChatCompletionsResponse(scripted, usage, respModel));
             }
 
             const wantsStream = body.stream === true;
@@ -548,18 +624,18 @@ export class MockProvider {
                     },
                 });
 
-                const body =
-                    scripted.streamHoldMs && scripted.streamHoldMs > 0
-                        ? holdAfterFirstEvent(stream, scripted.streamHoldMs)
-                        : stream;
-                return new Response(body, {
+                const hold =
+                    scripted.streamHoldUntil ??
+                    (scripted.streamHoldMs && scripted.streamHoldMs > 0 ? scripted.streamHoldMs : 0);
+                const body = hold === 0 ? stream : holdAfterFirstEvent(stream, hold);
+                return reply(new Response(body, {
                     status: 200,
                     headers: {
                         "content-type": "text/event-stream",
                         "cache-control": "no-cache",
                         connection: "keep-alive",
                     },
-                });
+                }));
             }
 
             // Non-streaming fallback — rarely used by OpenCode but kept for direct tests.
@@ -579,10 +655,10 @@ export class MockProvider {
                 },
             };
 
-            return new Response(JSON.stringify(responseBody), {
+            return reply(new Response(JSON.stringify(responseBody), {
                 status: 200,
                 headers: { "content-type": "application/json" },
-            });
+            }));
         }
 
         // Unknown path — return 404
@@ -754,15 +830,26 @@ export class MockProvider {
                                 contentPart.type === "output_text" &&
                                 typeof contentPart.text === "string"
                             ) {
-                                send({
-                                    type: "response.output_text.delta",
-                                    sequence_number: sequenceNumber++,
-                                    item_id: item.id,
-                                    output_index: outputIndex,
-                                    content_index: contentIndex,
-                                    delta: contentPart.text,
-                                    logprobs: [],
-                                });
+                                const text = contentPart.text;
+                                const cuts = [
+                                    0,
+                                    ...(scripted.openaiTextDeltaCuts ?? []).filter(
+                                        (cut) => cut > 0 && cut < text.length,
+                                    ),
+                                    text.length,
+                                ].sort((a, b) => a - b);
+                                for (let piece = 0; piece + 1 < cuts.length; piece++) {
+                                    if (cuts[piece] === cuts[piece + 1] && text.length > 0) continue;
+                                    send({
+                                        type: "response.output_text.delta",
+                                        sequence_number: sequenceNumber++,
+                                        item_id: item.id,
+                                        output_index: outputIndex,
+                                        content_index: contentIndex,
+                                        delta: text.slice(cuts[piece], cuts[piece + 1]),
+                                        logprobs: [],
+                                    });
+                                }
                                 send({
                                     type: "response.output_text.done",
                                     sequence_number: sequenceNumber++,

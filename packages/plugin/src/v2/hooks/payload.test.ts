@@ -1,7 +1,8 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it, spyOn } from "bun:test";
-import { Message } from "@opencode/ai/schema/messages";
+import { Media } from "@opencode/ai/media";
+import { Message, ToolResultValue } from "@opencode/ai/schema/messages";
 import { estimateMessageTokens } from "../../hooks/magic-context/final-wire-token-estimate";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import {
@@ -15,7 +16,7 @@ import * as logger from "../../shared/logger";
 import { rememberHostMedia, resetHostMediaForTests } from "../fold/host-media";
 import { restoreRow } from "../fold/restore";
 import type { StoreRow } from "../store-reader";
-import { adaptPayload } from "./payload";
+import { adaptPayload, unpassableAttachmentNote } from "./payload";
 import { rawMessages } from "./store";
 import type { SessionContext, V2Message } from "./types";
 
@@ -90,6 +91,64 @@ function callsAndResults(messages: V2Message[]) {
 }
 
 describe("adaptPayload", () => {
+    it("render review: 400 timestamp observations preserve exact provider-visible bytes", () => {
+        let seed = 4910;
+        const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+        for (let pass = 0; pass < 400; pass++) {
+            const messages: V2Message[] = [
+                {
+                    id: `u${pass}`,
+                    role: "user",
+                    content: [
+                        { type: "text", text: `Question ${next()}`, cache: { type: "ephemeral" } },
+                    ],
+                },
+                ...toolTurn(`a${pass}`, `call${pass}`, "read", `Contents ${next()}`),
+                {
+                    id: `tail${pass}`,
+                    role: "user",
+                    content: [{ type: "text", text: `Follow-up ${next()}` }],
+                },
+            ];
+            const untimed = draft(structuredClone(messages));
+            const timed = draft(structuredClone(messages));
+            const times = new Map(
+                messages
+                    .filter((m) => m.id)
+                    .map((m) => [m.id!, { created: next(), completed: next() }]),
+            );
+            const plain = adaptPayload(untimed);
+            const observed = adaptPayload(timed, new Set(), times);
+            expect(observed.messages[0].info.time).toEqual(times.get(`u${pass}`));
+            if (next() % 2) {
+                plain.messages[0].parts[0].text += " Edited by the pipeline.";
+                observed.messages[0].parts[0].text += " Edited by the pipeline.";
+            }
+            for (const message of observed.messages)
+                message.info.time = { created: next(), completed: next() };
+            plain.commit();
+            observed.commit();
+            expect(JSON.stringify(timed), `timestamp pass ${pass}`).toBe(JSON.stringify(untimed));
+            expect(timed.messages.some((m) => "info" in m)).toBe(false);
+        }
+    });
+
+    it("observes store timestamps internally without serializing info to the host draft", () => {
+        const context = draft([
+            { id: "timed", role: "user", content: [{ type: "text", text: "hello" }] },
+            { role: "assistant", content: [{ type: "text", text: "world" }] },
+        ]);
+        const before = JSON.stringify(context);
+        const time = { created: 1700000000000, completed: 1700000001000 };
+        const payload = adaptPayload(context, new Set(), new Map([["timed", time]]));
+        expect(payload.messages[0].info.time).toEqual(time);
+        expect(payload.messages[1].info.time).toBeUndefined();
+        payload.messages[0].info.time = { created: 42, completed: 43 };
+        payload.commit();
+        expect(JSON.stringify(context)).toBe(before);
+        expect(context.messages.every((message) => !("info" in message))).toBe(true);
+    });
+
     it("preserves restored and normalized tool errors as errors with identical tagged text", () => {
         const failure = {
             error: { type: "tool.execution", message: "File not found: missing.txt" },
@@ -185,10 +244,12 @@ describe("adaptPayload", () => {
             state: { status: "error", output: JSON.stringify(failure) },
         });
         payload.commit();
-        expect(callsAndResults(context.messages).results[0]).toMatchObject({
-            resultType: "error",
-            result: failure,
-        });
+        const restored = callsAndResults(context.messages).results[0];
+        // A restored failed call must already be in the host's finished shape;
+        // OpenCode 2.2 validates the request against it and refuses otherwise.
+        expect(restored.result).toEqual({ type: "error", value: failure });
+        expect("resultType" in restored).toBe(false);
+        expect(ToolResultValue.is(restored.result)).toBe(true);
     });
 
     it("keeps error drop marker bytes and call pairing", () => {
@@ -639,6 +700,164 @@ describe("adaptPayload", () => {
         });
     });
 
+    // Every supported OpenCode 2 host needs its own asset instance in a media part. A part
+    // without one makes the host fail the request before any provider call, on every later
+    // turn. Such parts reach commit(), the last step before the host gets the request, as the
+    // JSON form of an asset (the Rust module echoes messages as JSON, so the image the user
+    // attached this turn arrives like that) or as the flat `{ mediaType, data }` shape an
+    // older build restored. commit() rebuilds them in the host's own class, and only sends a
+    // note when no asset can be built.
+    describe("#given a media part that holds no host asset instance", () => {
+        class HostAsset {
+            constructor(
+                readonly source: { type: string; data: string; mediaType: string },
+                readonly mediaType: string,
+            ) {}
+        }
+        const PNG =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const flat = () => ({
+            type: "media",
+            mediaType: "image/png",
+            data: PNG,
+            filename: "pixel.png",
+        });
+        const commitWith = (part: Record<string, unknown>, id = "msg-user") => {
+            const context = draft([
+                { id, role: "user", content: [{ type: "text", text: "look" }] },
+            ]);
+            const payload = adaptPayload(context);
+            payload.messages[0].parts.push(part);
+            payload.commit();
+            return context;
+        };
+        const logged = (body: () => void) => {
+            const lines: string[] = [];
+            const logSpy = spyOn(logger, "sessionLog").mockImplementation((_session, message) => {
+                lines.push(message);
+            });
+            try {
+                body();
+            } finally {
+                logSpy.mockRestore();
+            }
+            return lines;
+        };
+
+        it("#then a JSON round trip of a real host asset comes back as a host instance with the same bytes", () => {
+            resetHostMediaForTests();
+            const original = Message.make({
+                id: "msg-json",
+                role: "user",
+                content: [
+                    { type: "text", text: "what is in this image?" },
+                    { type: "media", media: Media.base64(PNG, "image/png"), filename: "pixel.png" },
+                ],
+            }) as unknown as V2Message;
+            const before = JSON.stringify(original.content);
+            const context = draft([original]);
+            // The context hook learns the host's classes from the draft it is handed.
+            rememberHostMedia(context.messages);
+            const payload = adaptPayload(context);
+            // What the Rust module hands back: the same message, echoed as JSON.
+            payload.messages[0].parts = JSON.parse(JSON.stringify(payload.messages[0].parts));
+            let lines: string[] = [];
+            try {
+                lines = logged(() => payload.commit());
+            } finally {
+                resetHostMediaForTests();
+            }
+            const part = context.messages[0]?.content[1];
+            expect(part?.media).toBeInstanceOf(Media.Asset);
+            expect(() => Message.make(context.messages[0])).not.toThrow();
+            expect(JSON.stringify(context.messages[0]?.content)).toBe(before);
+            expect(lines.filter((line) => line.includes("rebuilt a media part"))).toHaveLength(1);
+        });
+
+        it("#then the flat shape is rebuilt the same way once a host message class is known", () => {
+            resetHostMediaForTests();
+            rememberHostMedia([
+                Message.make({ role: "user", content: [{ type: "text", text: "seed schema" }] }),
+            ]);
+            let context: SessionContext | undefined;
+            try {
+                context = commitWith(flat(), "msg-flat-rebuilt");
+            } finally {
+                resetHostMediaForTests();
+            }
+            const part = context!.messages[0]?.content[1];
+            expect(part?.media).toBeInstanceOf(Media.Asset);
+            expect(part?.media).toEqual(Media.base64(PNG, "image/png"));
+            expect(Object.keys(part ?? {})).toEqual(["type", "media", "filename"]);
+            expect(() => Message.make(context!.messages[0])).not.toThrow();
+        });
+
+        it("#then with no host class or schema known, both shapes become the note, the same bytes twice, logged once", () => {
+            resetHostMediaForTests();
+            const encoded = () => ({
+                type: "media",
+                media: { source: { type: "base64", data: "AAAA", mediaType: "image/jpeg" } },
+                cache: { type: "ephemeral" },
+            });
+            let first: SessionContext | undefined;
+            let second: SessionContext | undefined;
+            let json: SessionContext | undefined;
+            let jsonAgain: SessionContext | undefined;
+            const lines = logged(() => {
+                first = commitWith(flat(), "msg-flat-note");
+                second = commitWith(flat(), "msg-flat-note");
+                json = commitWith(encoded(), "msg-json-note");
+                jsonAgain = commitWith(encoded(), "msg-json-note");
+            });
+            expect(first!.messages[0]?.content).toEqual([
+                { type: "text", text: "look" },
+                { type: "text", text: unpassableAttachmentNote("pixel.png", "image/png") },
+            ]);
+            expect(unpassableAttachmentNote("pixel.png", "image/png")).toBe(
+                '[Attachment "pixel.png" (image/png) could not be passed to the model]',
+            );
+            expect(JSON.stringify(second!.messages)).toBe(JSON.stringify(first!.messages));
+            expect(json!.messages[0]?.content[1]).toEqual({
+                type: "text",
+                text: unpassableAttachmentNote(undefined, "image/jpeg"),
+                cache: { type: "ephemeral" },
+            });
+            expect(JSON.stringify(jsonAgain!.messages)).toBe(JSON.stringify(json!.messages));
+            const replaced = lines.filter((line) => line.includes("by a note"));
+            expect(replaced).toHaveLength(2);
+            expect(replaced[0]).toContain("message=msg-flat-note part=1 mediaType=image/png");
+            expect(() => Message.make(first!.messages[0])).not.toThrow();
+        });
+
+        it("#then a part holding the host's asset, and every request without one, keep their exact bytes", () => {
+            const asset = new HostAsset(
+                { type: "base64", data: "iVBORw0KGgo=", mediaType: "image/png" },
+                "image/png",
+            );
+            const withAsset: V2Message[] = [
+                {
+                    id: "msg-image",
+                    role: "user",
+                    content: [
+                        { type: "text", text: "what is in this image?" },
+                        { type: "media", media: asset, filename: "pixel.png" },
+                    ],
+                },
+                ...toolTurn("msg-1", "call-1", "shell", "output"),
+            ];
+            const context = draft(withAsset);
+            const before = JSON.stringify(context.messages);
+            adaptPayload(context).commit();
+            expect(JSON.stringify(context.messages)).toBe(before);
+            expect(context.messages[0]?.content[1]?.media).toBe(asset);
+
+            const plain = toolTurn("msg-2", "call-2", "shell", "output");
+            const textOnly = draft(structuredClone(plain));
+            adaptPayload(textOnly).commit();
+            expect(JSON.stringify(textOnly.messages)).toBe(JSON.stringify(plain));
+        });
+    });
+
     // OpenCode 2's `read` tool returns an image as a `content` result: a text entry plus a
     // `file` entry holding a data URI, which the host sends to the provider as an image block.
     describe("#given a tool result that carries an image", () => {
@@ -810,10 +1029,12 @@ describe("adaptPayload commit on canonical Anthropic", () => {
     }
 
     function rows(): V2Message[] {
+        // The host stores assistant replies without tag notation; adaptPayload strips
+        // any it finds there (a model-copied tag), so the assistant row starts plain.
         return [
             { id: "u1", role: "user", content: [{ type: "text", text: "§1§ start" }] },
             { id: "s1", role: "system", content: [{ type: "text", text: "[dropped §2§]" }] },
-            { id: "a1", role: "assistant", content: [{ type: "text", text: "§3§ reply" }] },
+            { id: "a1", role: "assistant", content: [{ type: "text", text: "reply" }] },
             { id: "u2", role: "user", content: [{ type: "text", text: "§4§ next" }] },
         ];
     }
@@ -873,7 +1094,7 @@ describe("adaptPayload commit on canonical Anthropic", () => {
                 id: "a1",
                 role: "assistant",
                 content: [
-                    { type: "text", text: "§3§ reply" },
+                    { type: "text", text: "reply" },
                     { type: "text", text: "§5§ more", cache: HINT },
                 ],
             },
@@ -892,7 +1113,7 @@ describe("adaptPayload commit on canonical Anthropic", () => {
         });
         expect(context.messages.find((message) => message.id === "a1")?.content).toEqual([
             { type: "text", text: "kept", cache: HINT },
-            { type: "text", text: "§3§ reply" },
+            { type: "text", text: "reply" },
         ]);
     });
 
@@ -910,7 +1131,7 @@ describe("adaptPayload commit on canonical Anthropic", () => {
             { type: "text", text: "[dropped]" },
         ]);
         expect(context.messages.find((message) => message.id === "a1")?.content).toEqual([
-            { type: "text", text: "§3§ reply" },
+            { type: "text", text: "reply" },
             { type: "text", text: "" },
         ]);
     });

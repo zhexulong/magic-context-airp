@@ -1,4 +1,5 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
+import { repeatIfDayChanged } from "../../src/day-change";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
@@ -15,11 +16,13 @@ import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { closeDatabase } from "../../../plugin/src/features/magic-context/storage-db";
 import { clearCachedM0M1 } from "../../../plugin/src/features/magic-context/storage-meta-shared";
+import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import {
     assertOpenPaths,
     CLI,
     ROOT_KEYS,
     spawnOpencode2,
+    waitForOpenCode2Observation,
     waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 
@@ -44,11 +47,28 @@ function fixture() {
         "cortexkit",
         "magic-context",
     );
+    env.MAGIC_CONTEXT_LOG_PATH = join(root, "magic-context.log");
     return { root, env, cwd };
 }
 
+async function waitForMainReplyPersisted(host: Awaited<ReturnType<typeof spawnOpencode2>>, sessionID: string) {
+    const reader = new V2StoreReader(join(host.env.XDG_DATA_HOME!, "opencode", host.env.OPENCODE_DB!));
+    const context = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), { readonly: true });
+    try {
+        const usage = context.query("SELECT last_response_time FROM session_meta WHERE session_id = ? AND harness = 'opencode2'");
+        await waitForOpenCode2Observation(host, `persisted main reply for ${sessionID}`, () => {
+            const completed = reader.latestAssistant(sessionID)?.data.time?.completed;
+            const meta = usage.get(sessionID) as { last_response_time: number | null } | null;
+            return completed && completed === meta?.last_response_time ? completed : undefined;
+        });
+    } finally {
+        reader.close();
+        context.close(true);
+    }
+}
+
 function snapshot(path: string): string {
-    const db = new Database(path, { readonly: true });
+    const db = openTestDb(path, { readonly: true });
     try {
         const tables = db
             .query(
@@ -149,7 +169,6 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                 { sessionID: session.id },
                 { signal: AbortSignal.timeout(60000) },
             );
-            await Bun.sleep(500);
         };
         host.mock.enqueue({
             openaiOutput: [
@@ -175,7 +194,7 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         const first = frames().filter((frame) => frame.name === "context")[0];
         const start = first.raw.messages[0].id;
         const dbPath = join(f.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");
-        const db = new Database(dbPath);
+        const db = openTestDb(dbPath);
         db.query(
             `INSERT INTO compartments (session_id,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at,harness) VALUES (?,0,1,1,?,?,'Seeded work','GENERATE-COMPARTMENT','GENERATE-COMPARTMENT',?,'opencode')`,
         ).run(session.id, start, start, Date.now());
@@ -192,6 +211,9 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         // which the descriptor check before the store restore relies on.
         db.close(true);
         await prompt("SECOND-QUESTION");
+        // The host can return from session.wait before the plugin's usage event
+        // has updated context.db. Finish the main write before testing side reads.
+        await waitForMainReplyPersisted(host, session.id);
         const served = frames()
             .filter((frame) => frame.name === "context")
             .at(-1).served;
@@ -294,7 +316,7 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         const saved = [dbPath, hostDb].map((path) => {
             // stop() kills the host, so its last committed frames may still be
             // in the WAL. Checkpoint before saving only the main database bytes.
-            const checkpoint = new Database(path);
+            const checkpoint = openTestDb(path);
             try {
                 expect(checkpoint.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toEqual({
                     busy: 0, log: 0, checkpointed: 0,
@@ -361,103 +383,110 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
             await unmanaged.stop();
             closeDatabase();
         }
-        const mainBodies: string[] = [];
-        for (const side of [false, true]) {
-            assertStoresClosed([dbPath, hostDb], f.root, `before-restore-${side}`);
-            for (const { path, bytes } of saved) {
-                for (const suffix of ["-wal", "-shm"])
-                    if (existsSync(path + suffix)) unlinkSync(path + suffix);
-                writeFileSync(path, bytes);
-            }
-            const arm = await spawnOpencode2({
-                existingIsolation: f,
-                includeMagicContext: false,
-                probePlugin: probe,
-                compactionAuto: false,
-                magicContextConfig: {
-                    dreamer: { disable: true },
-                    memory: { enabled: false },
-                    historian: { disable: true },
-                    temporal_awareness: false,
-                },
-            });
-            try {
-                const armClient = OpenCode.make({
-                    baseUrl: arm.url,
-                    headers: {
-                        authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
+        // The host adds a "Today's date is now" message to the first request it
+        // sends on a new calendar day. The two arms below are comparable only if
+        // both ran on the same day, so a run that crosses midnight repeats them.
+        // Each arm starts from the saved stores, so a repeat is a clean run.
+        const mainBodies = await repeatIfDayChanged(async () => {
+            const bodies: string[] = [];
+            for (const side of [false, true]) {
+                assertStoresClosed([dbPath, hostDb], f.root, `before-restore-${side}`);
+                for (const { path, bytes } of saved) {
+                    for (const suffix of ["-wal", "-shm"])
+                        if (existsSync(path + suffix)) unlinkSync(path + suffix);
+                    writeFileSync(path, bytes);
+                }
+                const arm = await spawnOpencode2({
+                    existingIsolation: f,
+                    includeMagicContext: false,
+                    probePlugin: probe,
+                    compactionAuto: false,
+                    magicContextConfig: {
+                        dreamer: { disable: true },
+                        memory: { enabled: false },
+                        historian: { disable: true },
+                        temporal_awareness: false,
                     },
                 });
-                await waitForPluginActive(armClient, arm.cwd);
-                const turn = async (text: string) => {
-                    await armClient.session.prompt({
-                        sessionID: session.id,
-                        text,
+                try {
+                    const armClient = OpenCode.make({
+                        baseUrl: arm.url,
+                        headers: {
+                            authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
+                        },
                     });
-                    await armClient.session.wait(
-                        { sessionID: session.id },
-                        { signal: AbortSignal.timeout(60000) },
-                    );
-                    await Bun.sleep(500);
-                };
-                arm.mock.setDefault({
-                    openaiOutput: [
-                        {
-                            type: "message",
-                            id: "msg_counterfactual_fixed",
-                            role: "assistant",
-                            content: [
-                                {
-                                    type: "output_text",
-                                    text: "fixture reply",
-                                    annotations: [],
-                                    logprobs: [],
-                                },
-                            ],
-                        },
-                    ],
-                    usage: { input_tokens: 100, output_tokens: 10 },
-                });
-                await turn("PRIME-CACHE");
-                if (side) {
-                    const previous = snapshot(dbPath);
-                    const result = await fetch(
-                        `${arm.url}/api/session/${session.id}/generate`,
-                        {
-                            method: "POST",
-                            headers: {
-                                authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
-                                "content-type": "application/json",
+                    await waitForPluginActive(armClient, arm.cwd);
+                    const turn = async (text: string) => {
+                        await armClient.session.prompt({
+                            sessionID: session.id,
+                            text,
+                        });
+                        await armClient.session.wait(
+                            { sessionID: session.id },
+                            { signal: AbortSignal.timeout(60000) },
+                        );
+                    };
+                    arm.mock.setDefault({
+                        openaiOutput: [
+                            {
+                                type: "message",
+                                id: "msg_counterfactual_fixed",
+                                role: "assistant",
+                                content: [
+                                    {
+                                        type: "output_text",
+                                        text: "fixture reply",
+                                        annotations: [],
+                                        logprobs: [],
+                                    },
+                                ],
                             },
-                            body: JSON.stringify({
-                                prompt: "COUNTERFACTUAL-SIDE",
-                            }),
-                            signal: AbortSignal.timeout(60000),
-                        },
+                        ],
+                        usage: { input_tokens: 100, output_tokens: 10 },
+                    });
+                    await turn("PRIME-CACHE");
+                    await waitForMainReplyPersisted(arm, session.id);
+                    if (side) {
+                        const previous = snapshot(dbPath);
+                        const result = await fetch(
+                            `${arm.url}/api/session/${session.id}/generate`,
+                            {
+                                method: "POST",
+                                headers: {
+                                    authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
+                                    "content-type": "application/json",
+                                },
+                                body: JSON.stringify({
+                                    prompt: "COUNTERFACTUAL-SIDE",
+                                }),
+                                signal: AbortSignal.timeout(60000),
+                            },
+                        );
+                        expect(result.status).toBe(200);
+                        await result.text();
+                        expect(snapshot(dbPath)).toBe(previous);
+                    }
+                    await turn("COUNTERFACTUAL-MAIN");
+                    const main = arm.mock
+                        .requests()
+                        .filter((request) =>
+                            JSON.stringify(request.body).includes(
+                                "COUNTERFACTUAL-MAIN",
+                            ),
+                        );
+                    expect(main).toHaveLength(1);
+                    bodies.push(JSON.stringify(main[0]!.body));
+                    writeFileSync(
+                        join(f.root, `counterfactual-${side}.json`),
+                        bodies.at(-1)!,
                     );
-                    expect(result.status).toBe(200);
-                    await result.text();
-                    expect(snapshot(dbPath)).toBe(previous);
+                } finally {
+                    await arm.stop();
+                    closeDatabase();
                 }
-                await turn("COUNTERFACTUAL-MAIN");
-                const main = arm.mock
-                    .requests()
-                    .filter((request) =>
-                        JSON.stringify(request.body).includes(
-                            "COUNTERFACTUAL-MAIN",
-                        ),
-                    );
-                expect(main).toHaveLength(1);
-                mainBodies.push(JSON.stringify(main[0]!.body));
-                writeFileSync(
-                    join(f.root, `counterfactual-${side}.json`),
-                    mainBodies.at(-1)!,
-                );
-            } finally {
-                await arm.stop();
-                closeDatabase();
             }
-        }
+            return bodies;
+        });
         expect(mainBodies[1]).toBe(mainBodies[0]);
         console.info(
             "next main provider body byte-identical with and without generate",

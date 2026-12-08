@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -30,6 +31,15 @@ function outputs(body: Record<string, unknown>): Map<string, string> {
 }
 
 async function scenario(converted: boolean) {
+    const mock = new MockProvider();
+    try {
+        await runScenario(converted, mock);
+    } finally {
+        await mock.stop();
+    }
+}
+
+async function runScenario(converted: boolean, mock: MockProvider) {
     const calls = [
         ...Array.from({ length: converted ? 10 : 1 }, (_, i) => `missing-read-${i}`),
         "successful-read",
@@ -37,7 +47,6 @@ async function scenario(converted: boolean) {
     const errors = calls.slice(0, -1);
     const fixture = conversionFixture("issue-631");
     writeFileSync(join(fixture.cwd, "exists.txt"), "successful read: café\nsecond line\n");
-    const mock = new MockProvider();
     const provider = await mock.start();
     mock.setDefault({ text: "done", usage });
     let sessionID: string | undefined;
@@ -49,7 +58,7 @@ async function scenario(converted: boolean) {
             magicContextConfig: config,
         });
         try {
-            const client = createOpencodeClient({ baseUrl: v1.url });
+            const client = createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch });
             const session = await client.session.create({ body: { title: "error conversion" } });
             sessionID = session.data!.id;
             mock.enqueue({
@@ -186,12 +195,13 @@ async function scenario(converted: boolean) {
             const restored = reader
                 .history(sessionID)
                 .flatMap((row) => restoreRow(row, { providerID: "openai", id: "mock-model" }));
-            expect(
-                restored
-                    .flatMap((message) => message.content)
-                    .find((part) => part.id === calls[0] && part.type === "tool-result")
-                    ?.resultType,
-            ).toBe("error");
+            // The restored failed call is already in the host's finished
+            // `{ type, value }` shape; OpenCode 2.2 rejects the `resultType` input form.
+            const restoredError = restored
+                .flatMap((message) => message.content)
+                .find((part) => part.id === calls[0] && part.type === "tool-result");
+            expect((restoredError?.result as { type?: string } | undefined)?.type).toBe("error");
+            expect(restoredError && "resultType" in restoredError).toBe(false);
         } finally {
             reader.close();
         }
@@ -220,7 +230,7 @@ test(
     () => scenario(false),
     180_000,
 );
-test(
+hostTest(
     "converted OpenCode 1 error results keep their bytes across /compact on OpenCode 2",
     () => scenario(true),
     180_000,

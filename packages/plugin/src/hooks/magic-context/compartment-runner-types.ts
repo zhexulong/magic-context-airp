@@ -4,7 +4,7 @@ import type { HarnessId } from "../../shared/harness";
 import type { ModelInput } from "../../shared/model-resolution";
 import type { PromptArgs } from "../../shared/model-suggestion-retry";
 import type { Database } from "../../shared/sqlite";
-import type { ParsedEvent } from "./compartment-parser";
+import type { ParsedEvent, ParsedFact } from "./compartment-parser";
 import type {
     BoundarySnapshotValidationResult,
     ProtectedTailBoundarySnapshot,
@@ -64,6 +64,8 @@ export class HiddenCompletionRefusal extends Error {
             | "hidden_model_unsupported"
             | "hidden_tools_unsupported"
             | "hidden_prompt_unrecognized"
+            | "hidden_setup_timeout"
+            | "hidden_instance_disposed"
             | "unsupported_transport",
         message: string,
         readonly terminal = false,
@@ -99,18 +101,23 @@ export interface HiddenRunIdentity {
 export interface HiddenRunHandle {
     id: string;
     childSessionId?: string;
+    attemptedModel?: string;
+    modelConfigKey?: string;
 }
 
 export interface HiddenCompletion {
     text: string | null;
     reasoning?: string | null;
-    usage: TokenTotals;
+    usage: TokenTotals & { reasoning?: number };
     lengthCapped: boolean;
     tokenLog?: import("../../shared/run-token-log").RunTokenLog;
     /** Original host messages are retained only by transports that expose them. */
     messages?: unknown[];
     providerId?: string;
     modelId?: string;
+    attemptedModel?: string;
+    modelConfigKey?: string;
+    hostError?: unknown;
 }
 
 export interface HiddenCompletionExecutor {
@@ -119,6 +126,8 @@ export interface HiddenCompletionExecutor {
     attempt(handle: HiddenRunHandle, request: PromptArgs): Promise<void>;
     /** Kept separate from prompt settlement so read failures never resend a historian prompt. */
     collect(handle: HiddenRunHandle, limit: number): Promise<HiddenCompletion>;
+    /** Read an interrupted child's output without treating it as a settled completion. */
+    collectPartial?(handle: HiddenRunHandle, limit: number): Promise<HiddenCompletion>;
     close(
         handle: HiddenRunHandle | null,
         settlement: {
@@ -150,6 +159,9 @@ export interface CompartmentRunnerDeps<
     historianTimeoutMs?: number;
     /** Immutable protected-tail boundary resolved by the trigger/force path. Tests may omit it and use the default-snapshot factory. */
     boundarySnapshot?: ProtectedTailBoundarySnapshot;
+    /** Provider-overflow pressure for quota decisions, not for sizing the protected tail. */
+    drainBudgetUsagePercentage?: number;
+    reportDrainSkip?: import("./historian-drain-gate").HistorianDrainSkipReporter;
     /** Optional stale-snapshot refresh hook. Manual wrapup uses this so stale
      *  snapshots re-resolve with the keep-watermark override instead of falling
      *  back to normal pressure math. */
@@ -176,18 +188,32 @@ export interface CompartmentRunnerDeps<
     getNotificationParams?: () => NotificationParams;
     /** When true, extract user behavior observations from historian output */
     experimentalUserMemories?: boolean;
+    /** False when the dreamer is not runnable, so the historian prompt asks it
+     *  to skip user observations nothing could review. Undefined counts as true. */
+    userObservationsRequested?: boolean;
     /** When true, inject wall-clock dates on compartments in <session-history>. */
     experimentalTemporalAwareness?: boolean;
     /** When true, run an editor pass after successful historian output to clean
      *  low-signal U: lines and cross-compartment duplicates. */
     historianTwoPass?: boolean;
     historianExpandTools?: Record<string, string | false>;
+    /** Live source for checking rebuilt input when model reads use a frozen projection. */
+    readRecompPublicationInput?: import("./read-session-chunk").ReadHistorianInputRange;
     /**
      * Cross-session memory feature gate (`memory.enabled` config). When false,
      * historian/recomp must NOT promote session facts into project memories
      * and must NOT generate or store embeddings. Issue #44.
      */
     memoryEnabled?: boolean;
+    memoryInjectionBudgetTokens?: number;
+    /** Main session's memory identity; null means it has none. */
+    memoryProjectPath?: string | null;
+    /** Admission reason for recovery paths that bypass the regular trigger. */
+    recoveryTriggerReason?:
+        | "overflow_recovery"
+        | "emergency_95"
+        | "startup_recovery"
+        | "recovery_chain";
     /**
      * Automatic-promotion gate (`memory.auto_promote` config). When false (and
      * memory is otherwise enabled), tools and search still work, but historian
@@ -200,6 +226,12 @@ export interface CompartmentRunnerDeps<
      * run as published before invoking this callback.
      */
     onCompartmentStatePublished?: (sessionId: string) => void;
+    /**
+     * Called once an incremental run has read its chunk, with the chunk's raw
+     * message ordinals. A pass that waits for the run names the chunk if the
+     * wait runs out.
+     */
+    onChunkSelected?: (chunk: { start: number; end: number }) => void;
     /** Live recomp-phase progress callback (sidebar / status). The runner emits
      *  "recomp"-phase updates (start + each pass); the caller owns the migration
      *  and terminal (done/failed) phases. Best-effort, never throws into the loop. */
@@ -235,7 +267,10 @@ export interface CompartmentRunnerDeps<
 
 export type HiddenCompartmentRunnerDeps = CompartmentRunnerDeps<
     PluginContext["client"] | undefined
->;
+> & {
+    /** OpenCode 2 can reload while a pending run has not yet started reading history. */
+    isHistorianInstanceDisposed?: () => boolean;
+};
 
 export interface CandidateCompartment {
     sequence: number;
@@ -266,6 +301,8 @@ export interface HistorianRunResult {
     ok: boolean;
     result?: string;
     error?: string;
+    /** Select a failure reason suitable for durable storage where the source is known. */
+    failureReason?: string;
     dumpPath?: string;
     invocationId?: number;
 }
@@ -274,12 +311,7 @@ export type ValidatedHistorianPassResult =
     | {
           ok: true;
           compartments: CandidateCompartment[];
-          facts: Array<{
-              category: string;
-              content: string;
-              /** Adapter-supplied opaque provenance; never parsed from Historian XML. */
-              sourceRefs?: readonly string[];
-          }>;
+          facts: ParsedFact[];
           droppedFactBlocks?: number;
           droppedFacts?: number;
           userObservations?: string[];
@@ -300,7 +332,12 @@ export type ValidatedHistorianPassResult =
            */
           invocationId?: number | null;
       }
-    | { ok: false; error: string; invocationId?: number | null };
+    | {
+          ok: false;
+          error: string;
+          failureReason?: string;
+          invocationId?: number | null;
+      };
 
 export interface StoredCompartmentRange {
     startMessage: number;

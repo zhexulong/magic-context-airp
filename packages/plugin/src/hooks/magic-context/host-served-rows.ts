@@ -19,6 +19,31 @@
  * unchanged.
  */
 
+import type { ReplayDocument } from "../../features/magic-context/storage-replay-document";
+import type { MessageLike } from "./tag-messages";
+
+/**
+ * A staged row edit. Its decisions are saved only after the pass's dependent
+ * reasoning decisions, in the same replay-document update as the rest of the
+ * pass's instruction-row decisions, and only once nothing can refuse the pass.
+ */
+export interface HostRowReclaim {
+    edits: readonly MessageLike[];
+    /** Whether `record` has anything to add: this pass retires rows or turns covered rows on. */
+    hasDecisions: boolean;
+    /** Add this pass's retirement decisions to `doc`; false when it needs no change. */
+    record(doc: ReplayDocument): boolean;
+    /** Mark the served rows as retired, once `record`'s update is saved. */
+    markRetired(): void;
+    /**
+     * Save state that no request depends on. Called after the pass's last
+     * point where it can still be stopped before its request is sent. Best
+     * effort: it never throws and its failure never stops the request; a
+     * later pass tries again.
+     */
+    settle?(): void;
+}
+
 const HOST_UNSERVED_ROW = "hostUnservedRow";
 
 /** Mark a raw message (or a chunk line derived from one) as a row the host never serves by id. */
@@ -106,4 +131,100 @@ export function isHostRenderedSystemMessage(message: {
 }): boolean {
     const id = message.info.id;
     return (typeof id !== "string" || id.length === 0) && message.info.role === "system";
+}
+
+const COVERED_INSTRUCTION_ROW = "coveredInstructionRow";
+const HOST_INSTRUCTION_ROW = "hostInstructionRow";
+const RETIRED_INSTRUCTION_ROW = "retiredInstructionRow";
+
+/**
+ * Attach the stored instruction row a host-rendered message came from. The
+ * property is non-enumerable so it never reaches the request bytes or the
+ * last-good request's identity; only Magic Context's own lookups read it.
+ */
+export function markHostInstructionRow(target: object, row: unknown): void {
+    Object.defineProperty(target, HOST_INSTRUCTION_ROW, {
+        value: row,
+        enumerable: false,
+        configurable: true,
+    });
+}
+
+export function hostInstructionRow(target: object): unknown {
+    return (target as Record<string, unknown>)[HOST_INSTRUCTION_ROW];
+}
+
+export function hostInstructionRowID(target: object): string | undefined {
+    const row = hostInstructionRow(target) as { id?: unknown } | undefined;
+    return typeof row?.id === "string" && row.id.length > 0 ? row.id : undefined;
+}
+
+/** Mark only a retirement whose replay decision is already durable. */
+export function markRetiredInstructionRow(target: object): void {
+    Object.defineProperty(target, RETIRED_INSTRUCTION_ROW, {
+        value: true,
+        enumerable: false,
+        configurable: true,
+    });
+}
+
+export function isRetiredInstructionRow(target: object): boolean {
+    return (target as Record<string, unknown>)[RETIRED_INSTRUCTION_ROW] === true;
+}
+
+/**
+ * Mark an id-less instruction message that OpenCode 2's context hook restored
+ * from before the history boundary. After a host checkpoint the host no longer
+ * sends those rows, so the hook restores them, and the transform decides whether
+ * this session serves them (see storage-host-instruction-retention.ts).
+ * Non-enumerable, like `markHostUnservedRow`, so the request bytes are unchanged.
+ */
+export function markCoveredInstructionRow<T extends object>(target: T): T {
+    Object.defineProperty(target, COVERED_INSTRUCTION_ROW, {
+        value: true,
+        enumerable: false,
+        configurable: true,
+    });
+    return target;
+}
+
+export function isCoveredInstructionRow(value: unknown): boolean {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        (value as Record<string, unknown>)[COVERED_INSTRUCTION_ROW] === true
+    );
+}
+
+/**
+ * Remove the messages whose `info` carries the covered-instruction mark and
+ * return them in order. The array keeps every other message in place.
+ */
+export function takeCoveredInstructionRows<T extends { info: object }>(messages: T[]): T[] {
+    const taken = messages.filter((message) => isCoveredInstructionRow(message.info));
+    if (taken.length > 0) {
+        const kept = messages.filter((message) => !isCoveredInstructionRow(message.info));
+        messages.splice(0, messages.length, ...kept);
+    }
+    return taken;
+}
+
+/**
+ * A deep copy of `messages` whose covered instruction rows keep their mark.
+ * Cloning drops the non-enumerable mark, and a pass re-run from the copy (the
+ * signed-thinking fit retry) would then serve those rows as ordinary host rows
+ * instead of setting them aside.
+ */
+export function cloneKeepingCoveredInstructionMarks<T extends { info: object }>(
+    messages: T[],
+): T[] {
+    const copy = structuredClone(messages);
+    messages.forEach((message, index) => {
+        const copied = copy[index];
+        if (copied && isCoveredInstructionRow(message.info)) markCoveredInstructionRow(copied.info);
+        const row = hostInstructionRow(message.info);
+        if (copied && row !== undefined) markHostInstructionRow(copied.info, row);
+        if (copied && isRetiredInstructionRow(message.info)) markRetiredInstructionRow(copied.info);
+    });
+    return copy;
 }

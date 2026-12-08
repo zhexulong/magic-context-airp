@@ -2,6 +2,10 @@ import {
     createDreamTokenBudget,
     DreamTokenBudgetExceeded,
 } from "../features/magic-context/dreamer/token-budget";
+import {
+    annotateSubagentInvocationError,
+    recordChildInvocation,
+} from "../features/magic-context/subagent-token-capture";
 import type {
     HiddenCompletion,
     HiddenCompletionExecutor,
@@ -10,30 +14,49 @@ import type {
 } from "../hooks/magic-context/compartment-runner-types";
 import { HiddenCompletionRefusal } from "../hooks/magic-context/compartment-runner-types";
 import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
+import {
+    hiddenProviderDetail,
+    hiddenProviderFailure,
+    hiddenTerminalFailure,
+    withHiddenTerminalFailure,
+} from "../shared/hidden-provider-failure";
 import { recordHiddenVariantWarning } from "../shared/hidden-variant-warnings";
+import { needsBlockedRead } from "../shared/hidden-zen-read";
 import { log } from "../shared/logger";
 import type { PromptArgs } from "../shared/model-suggestion-retry";
+import {
+    isPromptTimeoutError,
+    ModelProducedNoOutputError,
+    noteModelActivityMonitored,
+    noteModelOutputReceived,
+    notePromptSetupTimeout,
+    promptTransportBudget,
+} from "../shared/model-suggestion-retry";
 import { parseProviderModel, toModelEntry } from "../shared/resolve-fallbacks";
 import { runTokenLog } from "../shared/run-token-log";
 import type { Database } from "../shared/sqlite";
+import { subagentTemperature } from "../shared/subagent-temperature";
 import { createNativeHiddenChildren } from "./hidden-child-native";
 import {
     assistantOutcome,
-    errorText,
     type HiddenChildHost,
     type HiddenChildLifecycle,
     type HiddenChildModel,
     type HiddenChildRole,
     type HiddenChildRows,
+    type HiddenChildSetupBudget,
     type PersistedHiddenChild,
     withReader,
 } from "./hidden-child-record";
 import {
     HIDDEN_CURATE_AGENT,
+    HIDDEN_RUN_DISPOSED_REASON,
     HiddenAgentStepLimit,
     type HiddenChildAttempt,
     type HiddenChildHook,
     hiddenToolLoop,
+    noteChildOfDisposedInstance,
+    noteTimedOutHiddenChild,
 } from "./hooks/hidden-child";
 import type { StoreRow } from "./store-reader";
 
@@ -48,7 +71,9 @@ export interface V2HiddenCompletionOptions {
     hook: HiddenChildHook;
     openReader: () => HiddenChildRows & { close?: () => void };
     ensureAgent?(): Promise<void>;
+    forgetAgent?(pending: Promise<void>): void;
     generation?: string;
+    hostVersion?: string;
     /** Maximum time shutdown waits for the host to remove a child. */
     removalTimeoutMs?: number;
     /**
@@ -59,6 +84,133 @@ export interface V2HiddenCompletionOptions {
     log?: (message: string) => void;
     /** Return the host catalog when available; catalog failures leave the request unchanged. */
     modelCatalog?: () => Promise<unknown>;
+    /**
+     * The user's `historian.temperature`, applied to historian, editor and recomp passes.
+     * OpenCode 1 carries it on the historian agent config; OpenCode 2 has no agent-level
+     * sampling, so it is authored onto each historian request here. Dreamer tasks never
+     * receive it.
+     */
+    historianTemperature?: () => number | undefined;
+    /**
+     * Keep the store reader pool open for one hidden run; returns its release. The run
+     * reads the store from its first attempt until it is closed, so a pool closed in the
+     * meantime must wait for it rather than refuse its next read.
+     */
+    holdStore?: () => () => void;
+    /** Maximum time `dispose` waits for cancelled runs to settle. */
+    disposeDrainMs?: number;
+}
+
+/** The OpenCode 2 executor, plus the cancellation its plugin instance runs on dispose. */
+export interface V2HiddenCompletionExecutor extends HiddenCompletionExecutor {
+    /**
+     * Cancel every hidden run in flight and refuse new ones, with
+     * `HIDDEN_RUN_DISPOSED_REASON`. Each in-flight child is interrupted at the host, so
+     * the host stops stepping it before this instance's hooks are removed and the
+     * instance that replaces it never receives its turns. Waits at most
+     * `disposeDrainMs` for the cancelled attempts to settle.
+     */
+    dispose(): Promise<void>;
+}
+
+interface InFlightAttempt {
+    cancel(refusal: HiddenCompletionRefusal): Promise<void>;
+    reject(refusal: HiddenCompletionRefusal): void;
+    settled: Promise<void>;
+}
+
+export const DEFAULT_DISPOSE_DRAIN_MS = 2_000;
+
+class HiddenWorkTimeout extends Error {
+    constructor(timeoutMs: number) {
+        super(`prompt timed out after ${timeoutMs}ms`);
+    }
+}
+
+class HiddenSetupTimeout extends HiddenCompletionRefusal {
+    constructor(stage: string) {
+        super("hidden_setup_timeout", `Hidden completion setup timed out while ${stage}`, true);
+    }
+}
+
+class HiddenWorkAborted extends Error {
+    constructor() {
+        super("Hidden completion prompt aborted");
+    }
+}
+
+function setupBudget(
+    deadline: number,
+    timeout: (stage: string) => Error,
+    signal?: AbortSignal,
+): HiddenChildSetupBudget {
+    let stage = "preparing the attempt";
+    let lost: Error | undefined;
+    const check = () => {
+        // Whichever sees expiry first, the timer or this check, keeps the same failure for
+        // every waiter. A clock read can retire a result but cannot admit one after expiry.
+        if (lost) throw lost;
+        if (Date.now() >= deadline) throw (lost = timeout(stage));
+        if (signal?.aborted) throw (lost = new HiddenWorkAborted());
+    };
+    return {
+        check,
+        setStage: (value) => {
+            stage = value;
+        },
+        get stage() {
+            return stage;
+        },
+        cleanupMs: DEFAULT_DISPOSE_DRAIN_MS,
+        async work(start, onLate) {
+            check();
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let abort: (() => void) | undefined;
+            try {
+                return await Promise.race([
+                    start().then((result) => {
+                        try {
+                            check();
+                        } catch (error) {
+                            onLate?.(result);
+                            throw error;
+                        }
+                        return result;
+                    }),
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(
+                            () => reject((lost ??= timeout(stage))),
+                            Math.max(0, deadline - Date.now()),
+                        );
+                        abort = () => reject((lost ??= new HiddenWorkAborted()));
+                        if (signal?.aborted) abort();
+                        else signal?.addEventListener("abort", abort, { once: true });
+                    }),
+                ]);
+            } finally {
+                clearTimeout(timer);
+                if (abort) signal?.removeEventListener("abort", abort);
+            }
+        },
+    };
+}
+
+/** Reports whether `work` settled before `ms` elapsed. */
+export async function settleWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            work.then(
+                () => true,
+                () => true,
+            ),
+            new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => resolve(false), Math.max(0, ms));
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
 }
 
 interface RunState {
@@ -67,7 +219,14 @@ interface RunState {
     role: HiddenChildRole;
     child: PersistedHiddenChild;
     releaseRole: () => void;
+    /** Releases this run's hold on the store reader pool. */
+    releaseStore: () => void;
+    firstDeadline?: number;
+    retirement?: Promise<void>;
+    deadlineExpired?: boolean;
     completion?: HiddenCompletion;
+    partialCompletion?: HiddenCompletion;
+    attempt?: { child: HiddenChildAttempt; baseline: number };
     failed: boolean;
     /** A failure other than a settled provider error row (dispatch error, refusal, timeout, abort). */
     unsettledFailure: boolean;
@@ -147,13 +306,70 @@ function toolResultText(result: unknown): string | undefined {
     return text.length > 0 ? text : undefined;
 }
 
+function sumRowUsage(rows: readonly StoreRow<"assistant">[]): HiddenCompletion["usage"] {
+    const count = (value: unknown): number =>
+        typeof value === "number" && Number.isFinite(value) ? value : 0;
+    return rows.reduce<HiddenCompletion["usage"]>(
+        (total, row) => ({
+            input: total.input + count(row.data.tokens?.input),
+            output: total.output + count(row.data.tokens?.output),
+            cacheRead: total.cacheRead + count(row.data.tokens?.cache?.read),
+            cacheWrite: total.cacheWrite + count(row.data.tokens?.cache?.write),
+            ...(total.reasoning !== undefined || row.data.tokens?.reasoning !== undefined
+                ? { reasoning: (total.reasoning ?? 0) + count(row.data.tokens?.reasoning) }
+                : {}),
+        }),
+        { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    );
+}
+
+function isLengthCapped(row: StoreRow): boolean {
+    return row.data.finish === "length" || row.data.finish === "max_tokens";
+}
+
+// Match the instruction verbatim as observed on OpenCode 2.1.0–2.4.2. If the
+// host changes it, scanning the continuation chain stops and usage counts every repeat.
+// That reports more usage, never less.
+const OUTPUT_LIMIT_CONTINUATION_TEXT =
+    "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+
+function outputLimitChainStart(rows: readonly StoreRow[], finalSeq: number): number {
+    let firstSeq = finalSeq;
+    // OpenCode stores a synthetic user instruction, not a flag on the assistant.
+    // Walk only those instructions between consecutive capped replies, so earlier
+    // tool steps and any real user input end the chain.
+    for (let i = rows.findIndex((row) => row.seq === finalSeq); i >= 2; i -= 2) {
+        const instruction = rows[i - 1];
+        const prior = rows[i - 2];
+        if (
+            instruction?.type !== "synthetic" ||
+            instruction.data.text !== OUTPUT_LIMIT_CONTINUATION_TEXT ||
+            prior?.type !== "assistant" ||
+            !isLengthCapped(prior) ||
+            prior.data.content?.some(
+                (part) =>
+                    part.type === "tool" ||
+                    part.type === "tool-call" ||
+                    part.type === "tool-result",
+            )
+        ) {
+            break;
+        }
+        firstSeq = prior.seq;
+    }
+    return firstSeq;
+}
+
 /**
- * Rebuild the child's tool calls in the host message shape the dreamer validators read
+ * Rebuild the child's assistant text and tool calls in the host message shape the dreamer validators read
  * (`state.status`, `state.input`, `state.output`), matching what the OpenCode 1 transport
  * returns. Curate counts an operation as applied only from its result text, so the text
  * has to survive this conversion.
  */
-export function toolLoopMessages(attempt: HiddenChildAttempt): unknown[] {
+export function toolLoopMessages(
+    attempt: HiddenChildAttempt,
+    rows?: readonly StoreRow<"assistant">[],
+): unknown[] {
     const messages = attempt.observedMessages ?? [];
     const results = new Map<string, { status: string; output?: string }>();
     for (const message of messages) {
@@ -174,9 +390,43 @@ export function toolLoopMessages(attempt: HiddenChildAttempt): unknown[] {
             });
         }
     }
-    return messages.flatMap((message) => {
+    // Persisted rows include the final reply, which never passes through the next
+    // context hook. Keep earlier text too: a manifest can span investigation steps.
+    const transcript = rows
+        ? rows.map((row) => ({ role: "assistant", content: row.data.content ?? [] }))
+        : messages;
+    return transcript.flatMap((message) => {
         if (message.role !== "assistant") return [];
-        const parts = message.content.flatMap((part) => {
+        const parts = message.content.flatMap<Record<string, unknown>>((part) => {
+            if (part.type === "text" && typeof part.text === "string")
+                return [{ type: "text", text: part.text }];
+            if (
+                part.type === "tool" &&
+                typeof part.name === "string" &&
+                typeof part.state === "object" &&
+                part.state !== null
+            ) {
+                const state = part.state as {
+                    status?: unknown;
+                    input?: unknown;
+                    content?: unknown;
+                };
+                const output =
+                    state.status === "completed"
+                        ? toolResultText({ value: state.content })
+                        : undefined;
+                return [
+                    {
+                        type: "tool",
+                        tool: part.name,
+                        state: {
+                            status: state.status,
+                            input: state.input,
+                            ...(output === undefined ? {} : { output }),
+                        },
+                    },
+                ];
+            }
             if (
                 part.type !== "tool-call" ||
                 typeof part.id !== "string" ||
@@ -226,11 +476,13 @@ function assistantText(row: StoreRow<"assistant">): string | null {
  */
 export class HiddenProviderError extends Error {
     readonly settled: boolean;
+    readonly hostError?: unknown;
 
-    constructor(detail: string, options: { settled?: boolean } = {}) {
+    constructor(detail: string, options: { settled?: boolean; hostError?: unknown } = {}) {
         super(`Hidden completion provider error: ${detail}`);
         this.name = "HiddenProviderError";
         this.settled = options.settled ?? true;
+        this.hostError = options.hostError;
     }
 }
 
@@ -278,6 +530,22 @@ function isProviderFailure(error: unknown): boolean {
     );
 }
 
+function terminalFailure(
+    outcome: "failed" | "interrupted",
+    terminal: "idle" | "assistant",
+    sessionError: unknown,
+    rowError: unknown,
+): Error {
+    // Both errors can explain the refusal, but only the session/assistant error
+    // determines how to retire the child and whether its model enters cooldown.
+    const facts = hiddenProviderFailure(sessionError, rowError);
+    const detail = `outcome=${outcome}; terminal=${terminal}; ${hiddenProviderDetail(facts) || "no provider detail"}`;
+    const error = isProviderFailure(sessionError)
+        ? new HiddenProviderError(detail, { hostError: sessionError })
+        : new Error(`Hidden completion failed: ${detail}`, { cause: sessionError });
+    return withHiddenTerminalFailure(error, facts);
+}
+
 async function awaitAssistantRow(
     openReader: () => HiddenChildRows & { close?: () => void },
     readSessionError: () => Promise<unknown>,
@@ -286,8 +554,13 @@ async function awaitAssistantRow(
     afterSeq: number,
     deadline: number,
     signal?: AbortSignal,
-): Promise<StoreRow<"assistant">> {
+    checkDeadline?: () => void,
+): Promise<{ row: StoreRow<"assistant">; outputLimit?: true }> {
     for (;;) {
+        // Checked before reading: a cancelled run must not open another reader.
+        checkDeadline?.();
+        const refusedBefore = localFailure();
+        if (refusedBefore) throw refusedBefore;
         const { assistant, idle } = withReader(openReader, (reader) => ({
             assistant: reader.latestAssistant(childID),
             idle: reader.latestIdle(childID),
@@ -298,43 +571,45 @@ async function awaitAssistantRow(
         if (refused) throw refused;
         if (newIdle && (!newAssistant || newIdle.seq > newAssistant.seq)) {
             const outcome = newIdle.data.outcome;
-            if (outcome === "failed" || outcome === "interrupted") {
-                const sessionError = await readSessionError();
-                const details = [
-                    `outcome=${outcome}`,
-                    `terminal_row=${errorText(newIdle)}`,
-                    `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
-                ];
-                throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`)
-                    : new HiddenProviderError(details.join("; "));
+            const error = newIdle.data.error;
+            // OpenCode fails the session after its own continuations hit the output limit,
+            // but the last assistant row still holds a completed, truncated reply.
+            if (
+                outcome === "failed" &&
+                newAssistant &&
+                isLengthCapped(newAssistant) &&
+                error &&
+                typeof error === "object" &&
+                "type" in error &&
+                error.type === "output-limit"
+            ) {
+                return { row: newAssistant, outputLimit: true };
             }
-            if (outcome === "succeeded" && newAssistant) return newAssistant;
+            if (outcome === "failed" || outcome === "interrupted") {
+                const sessionError = (await readSessionError()) ?? newAssistant?.data.error;
+                throw terminalFailure(outcome, "idle", sessionError, newIdle.data.error);
+            }
+            if (outcome === "succeeded" && newAssistant) return { row: newAssistant };
         }
         if (newAssistant) {
             const outcome = assistantOutcome(newAssistant);
             if (outcome === "failed" || outcome === "interrupted") {
-                const sessionError = await readSessionError();
-                const details = [
-                    `outcome=${outcome}`,
-                    `terminal_row=${errorText(newAssistant)}`,
-                    `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
-                ];
-                throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`)
-                    : new HiddenProviderError(details.join("; "));
+                const sessionError = (await readSessionError()) ?? newAssistant.data.error;
+                throw terminalFailure(outcome, "assistant", sessionError, newAssistant.data.error);
             }
             if (newAssistant.data.error !== undefined) {
-                throw new HiddenProviderError(errorText(newAssistant.data.error), {
-                    settled: typeof newAssistant.data.finish === "string",
-                });
+                const facts = hiddenProviderFailure(newAssistant.data.error);
+                throw withHiddenTerminalFailure(
+                    new HiddenProviderError(hiddenProviderDetail(facts), {
+                        settled: typeof newAssistant.data.finish === "string",
+                        hostError: newAssistant.data.error,
+                    }),
+                    facts,
+                );
             }
             if (typeof newAssistant.data.finish === "string" || outcome === "succeeded") {
-                return newAssistant;
+                return { row: newAssistant };
             }
-        }
-        if (Date.now() >= deadline) {
-            throw new Error("Hidden completion timed out waiting for a persisted assistant row");
         }
         await sleepUntilPoll(signal, deadline);
     }
@@ -369,6 +644,10 @@ export function createLateHiddenExecutor(
         open: (run) => wired().open(run),
         attempt: (handle, request) => wired().attempt(handle, request),
         collect: (handle, limit) => wired().collect(handle, limit),
+        collectPartial: (handle, limit) => {
+            const executor = wired();
+            return executor.collectPartial?.(handle, limit) ?? executor.collect(handle, limit);
+        },
         close: (handle, settlement) => wired().close(handle, settlement),
     };
 }
@@ -376,11 +655,15 @@ export function createLateHiddenExecutor(
 export async function createV2HiddenCompletionExecutor(
     host: HiddenChildHost,
     options: V2HiddenCompletionOptions,
-): Promise<HiddenCompletionExecutor> {
+): Promise<V2HiddenCompletionExecutor> {
     const runs = new WeakMap<HiddenRunHandle, RunState>();
     const generation = options.generation ?? "opencode2";
     const roleTails = new Map<HiddenChildRole, Promise<void>>();
     const note = options.log ?? log;
+    /** Set once by `dispose`; every later open or attempt is refused with it. */
+    let disposed: HiddenCompletionRefusal | undefined;
+    const openRuns = new Set<RunState>();
+    const inFlight = new Set<InFlightAttempt>();
 
     const removeSession = host.removeSession;
     if (!removeSession) throw new Error("Magic Context requires OpenCode 2.0.22 session.remove");
@@ -388,12 +671,13 @@ export async function createV2HiddenCompletionExecutor(
         host,
         (input) => removeSession.call(host, input),
         {
+            db: options.db,
             hook: options.hook,
             generation,
+            hostVersion: options.hostVersion,
             keepSubagents: options.keepSubagents === true,
             log: note,
             removalTimeoutMs: options.removalTimeoutMs,
-            directory: options.directory,
         },
     );
 
@@ -413,10 +697,13 @@ export async function createV2HiddenCompletionExecutor(
     };
 
     const warnedVariants = new Set<string>();
-    const validateVariant = async (model: Model): Promise<Model> => {
+    const validateVariant = async (
+        model: Model,
+        work: HiddenChildSetupBudget["work"],
+    ): Promise<Model> => {
         if (!model.variant || !options.modelCatalog) return model;
         try {
-            const listed = await options.modelCatalog();
+            const listed = await work(options.modelCatalog);
             const rows = Array.isArray(listed)
                 ? listed
                 : listed &&
@@ -433,9 +720,11 @@ export async function createV2HiddenCompletionExecutor(
             ) as { variants?: unknown } | undefined;
             if (!entry) return model;
             if (
-                entry.variants &&
-                typeof entry.variants === "object" &&
-                Object.hasOwn(entry.variants, model.variant)
+                Array.isArray(entry.variants)
+                    ? entry.variants.some((variant) => variant?.id === model.variant)
+                    : entry.variants &&
+                      typeof entry.variants === "object" &&
+                      Object.hasOwn(entry.variants, model.variant)
             )
                 return model;
             const key = `${model.providerID}/${model.modelID}:${model.variant}`;
@@ -446,22 +735,28 @@ export async function createV2HiddenCompletionExecutor(
                 );
             }
             return { providerID: model.providerID, modelID: model.modelID };
-        } catch {
+        } catch (error) {
+            if (error instanceof HiddenSetupTimeout || error instanceof HiddenWorkAborted)
+                throw error;
             return model;
         }
     };
 
-    const resolveHead = async (identity: HiddenRunIdentity): Promise<Model> => {
+    const resolveHead = async (
+        identity: HiddenRunIdentity,
+        work: HiddenChildSetupBudget["work"],
+    ): Promise<Model> => {
         const configured = configuredHead(identity);
-        if (configured) return validateVariant(configured);
-        if (!identity.parentSessionId) {
+        if (configured) return validateVariant(configured, work);
+        const parentSessionId = identity.parentSessionId;
+        if (!parentSessionId) {
             throw new HiddenCompletionRefusal(
                 "hidden_model_unsupported",
                 "Hidden completion requires a configured model or an existing parent session model",
                 true,
             );
         }
-        const parent = await host.get({ sessionID: identity.parentSessionId });
+        const parent = await work(() => host.get({ sessionID: parentSessionId }));
         if (!parent.model) {
             throw new HiddenCompletionRefusal(
                 "hidden_model_unsupported",
@@ -476,45 +771,137 @@ export async function createV2HiddenCompletionExecutor(
         };
     };
 
-    const switchChildModel = async (run: RunState, requested: Model): Promise<void> => {
+    const switchChildModel = async (
+        run: RunState,
+        requested: Model,
+        setup: HiddenChildSetupBudget,
+    ): Promise<void> => {
         if (sameModel(run.child.model, requested)) return;
-        await host.switchModel({
-            sessionID: run.child.id,
-            model: {
-                providerID: requested.providerID,
-                id: requested.modelID,
-                ...(requested.variant ? { variant: requested.variant } : {}),
-            },
-        });
+        await setup.work(() =>
+            host.switchModel({
+                sessionID: run.child.id,
+                model: {
+                    providerID: requested.providerID,
+                    id: requested.modelID,
+                    ...(requested.variant ? { variant: requested.variant } : {}),
+                },
+            }),
+        );
+        setup.check();
         run.child = lifecycle.updateModel(run.child, requested);
+    };
+
+    const partialCompletion = (run: RunState): HiddenCompletion => {
+        const attempt = run.attempt;
+        const rows = attempt
+            ? withReader(options.openReader, (reader) => {
+                  const latest = reader.latestAssistant(run.child.id);
+                  return (
+                      reader.assistantSince?.(run.child.id, attempt.baseline) ??
+                      (latest ? [latest] : [])
+                  ).filter((row) => row.seq > attempt.baseline);
+              })
+            : [];
+        const usage = sumRowUsage(rows);
+        return {
+            text: rows.map(assistantText).filter(Boolean).join("\n") || null,
+            messages: attempt ? toolLoopMessages(attempt.child, rows) : [],
+            usage,
+            tokenLog: runTokenLog(usage),
+            lengthCapped: false,
+        };
     };
 
     const retire = (run: RunState, reason: string): void => {
         if (run.retired) return;
+        // Native retirement can delete the child's rows immediately. Preserve the
+        // interrupted transcript before cleanup so complete per-memory mapping
+        // decisions can still be committed from an unfinished manifest.
+        if (hiddenToolLoop(run.identity) && !run.completion) {
+            try {
+                run.partialCompletion = partialCompletion(run);
+            } catch (error) {
+                note(`[magic-context] could not read interrupted child output: ${String(error)}`);
+            }
+        }
         lifecycle.retire(run.child, reason);
         run.retired = true;
     };
 
-    const interruptAndRetire = async (run: RunState, reason: string): Promise<void> => {
-        try {
-            await host.interrupt({ sessionID: run.child.id });
-        } finally {
-            retire(run, reason);
-        }
+    const interruptAndRetire = (run: RunState, reason: string): Promise<void> => {
+        if (run.retired) return run.retirement ?? Promise.resolve();
+        return (run.retirement ??= (async () => {
+            const id = run.child.id;
+            const warn = (error: unknown) => {
+                const kind = error instanceof Error ? error.constructor.name : typeof error;
+                const message = `[magic-context] hidden child ${id} could not be interrupted (${kind})`;
+                if (options.log) options.log(message);
+                else log(message);
+            };
+            try {
+                await settleWithin(
+                    host.interrupt({ sessionID: id }).catch(warn),
+                    DEFAULT_DISPOSE_DRAIN_MS,
+                );
+            } catch (error) {
+                warn(error);
+            } finally {
+                retire(run, reason);
+            }
+        })());
     };
 
     return {
         capabilities: V2_HIDDEN_EXECUTOR_CAPABILITIES,
         async open(identity) {
+            if (disposed) throw disposed;
+            const roleWait = setupBudget(
+                Date.now() + identity.timeoutMs,
+                (stage) => new HiddenSetupTimeout(stage),
+            );
+            roleWait.setStage("waiting for its role");
             const role = roleFor(identity);
-            const releaseRole = await acquireRole(role);
+            const releaseStore = options.holdStore?.() ?? (() => {});
+            let releaseRole: (() => void) | undefined;
             let openedChild: PersistedHiddenChild | undefined;
+            let opened: RunState | undefined;
             try {
-                await options.ensureAgent?.();
-                const head = await resolveHead(identity);
-                const active = await lifecycle.open(identity, role, head);
+                releaseRole = await roleWait.work(
+                    () => acquireRole(role),
+                    (release) => release(),
+                );
+                if (disposed) throw disposed;
+                const deadline = Date.now() + identity.timeoutMs;
+                const setup = setupBudget(deadline, (stage) => new HiddenSetupTimeout(stage));
+                const work = setup.work;
+                const ensureAgent = options.ensureAgent;
+                if (ensureAgent) {
+                    setup.setStage("reloading the hidden agent");
+                    let pending: Promise<void> | undefined;
+                    try {
+                        await work(() => (pending = ensureAgent.call(options)));
+                    } catch (error) {
+                        if (pending) options.forgetAgent?.(pending);
+                        throw error;
+                    }
+                }
+                setup.setStage("resolving the hidden model");
+                const head = await resolveHead(identity, work);
+                setup.setStage("creating the child session");
+                const active = await work(
+                    () => lifecycle.open(identity, role, head, setup),
+                    (child) => lifecycle.retireLate(child, setup.cleanupMs),
+                );
                 openedChild = active;
-                const handle = { id: active.id, childSessionId: active.id };
+                const configuredModel = toModelEntry(identity.model);
+                const handle: HiddenRunHandle = {
+                    id: active.id,
+                    childSessionId: active.id,
+                    attemptedModel: modelKey(head),
+                    ...(configuredModel?.sourceConfigKey
+                        ? { modelConfigKey: configuredModel.sourceConfigKey }
+                        : {}),
+                };
                 const tokenBudget = identity.metadata?.tokenBudget;
                 const run: RunState = {
                     identity,
@@ -524,40 +911,189 @@ export async function createV2HiddenCompletionExecutor(
                     role,
                     child: active,
                     releaseRole,
+                    releaseStore,
+                    firstDeadline: deadline,
                     failed: false,
                     unsettledFailure: false,
                     retired: false,
                 };
                 runs.set(handle, run);
-                await switchChildModel(run, head);
+                opened = run;
+                openRuns.add(run);
+                if (disposed) noteChildOfDisposedInstance(active.id);
+                setup.setStage("switching the child model");
+                await switchChildModel(run, head, setup);
+                setup.check();
                 return handle;
             } catch (error) {
-                if (openedChild) lifecycle.retire(openedChild, "hidden-run-open-failed");
-                releaseRole();
+                try {
+                    if (openedChild) {
+                        if (error instanceof HiddenSetupTimeout)
+                            noteTimedOutHiddenChild(openedChild.id);
+                        lifecycle.retire(openedChild, "hidden-run-open-failed");
+                    }
+                } finally {
+                    if (opened) openRuns.delete(opened);
+                    releaseRole?.();
+                    releaseStore();
+                }
                 throw error;
             }
         },
         async attempt(handle, request) {
+            const startedAt = Date.now();
             const run = runs.get(handle);
             if (!run) throw new Error("Unknown hidden completion run");
+            const timeoutMs = run.identity.timeoutMs;
+            const deadline = run.firstDeadline ?? startedAt + timeoutMs;
+            run.firstDeadline = undefined;
+            let dispatched = false;
+            const setup = setupBudget(
+                deadline,
+                (stage) =>
+                    dispatched ? new HiddenWorkTimeout(timeoutMs) : new HiddenSetupTimeout(stage),
+                request.signal,
+            );
+            const work = setup.work;
+            const sharedBudget = promptTransportBudget(request.signal);
+            const refuseSliver = () => {
+                const now = Date.now();
+                if (
+                    deadline - now < timeoutMs * 0.05 ||
+                    (sharedBudget && sharedBudget.deadline - now < sharedBudget.timeoutMs * 0.05)
+                )
+                    throw new HiddenSetupTimeout("preparing to send the prompt");
+            };
+            const retireFailedSetup = (error: Error) => {
+                if (error instanceof HiddenSetupTimeout) {
+                    run.deadlineExpired = true;
+                    noteTimedOutHiddenChild(run.child.id);
+                }
+                run.failed = true;
+                run.unsettledFailure = true;
+                if (!run.retirement) retire(run, "hidden-attempt-setup-cancelled");
+            };
+            const stopWithinWork = async (reason: string) => {
+                const retirement = interruptAndRetire(run, reason);
+                if (Date.now() < deadline) await settleWithin(retirement, deadline - Date.now());
+                if (Date.now() >= deadline) run.deadlineExpired = true;
+            };
+            const refuseDisposed = (): void => {
+                if (!disposed) return;
+                run.failed = true;
+                run.unsettledFailure = true;
+                retire(run, "plugin-instance-disposed");
+                throw disposed;
+            };
+            refuseDisposed();
             if (request.signal?.aborted) {
-                await interruptAndRetire(run, "aborted-before-prompt");
+                await stopWithinWork("aborted-before-prompt");
                 throw new Error("Hidden completion prompt aborted");
             }
 
-            const requested = await validateVariant(requestModel(request, run.child.model));
-            if (run.retired) {
-                // Fallback retries share the original handle. A terminal provider failure has
-                // already retired its child, so give the retry a fresh carrier instead of
-                // prompting a session that is queued for deletion.
-                run.child = await lifecycle.create(run.identity, run.role, requested);
-                run.failed = false;
-                run.unsettledFailure = false;
-                run.retired = false;
-                handle.id = run.child.id;
-                handle.childSessionId = run.child.id;
+            let requested: Model;
+            let requestedRef: string;
+            notePromptSetupTimeout(request.signal, () => new HiddenSetupTimeout(setup.stage));
+            try {
+                const previousRetirement = run.retirement;
+                setup.setStage("waiting for the previous child to retire");
+                if (previousRetirement) await work(() => previousRetirement);
+                setup.setStage("resolving the hidden model");
+                requested = await validateVariant(requestModel(request, run.child.model), work);
+                requestedRef = modelKey(requested);
+                const configuredModel = [
+                    run.identity.model,
+                    ...(run.identity.configuredModels ?? []),
+                ]
+                    .map(toModelEntry)
+                    .find((entry) => entry?.model === requestedRef);
+                handle.attemptedModel = requestedRef;
+                handle.modelConfigKey = configuredModel?.sourceConfigKey ?? handle.modelConfigKey;
+                if (
+                    run.identity.kind !== "dreamer-task" &&
+                    request.body.temperature === undefined
+                ) {
+                    const configured = options.historianTemperature?.();
+                    if (typeof configured === "number" && Number.isFinite(configured))
+                        request = {
+                            ...request,
+                            body: { ...request.body, temperature: configured },
+                        };
+                }
+                if (typeof request.body.temperature === "number") {
+                    let metadata: unknown;
+                    try {
+                        const listed = options.modelCatalog
+                            ? await work(options.modelCatalog)
+                            : undefined;
+                        const rows = Array.isArray(listed)
+                            ? listed
+                            : (listed as { data?: unknown[] } | undefined)?.data;
+                        metadata = rows?.find(
+                            (row) =>
+                                row?.providerID === requested.providerID &&
+                                (row?.id === requested.modelID ||
+                                    row?.modelID === requested.modelID),
+                        );
+                    } catch (error) {
+                        if (
+                            error instanceof HiddenSetupTimeout ||
+                            error instanceof HiddenWorkAborted
+                        )
+                            throw error;
+                        // A failed catalog lookup is not evidence of sampling support.
+                    }
+                    const temperature = subagentTemperature(
+                        modelKey(requested),
+                        metadata,
+                        request.body.temperature,
+                        (message) => note(message),
+                    );
+                    const body = { ...request.body };
+                    if (temperature === undefined) delete body.temperature;
+                    else body.temperature = temperature;
+                    request = { ...request, body };
+                }
+                // Session permissions determine which genuine definitions the host can
+                // offer. Cross-provider retries must not retain the previous surface.
+                if (
+                    needsBlockedRead(run.identity.agent, run.child.model.providerID) !==
+                    needsBlockedRead(run.identity.agent, requested.providerID)
+                ) {
+                    retire(run, "hidden-run-tool-surface-changed");
+                }
+                if (run.retired) {
+                    // Fallback retries share the original handle. A terminal provider failure has
+                    // already retired its child, so give the retry a fresh child session instead of
+                    // prompting a session that is queued for deletion.
+                    setup.setStage("creating the replacement child session");
+                    run.child = await work(
+                        () => lifecycle.create(run.identity, run.role, requested, setup),
+                        (child) => lifecycle.retireLate(child, setup.cleanupMs),
+                    );
+                    run.retirement = undefined;
+                    run.deadlineExpired = false;
+                    run.failed = false;
+                    run.unsettledFailure = false;
+                    run.retired = false;
+                    handle.id = run.child.id;
+                    handle.childSessionId = run.child.id;
+                }
+                setup.setStage("switching the child model");
+                await switchChildModel(run, requested, setup);
+                setup.check();
+                setup.setStage("preparing to send the prompt");
+                refuseSliver();
+            } catch (error) {
+                if (error instanceof HiddenSetupTimeout || error instanceof HiddenWorkAborted)
+                    retireFailedSetup(error);
+                throw error;
+            } finally {
+                // From here to host.prompt the remaining preparation is synchronous.
+                notePromptSetupTimeout(request.signal);
             }
-            await switchChildModel(run, requested);
+            // Every await above can span a dispose; nothing is prompted after one.
+            refuseDisposed();
             const baseline = withReader(options.openReader, (reader) =>
                 reader.latestSequence(run.child.id),
             );
@@ -570,116 +1106,188 @@ export async function createV2HiddenCompletionExecutor(
                 shaped: false,
                 budget: run.budget,
             };
+            run.partialCompletion = undefined;
+            run.attempt = { child: attempt, baseline };
             options.hook.registerAttempt(marker, attempt);
-            const deadline = Date.now() + run.identity.timeoutMs;
+            lifecycle.extendDeadline(run.child, deadline);
             const budget = run.budget;
             if (budget?.snapshot().finalizeFired) {
                 throw new DreamTokenBudgetExceeded(run.child.id, budget.snapshot().spent);
             }
             let usageSeq = baseline;
+            let finishedSteps = 0;
             let budgetPoll: ReturnType<typeof setInterval> | undefined;
             let budgetReject!: (error: Error) => void;
             const budgetStopped = new Promise<never>((_resolve, reject) => {
                 budgetReject = reject;
             });
-            if (budget) {
-                budgetPoll = setInterval(() => {
-                    try {
-                        const fresh = withReader(
-                            options.openReader,
-                            (reader) =>
-                                reader.assistantSince?.(run.child.id, usageSeq) ??
-                                (() => {
-                                    const latest = reader.latestAssistant(run.child.id);
-                                    return latest ? [latest] : [];
-                                })(),
+            const chargeBudgetRows = (rows: StoreRow<"assistant">[]) => {
+                if (!budget) return;
+                for (const row of rows) {
+                    if (row.seq <= usageSeq) continue;
+                    // The host fills usage into the existing row at step end. Keep
+                    // rereading an unfinished row instead of consuming its sequence.
+                    if (!row.data.finish) break;
+                    usageSeq = row.seq;
+                    const tokens = row.data.tokens;
+                    const hasUsage = [
+                        tokens?.input,
+                        tokens?.output,
+                        tokens?.cache?.read,
+                        tokens?.cache?.write,
+                        tokens?.reasoning,
+                    ].some((value) => typeof value === "number" && Number.isFinite(value));
+                    const estimatedInput = attempt.requestTokenEstimates?.[finishedSteps++] ?? 0;
+                    const decision = budget.charge(
+                        hasUsage ? Math.max(0, tokens?.input ?? 0) : estimatedInput,
+                        hasUsage ? Math.max(0, tokens?.cache?.read ?? 0) : 0,
+                        hasUsage ? Math.max(0, tokens?.cache?.write ?? 0) : 0,
+                        row.data.finish === "stop" &&
+                            !(row.data.content ?? []).some((part) => part.type === "tool-call"),
+                        false,
+                    );
+                    const onBudgetUpdate = run.identity.metadata?.onBudgetUpdate;
+                    if (typeof onBudgetUpdate === "function")
+                        onBudgetUpdate({ ...budget.snapshot(), sessionId: run.child.id });
+                    if (decision !== "continue") {
+                        attempt.budgetExceeded = new DreamTokenBudgetExceeded(
+                            run.child.id,
+                            budget.snapshot().spent,
                         );
-                        for (const row of fresh) {
-                            if (row.seq <= usageSeq) continue;
-                            usageSeq = row.seq;
-                            const tokens = row.data.tokens;
-                            const decision = budget.charge(
-                                Math.max(0, tokens?.input ?? 0),
-                                Math.max(0, tokens?.cache?.read ?? 0),
-                                Math.max(0, tokens?.cache?.write ?? 0),
-                                row.data.finish === "stop" &&
-                                    !(row.data.content ?? []).some(
-                                        (part) => part.type === "tool-call",
-                                    ),
-                                false,
+                        return attempt.budgetExceeded;
+                    }
+                }
+            };
+            if (budget) {
+                budgetPoll = inRootAsyncContext(() =>
+                    setInterval(() => {
+                        try {
+                            const fresh = withReader(
+                                options.openReader,
+                                (reader) =>
+                                    reader.assistantSince?.(run.child.id, usageSeq) ??
+                                    (() => {
+                                        const latest = reader.latestAssistant(run.child.id);
+                                        return latest ? [latest] : [];
+                                    })(),
                             );
-                            const onBudgetUpdate = run.identity.metadata?.onBudgetUpdate;
-                            if (typeof onBudgetUpdate === "function")
-                                onBudgetUpdate({ ...budget.snapshot(), sessionId: run.child.id });
-                            if (decision !== "continue") {
+                            const exceeded = chargeBudgetRows(fresh);
+                            if (exceeded) {
                                 if (budgetPoll) clearInterval(budgetPoll);
                                 // This host exposes context shaping but no pre-tool execution
                                 // hook for hidden children. Stop at the soft threshold instead
                                 // of allowing another investigation call to execute.
-                                attempt.budgetExceeded = new DreamTokenBudgetExceeded(
-                                    run.child.id,
-                                    budget.snapshot().spent,
-                                );
                                 void interruptAndRetire(run, "token-budget").finally(() =>
-                                    budgetReject(attempt.budgetExceeded as Error),
+                                    budgetReject(exceeded),
                                 );
                                 return;
                             }
+                        } catch (error) {
+                            if (budgetPoll) clearInterval(budgetPoll);
+                            budgetReject(error instanceof Error ? error : new Error(String(error)));
                         }
-                    } catch (error) {
-                        if (budgetPoll) clearInterval(budgetPoll);
-                        budgetReject(error instanceof Error ? error : new Error(String(error)));
-                    }
-                }, POLL_INTERVAL_MS);
+                    }, POLL_INTERVAL_MS),
+                );
             }
             let abortReject!: (error: Error) => void;
             const aborted = new Promise<never>((_resolve, reject) => {
                 abortReject = reject;
             });
             const onAbort = () => {
+                const reason = request.signal?.reason;
+                if (dispatched) noteTimedOutHiddenChild(run.child.id);
+                if (
+                    reason instanceof ModelProducedNoOutputError &&
+                    run.identity.kind === "dreamer-task"
+                ) {
+                    // The outer task records its result after fallback, not the first model's
+                    // no-output timeout. Keep that failed attempt separately so it is not lost.
+                    recordChildInvocation({
+                        db: options.db,
+                        parentSessionId: run.identity.parentSessionId ?? options.projectIdentity,
+                        parentInvocationId: run.identity.parentInvocationId,
+                        harness: "opencode2",
+                        subagent: "dreamer",
+                        task: run.identity.title.replace(/^magic-context-dream-/, ""),
+                        startedAt,
+                        status: "timed_out",
+                        error: reason,
+                        providerId: requested.providerID,
+                        modelId: requested.modelID,
+                    });
+                }
                 void interruptAndRetire(run, "prompt-aborted").finally(() =>
                     abortReject(new Error("Hidden completion prompt aborted")),
                 );
             };
-            const deadlineTimer = setTimeout(
-                () => {
-                    void interruptAndRetire(run, "prompt-timeout").finally(() =>
-                        abortReject(new Error("Hidden completion prompt timed out")),
-                    );
-                },
-                Math.max(0, deadline - Date.now()),
-            );
             request.signal?.addEventListener("abort", onAbort, { once: true });
+            let settle!: () => void;
+            const entry: InFlightAttempt = {
+                cancel: async (refusal) => {
+                    attempt.refusal ??= refusal;
+                    noteChildOfDisposedInstance(run.child.id);
+                    try {
+                        // Stop the host stepping this child while this instance's hooks
+                        // still serve it; any later step would reach the next instance.
+                        await interruptAndRetire(run, "plugin-instance-disposed");
+                    } finally {
+                        abortReject(refusal);
+                    }
+                },
+                reject: (refusal) => {
+                    attempt.refusal ??= refusal;
+                    abortReject(refusal);
+                },
+                settled: new Promise<void>((resolve) => {
+                    settle = resolve;
+                }),
+            };
+            inFlight.add(entry);
+            const stopWatching = host.watchModelActivity?.(run.child.id, () =>
+                noteModelOutputReceived(request.signal),
+            );
+            if (stopWatching) noteModelActivityMonitored(request.signal);
             try {
                 await Promise.race([
-                    host.prompt({ sessionID: run.child.id, text: marker }),
+                    work(() => {
+                        refuseSliver();
+                        dispatched = true;
+                        return host.prompt({ sessionID: run.child.id, text: marker });
+                    }),
                     aborted,
                     ...(budget ? [budgetStopped] : []),
                 ]);
                 await Promise.race([
-                    host.wait({ sessionID: run.child.id }),
+                    work(() => host.wait({ sessionID: run.child.id })),
                     aborted,
                     ...(budget ? [budgetStopped] : []),
                 ]);
-                const row = await Promise.race([
-                    awaitAssistantRow(
-                        options.openReader,
-                        async () => {
-                            try {
-                                const eventError = await host.terminalError?.({
-                                    sessionID: run.child.id,
-                                });
-                                if (eventError !== undefined) return eventError;
-                                return (await host.get({ sessionID: run.child.id })).error;
-                            } catch {
-                                return undefined;
-                            }
-                        },
-                        () => attempt.refusal ?? attempt.stepLimit,
-                        run.child.id,
-                        baseline,
-                        deadline,
-                        request.signal,
+                const { row, outputLimit } = await Promise.race([
+                    work(() =>
+                        awaitAssistantRow(
+                            options.openReader,
+                            async () => {
+                                try {
+                                    const id = run.child.id;
+                                    const terminalError = host.terminalError;
+                                    const eventError = terminalError
+                                        ? await work(() =>
+                                              terminalError.call(host, { sessionID: id }),
+                                          )
+                                        : undefined;
+                                    if (eventError !== undefined) return eventError;
+                                    return (await work(() => host.get({ sessionID: id }))).error;
+                                } catch {
+                                    return undefined;
+                                }
+                            },
+                            () => attempt.refusal ?? attempt.stepLimit,
+                            run.child.id,
+                            baseline,
+                            deadline,
+                            request.signal,
+                            setup.check,
+                        ),
                     ),
                     aborted,
                     ...(budget ? [budgetStopped] : []),
@@ -700,12 +1308,50 @@ export async function createV2HiddenCompletionExecutor(
                 const tokens = row.data.tokens;
                 const tokenNumber = (value: unknown): number | undefined =>
                     typeof value === "number" && Number.isFinite(value) ? value : undefined;
-                const reportedInput = tokenNumber(tokens?.input);
-                const reportedOutput = tokenNumber(tokens?.output);
+                // A refused tool still consumes a model step. Count every assistant
+                // row in this attempt, excluding earlier runs on a reused carrier.
+                const attemptRows = withReader(
+                    options.openReader,
+                    (reader) =>
+                        (outputLimit
+                            ? reader.range?.(run.child.id, baseline, row.seq)
+                            : undefined) ??
+                        reader.assistantSince?.(run.child.id, baseline) ?? [row],
+                );
+                const steps = attemptRows.filter(
+                    (step): step is StoreRow<"assistant"> =>
+                        step.type === "assistant" && step.seq > baseline && step.seq <= row.seq,
+                );
+                // Short runs can settle before the first poll; also collect the final
+                // step of longer runs without charging previously polled steps twice.
+                const exceeded = chargeBudgetRows(steps);
+                if (exceeded) {
+                    await stopWithinWork("token-budget");
+                    throw exceeded;
+                }
+                const cappedChainStart = outputLimit
+                    ? outputLimitChainStart(attemptRows, row.seq)
+                    : row.seq;
+                // Report every earlier real step and the returned reply. In a continuation chain
+                // this is the host's last repeat, whose input is larger because it includes the
+                // earlier replies and instructions. The local budget still charges every request.
+                const usageRows =
+                    cappedChainStart < row.seq
+                        ? steps.filter(
+                              (step) => step.seq < cappedChainStart || step.seq === row.seq,
+                          )
+                        : steps;
+                const reportedUsage = usageRows.some(
+                    (step) =>
+                        tokenNumber(step.data.tokens?.input) !== undefined ||
+                        tokenNumber(step.data.tokens?.output) !== undefined,
+                );
+                const usage = sumRowUsage(usageRows);
                 // A host promise may resolve at the same instant as cancellation.
                 // Never publish a completion after the child has been retired.
-                if (request.signal?.aborted || run.retired || Date.now() >= deadline) {
-                    await interruptAndRetire(run, "prompt-aborted-or-timeout");
+                if (Date.now() >= deadline) throw new HiddenWorkTimeout(timeoutMs);
+                if (request.signal?.aborted || run.retired) {
+                    await stopWithinWork("prompt-aborted-or-timeout");
                     throw new Error(
                         request.signal?.aborted
                             ? "Hidden completion prompt aborted"
@@ -714,44 +1360,65 @@ export async function createV2HiddenCompletionExecutor(
                 }
                 run.completion = {
                     text,
-                    tokenLog: runTokenLog(tokens, run.identity.maxOutputTokens, row.data.finish),
+                    tokenLog: runTokenLog(
+                        reportedUsage ? usage : tokens,
+                        run.identity.maxOutputTokens,
+                        row.data.finish,
+                    ),
                     ...(hiddenToolLoop(run.identity)
-                        ? { messages: toolLoopMessages(attempt) }
+                        ? { messages: toolLoopMessages(attempt, steps) }
                         : {}),
                     reasoning: text ? null : assistantReasoning(row),
                     // If either side is numeric, retain the provider's partial usage
                     // and floor omitted components to zero. With no numeric usage,
                     // use the local meter so budget accounting remains finite.
-                    usage:
-                        reportedInput !== undefined || reportedOutput !== undefined
-                            ? {
-                                  input: reportedInput ?? 0,
-                                  output: reportedOutput ?? 0,
-                                  cacheRead: tokenNumber(tokens?.cache?.read) ?? 0,
-                                  cacheWrite: tokenNumber(tokens?.cache?.write) ?? 0,
-                              }
-                            : meter(system, promptText(request), text ?? ""),
-                    lengthCapped: ["length", "max_tokens"].includes(row.data.finish ?? ""),
+                    usage: reportedUsage ? usage : meter(system, promptText(request), text ?? ""),
+                    lengthCapped: outputLimit || isLengthCapped(row),
                     providerId: row.data.model?.providerID ?? requested.providerID,
                     modelId: row.data.model?.id ?? requested.modelID,
+                    attemptedModel: requestedRef,
+                    modelConfigKey: handle.modelConfigKey,
                 };
                 // Recorded for `keep_subagents` retention: this child now holds a settled run.
                 if (!run.child.ever_settled) run.child = lifecycle.markEverSettled(run.child);
             } catch (caught) {
                 const error =
                     attempt.budgetExceeded ?? attempt.stepLimit ?? attempt.refusal ?? caught;
+                const hostError =
+                    error instanceof HiddenProviderError
+                        ? error.hostError
+                        : error instanceof Error &&
+                            error.message.startsWith("Hidden completion failed:")
+                          ? error.cause
+                          : undefined;
+                annotateSubagentInvocationError(error, {
+                    attemptedModel: handle.attemptedModel,
+                    modelConfigKey: handle.modelConfigKey,
+                    ...(hostError === undefined ? {} : { hostError }),
+                });
                 run.failed = true;
                 if (!(error instanceof HiddenProviderError)) {
                     run.unsettledFailure = true;
                 }
-                if (request.signal?.aborted && !run.retired) {
-                    await interruptAndRetire(run, "prompt-aborted");
+                const dispatchedTimeout = dispatched && isPromptTimeoutError(error);
+                const terminal = hiddenTerminalFailure(error);
+                const timedOutText = terminal
+                    ? terminal.messages.some((message) => message.includes("timed out"))
+                    : error instanceof Error && error.message.includes("timed out");
+                if (error instanceof HiddenSetupTimeout) {
+                    retireFailedSetup(error);
                 } else if (
-                    error instanceof Error &&
-                    error.message.includes("timed out") &&
-                    !run.retired
+                    dispatched &&
+                    (caught instanceof HiddenWorkTimeout || Date.now() >= deadline)
                 ) {
-                    await interruptAndRetire(run, "prompt-timeout");
+                    run.deadlineExpired = true;
+                    noteTimedOutHiddenChild(run.child.id);
+                    void interruptAndRetire(run, "prompt-timeout");
+                } else if (request.signal?.aborted && !run.retired) {
+                    await stopWithinWork("prompt-aborted");
+                } else if (!run.retired && (dispatchedTimeout || timedOutText)) {
+                    if (dispatchedTimeout) noteTimedOutHiddenChild(run.child.id);
+                    await stopWithinWork("prompt-timeout");
                 } else if (
                     (error instanceof HiddenAgentStepLimit ||
                         (error instanceof HiddenProviderError && error.settled)) &&
@@ -761,8 +1428,7 @@ export async function createV2HiddenCompletionExecutor(
                     // gone, any further host step on this child (a scheduled retry, for example)
                     // has no registered request and HiddenChildHook.apply refuses it into the
                     // host's drain loop. Retiring it means the next run starts on a clean child.
-                    await interruptAndRetire(
-                        run,
+                    await stopWithinWork(
                         error instanceof HiddenAgentStepLimit
                             ? "hidden-run-step-limit"
                             : "hidden-run-provider-error",
@@ -770,10 +1436,12 @@ export async function createV2HiddenCompletionExecutor(
                 }
                 throw error;
             } finally {
-                clearTimeout(deadlineTimer);
+                stopWatching?.();
                 if (budgetPoll) clearInterval(budgetPoll);
                 request.signal?.removeEventListener("abort", onAbort);
                 options.hook.releaseAttempt(marker);
+                inFlight.delete(entry);
+                settle();
             }
         },
         async collect(handle) {
@@ -781,11 +1449,28 @@ export async function createV2HiddenCompletionExecutor(
             if (!completion) throw new Error("Hidden completion has no settled output");
             return completion;
         },
+        async collectPartial(handle) {
+            const run = runs.get(handle);
+            if (!run) throw new Error("Hidden completion handle is closed");
+            return run.completion ?? run.partialCompletion ?? partialCompletion(run);
+        },
         async close(handle, settlement) {
             if (!handle) return;
             const run = runs.get(handle);
             if (!run) return;
+            if (run.retirement && (!run.retired || run.deadlineExpired)) {
+                runs.delete(handle);
+                // Return without waiting; the old child keeps its role and store
+                // hold until the interrupt settles or cleanup retires it locally.
+                void run.retirement.finally(() => {
+                    openRuns.delete(run);
+                    run.releaseRole();
+                    run.releaseStore();
+                });
+                return;
+            }
             try {
+                if (run.retirement) await run.retirement;
                 // Settled provider failures are retired in attempt() before the marker is released.
                 // Keep this guard for callers that close an unsuccessful run without an attempt
                 // error, but never make a retired child reusable through close().
@@ -804,9 +1489,41 @@ export async function createV2HiddenCompletionExecutor(
                 }
             } finally {
                 runs.delete(handle);
+                openRuns.delete(run);
                 run.releaseRole();
+                // Session removal below needs no store reads.
+                run.releaseStore();
             }
-            await lifecycle.finish(run.child, run.retired);
+            const finished = lifecycle.finish(run.child, run.retired);
+            if (!run.deadlineExpired) await finished;
+        },
+        async dispose() {
+            disposed ??= new HiddenCompletionRefusal(
+                "hidden_instance_disposed",
+                HIDDEN_RUN_DISPOSED_REASON,
+                true,
+            );
+            const refusal = disposed;
+            for (const run of openRuns) noteChildOfDisposedInstance(run.child.id);
+            const entries = [...inFlight];
+            if (entries.length === 0) return;
+            note(
+                `[magic-context] plugin instance disposed with ${entries.length} hidden run(s) in flight; cancelling them`,
+            );
+            const bound = options.disposeDrainMs ?? DEFAULT_DISPOSE_DRAIN_MS;
+            const deadline = Date.now() + bound;
+            await settleWithin(
+                Promise.allSettled(entries.map((entry) => entry.cancel(refusal))),
+                bound,
+            );
+            // A host interrupt that has not answered in time must not keep the run waiting.
+            for (const entry of entries) entry.reject(refusal);
+            await settleWithin(
+                Promise.allSettled(entries.map((entry) => entry.settled)),
+                deadline - Date.now(),
+            );
         },
     };
 }
+
+import { inRootAsyncContext } from "../shared/sqlite";

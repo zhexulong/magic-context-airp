@@ -4,6 +4,7 @@ import {
 } from "../../hooks/magic-context/read-session-raw";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
+import { markHistoryGapAfterCoverageChange, readSummaryCoverage } from "./history-gap-recovery";
 import {
     clearIndexedMessagesInTransaction,
     indexSourcesAfterOrdinal,
@@ -12,6 +13,7 @@ import {
 } from "./message-index";
 import { clearCachedM0M1, ensureSessionMetaRow } from "./storage-meta-shared";
 import { foldShrunkPartTags, type ShrunkPartMessage } from "./storage-tags";
+import { rewriteMessageLabels } from "./store-generation-rebase-labels";
 
 /**
  * Which projection of the OpenCode store a session's saved coordinates were
@@ -85,6 +87,20 @@ export interface CoordinateRebaseNotice {
      * of sessions stamped by an older build from running again.
      */
     neighbourRecoveryAt: number | null;
+    /**
+     * Set only on a fork. Summaries must normally follow each other without a
+     * gap. A session converted from OpenCode 1 is allowed gaps, because the
+     * conversion renumbered its messages; this notice is what records that
+     * conversion. A fork was never converted itself, so it lists the gaps it
+     * copied from such a parent, and only those are allowed. An empty list
+     * allows none.
+     */
+    inheritedGaps?: InheritedCoordinateGap[];
+}
+
+export interface InheritedCoordinateGap {
+    start: number;
+    end: number;
 }
 
 /** One compartment named in the rebase notice: its sequence and message range. */
@@ -206,6 +222,22 @@ export function readCoordinateRebaseNotice(
                 : [];
         return {
             generation: record.generation,
+            ...(Object.hasOwn(record, "inheritedGaps")
+                ? {
+                      inheritedGaps: Array.isArray(record.inheritedGaps)
+                          ? record.inheritedGaps.flatMap((gap) =>
+                                gap &&
+                                typeof gap === "object" &&
+                                Number.isSafeInteger(gap.start) &&
+                                Number.isSafeInteger(gap.end) &&
+                                gap.start >= 1 &&
+                                gap.end >= gap.start
+                                    ? [{ start: gap.start as number, end: gap.end as number }]
+                                    : [],
+                            )
+                          : [],
+                  }
+                : {}),
             previousGeneration:
                 record.previousGeneration === "v1" || record.previousGeneration === "v2"
                     ? record.previousGeneration
@@ -283,6 +315,12 @@ interface CompartmentCoordinateRow {
     start_message_id: string | null;
     end_message_id: string | null;
     rebase_status: string | null;
+    title: string;
+    content: string;
+    p1: string | null;
+    p2: string | null;
+    p3: string | null;
+    p4: string | null;
 }
 
 function isCompartmentCoordinateRow(row: unknown): row is CompartmentCoordinateRow {
@@ -308,6 +346,8 @@ interface PlannedCompartment {
     end: number;
     status: "ok" | "unresolved";
     previousStatus: "ok" | "unresolved";
+    source: CompartmentCoordinateRow;
+    known: KnownEnds;
 }
 
 interface NoteCoordinateRow {
@@ -402,7 +442,8 @@ function readCompartmentRows(
 ): CompartmentCoordinateRow[] {
     return db
         .prepare(
-            `SELECT id, sequence, start_message, end_message, start_message_id, end_message_id, rebase_status
+            `SELECT id, sequence, start_message, end_message, start_message_id, end_message_id, rebase_status,
+                    title, content, p1, p2, p3, p4
              FROM ${table} WHERE session_id = ? ORDER BY sequence ASC`,
         )
         .all(sessionId)
@@ -483,6 +524,8 @@ function recoverFromNeighbours(
             sequence: row.sequence,
             previousStart: row.start_message,
             previousEnd: row.end_message,
+            source: row,
+            known: own,
             previousStatus:
                 row.rebase_status === "unresolved" ? ("unresolved" as const) : ("ok" as const),
         };
@@ -935,6 +978,7 @@ function* rebaseSteps(
         return emptyOutcome("stamped", generation, impliedGeneration);
     }
 
+    let labelsLeftUnchanged = 0;
     db.exec("BEGIN IMMEDIATE");
     // True once the transaction has been closed here, by COMMIT or by the
     // deliberate ROLLBACK below; the finally block rolls back anything else.
@@ -983,17 +1027,48 @@ function* rebaseSteps(
         outcome.partTagsRekeyed = fold.rekeyedTagNumbers.length;
         outcome.queuedReductionsDiscarded = fold.discardedDropTagNumbers.length;
 
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         const updateCompartment = {
             compartments: db.prepare(
-                "UPDATE compartments SET start_message = ?, end_message = ?, rebase_status = ? WHERE id = ?",
+                "UPDATE compartments SET start_message = ?, end_message = ?, rebase_status = ?, title = ?, content = ?, p1 = ?, p2 = ?, p3 = ?, p4 = ? WHERE id = ?",
             ),
             recomp_compartments: db.prepare(
-                "UPDATE recomp_compartments SET start_message = ?, end_message = ?, rebase_status = ? WHERE id = ?",
+                "UPDATE recomp_compartments SET start_message = ?, end_message = ?, rebase_status = ?, title = ?, content = ?, p1 = ?, p2 = ?, p3 = ?, p4 = ? WHERE id = ?",
             ),
         };
         for (const plan of [...compartmentPlans, ...recompPlans]) {
+            const delta = plan.start - plan.previousStart;
+            const uniform =
+                plan.status === "ok" && !plan.derived && delta === plan.end - plan.previousEnd;
+            const resolveLabel = (ordinal: number): number | undefined => {
+                // Endpoints have stable identities even when the interior's
+                // projection changed non-uniformly. Never infer an interior delta
+                // from only one surviving endpoint.
+                if (ordinal === plan.previousStart && plan.known.start !== undefined)
+                    return plan.known.start;
+                if (ordinal === plan.previousEnd && plan.known.end !== undefined)
+                    return plan.known.end;
+                if (uniform && ordinal >= plan.previousStart && ordinal <= plan.previousEnd)
+                    return ordinal + delta;
+                return undefined;
+            };
+            const textValues = (["title", "content", "p1", "p2", "p3", "p4"] as const).map(
+                (field) => {
+                    const value = plan.source[field];
+                    if (value === null) return null;
+                    const rewritten = rewriteMessageLabels(value, resolveLabel);
+                    labelsLeftUnchanged += rewritten.unchanged;
+                    return rewritten.text;
+                },
+            );
             if (!compartmentPlanChanges(plan)) continue;
-            updateCompartment[plan.table].run(plan.start, plan.end, plan.status, plan.id);
+            updateCompartment[plan.table].run(
+                plan.start,
+                plan.end,
+                plan.status,
+                ...textValues,
+                plan.id,
+            );
             const rebased = plan.status === "ok" ? 1 : 0;
             const unresolved = plan.status === "unresolved" ? 1 : 0;
             if (plan.table === "compartments") {
@@ -1007,6 +1082,7 @@ function* rebaseSteps(
                 outcome.recompCompartmentsUnresolved += unresolved;
             }
         }
+        markHistoryGapAfterCoverageChange(db, sessionId, previousCoverage, true);
         const updateNote = db.prepare(
             "UPDATE notes SET anchor_ordinal = ? WHERE id = ? AND session_id = ?",
         );
@@ -1112,7 +1188,10 @@ function* rebaseSteps(
 
     // One line per rebased session, written unconditionally to magic-context.log
     // so a migration drill can be read back from the log alone.
-    sessionLog(sessionId, formatRebaseLogLine(outcome, performance.now() - startedAt));
+    sessionLog(
+        sessionId,
+        `${formatRebaseLogLine(outcome, performance.now() - startedAt)} labels_left_unchanged=${labelsLeftUnchanged}`,
+    );
     return outcome;
 }
 
@@ -1185,11 +1264,13 @@ export function recoverUnresolvedCompartments(
     db.exec("BEGIN IMMEDIATE");
     let committed = false;
     try {
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         for (const plan of changed) {
             db.prepare(
                 "UPDATE compartments SET start_message = ?, end_message = ?, rebase_status = ? WHERE id = ?",
             ).run(plan.start, plan.end, plan.status, plan.id);
         }
+        markHistoryGapAfterCoverageChange(db, sessionId, previousCoverage);
         // The recovery is recorded in the existing rebase notice, keeping what
         // the last rebase reported. The generation stamp itself is not touched:
         // nothing about the projection changed.
@@ -1199,8 +1280,11 @@ export function recoverUnresolvedCompartments(
             const derivedSequences = new Set(result.derived.map((note) => note.sequence));
             const notice: CoordinateRebaseNotice = {
                 generation,
+                ...(previous?.inheritedGaps !== undefined
+                    ? { inheritedGaps: previous.inheritedGaps }
+                    : {}),
                 previousGeneration: previous?.previousGeneration ?? null,
-                at: previous?.at ?? now,
+                at: previous?.at || now,
                 unresolvedCompartments: result.unresolved.length,
                 discardedReductions: previous?.discardedReductions ?? 0,
                 droppedDepthRows: previous?.droppedDepthRows ?? 0,

@@ -15,6 +15,7 @@ pub mod test_bin;
 #[cfg(test)]
 pub mod test_env;
 pub mod workspaces;
+pub mod writer_diagnostics;
 
 use std::path::PathBuf;
 
@@ -29,6 +30,7 @@ use std::path::PathBuf;
 /// Resolution is two `stat` calls, so doing it per command is cheap.
 pub struct AppState {
     resolve_db_path: fn() -> Option<PathBuf>,
+    opencode_enrichment: commands::OpencodeEnrichment,
 }
 
 impl AppState {
@@ -41,6 +43,7 @@ impl AppState {
     pub fn with_resolver(resolve: fn() -> Option<PathBuf>) -> Self {
         Self {
             resolve_db_path: resolve,
+            opencode_enrichment: Default::default(),
         }
     }
 

@@ -7,7 +7,7 @@ import {
     setRawMessageProvider,
     withRawSessionMessageCache,
 } from "../../../hooks/magic-context/read-session-chunk";
-import { extractToolCallSummaries } from "../../../hooks/magic-context/read-session-formatting";
+import { hasCompletedToolCall } from "../../../hooks/magic-context/read-session-formatting";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
@@ -22,7 +22,7 @@ import type { SubagentInvocationStatus } from "../storage-subagent-invocations";
 import { failedInvocationStatus, recordChildInvocation } from "../subagent-token-capture";
 import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import { type LeaseAcquisition, runLeaseGuardedWrite, startLeaseHeartbeat } from "./lease";
-import { buildPrimerSeed, selectPrimerOriginCandidate } from "./primer-seed";
+import { buildPrimerSeed, buildPrimerSeedAsync, selectPrimerOriginCandidate } from "./primer-seed";
 import { PRIMER_INVESTIGATOR_SYSTEM_PROMPT } from "./task-prompts";
 
 const REFRESH_PRIMERS_PER_RUN = 5;
@@ -49,8 +49,8 @@ export interface RefreshPrimersArgs {
      * (JSONL), so the orientation seed read works on Pi-only installs where there
      * is no opencode.db. OpenCode leaves this undefined — the seed read falls to
      * the read-only opencode.db path. Returning null → closed-book fallback.
-     * May be async (Pi JSONL discovery is async); the returned provider serves
-     * synchronous summary pages without retaining the historical transcript.
+     * May be async (Pi JSONL discovery is async); background seed assembly prefers
+     * its async range reader without retaining the historical transcript.
      */
     rawProviderFactory?: (
         sessionId: string,
@@ -136,22 +136,14 @@ Return valid JSON only, no markdown fencing:
 { "answer": "..." }`;
 }
 
-/**
- * Grounding gate: the investigation must have actually USED its tools. A run
- * that made zero tool calls is a pure paraphrase of the orientation — exactly
- * the "stale re-summary" failure the open-book redesign exists to prevent — so
- * its answer is NOT committed (keep-existing). Counts any tool call in the run
- * (robust against part-shape drift; reuses the battle-tested summary extractor).
- */
-function investigationToolCallCount(messages: unknown[]): number {
-    if (!Array.isArray(messages)) return 0;
-    let count = 0;
-    for (const message of messages) {
-        if (message === null || typeof message !== "object") continue;
+/** Without a successful result, a refresh has no new evidence to replace the stored answer. */
+function hasInvestigationEvidence(messages: unknown[]): boolean {
+    if (!Array.isArray(messages)) return false;
+    return messages.some((message) => {
+        if (message === null || typeof message !== "object") return false;
         const parts = (message as { parts?: unknown }).parts;
-        if (Array.isArray(parts)) count += extractToolCallSummaries(parts).length;
-    }
-    return count;
+        return Array.isArray(parts) && hasCompletedToolCall(parts);
+    });
 }
 
 function parseAnswer(messages: unknown[], fallback: string): string {
@@ -213,7 +205,7 @@ async function refreshOnePrimer(
     signal: AbortSignal,
 ): Promise<boolean> {
     // Build the orientation seed. On Pi, resolve a raw provider for the origin
-    // session (async JSONL discovery) BEFORE the synchronous seed scope; on
+    // session before rendering, and await its yielding traversal; on
     // OpenCode, the read falls to the read-only opencode.db path.
     const originSessionId = originSessionIdForPrimer(args, primer);
     let provider: RawMessageProvider | null = null;
@@ -224,15 +216,17 @@ async function refreshOnePrimer(
             provider = null; // → closed-book fallback inside buildPrimerSeed
         }
     }
-    const seed = withRawSessionMessageCache(() => {
+    const seed = await (async () => {
         const unregister =
             provider && originSessionId ? setRawMessageProvider(originSessionId, provider) : null;
         try {
-            return buildPrimerSeed(args.db, primer);
+            return provider?.iterateMessageRangeAsync
+                ? await buildPrimerSeedAsync(args.db, primer)
+                : withRawSessionMessageCache(() => buildPrimerSeed(args.db, primer));
         } finally {
             unregister?.();
         }
-    });
+    })();
 
     let agentSessionId: string | null = null;
     let promptSettled = false;
@@ -249,7 +243,10 @@ async function refreshOnePrimer(
                 prompt,
                 title: "magic-context-dream-refresh-primers",
                 callContext: "dreamer:refresh-primers",
-                metadata: { tokenBudget: args.tokenBudget, onBudgetUpdate: args.onBudgetUpdate },
+                metadata: {
+                    tokenBudget: args.tokenBudget,
+                    onBudgetUpdate: args.onBudgetUpdate,
+                },
                 model: args.model,
                 fallbackModels: args.fallbackModels,
                 language: args.language,
@@ -266,8 +263,7 @@ async function refreshOnePrimer(
                 messages: run.completion.messages ?? [],
             });
             const answer = run.validated.trim();
-            if (!answer || investigationToolCallCount(run.completion.messages ?? []) === 0)
-                return false;
+            if (!answer || !hasInvestigationEvidence(run.completion.messages ?? [])) return false;
             runLeaseGuardedWrite(args.db, args.holderId, args.leaseKey, () => {
                 updatePrimerAnswer(args.db, primer.id, answer);
             });
@@ -331,16 +327,17 @@ async function refreshOnePrimer(
         );
         promptSettled = true;
 
-        recordInvocation(args, startedAt, { status: "completed", messages: run.output });
+        recordInvocation(args, startedAt, {
+            status: "completed",
+            messages: run.output,
+        });
 
         const answer = run.validated.trim();
         if (!answer) return false;
 
-        // Grounding gate: a run that used no tools is a paraphrase, not an
-        // investigation — keep the existing answer rather than commit it.
-        if (investigationToolCallCount(run.output) === 0) {
+        if (!hasInvestigationEvidence(run.output)) {
             log(
-                `[dreamer] refresh-primers: primer #${primer.id} answer not committed (no investigation tool calls)`,
+                `[dreamer] refresh-primers: primer #${primer.id} answer not committed (no successful investigation tool results)`,
             );
             return false;
         }
@@ -355,7 +352,10 @@ async function refreshOnePrimer(
             `[dreamer] refresh-primers failed (primer #${primer.id}): ${desc.brief}`,
             desc.stackHead ? { stackHead: desc.stackHead } : undefined,
         );
-        recordInvocation(args, startedAt, { status: failedInvocationStatus(error), error });
+        recordInvocation(args, startedAt, {
+            status: failedInvocationStatus(error),
+            error,
+        });
         throw error;
     } finally {
         if (agentSessionId && args.client)
@@ -379,18 +379,24 @@ function originSessionIdForPrimer(args: RefreshPrimersArgs, primer: Primer): str
 function recordInvocation(
     args: RefreshPrimersArgs,
     startedAt: number,
-    params: { status: SubagentInvocationStatus; messages?: unknown[]; error?: unknown },
+    params: {
+        status: SubagentInvocationStatus;
+        messages?: unknown[];
+        error?: unknown;
+    },
 ): void {
     if (!args.parentSessionId) return;
     recordChildInvocation({
         db: args.db,
         parentSessionId: args.parentSessionId,
-        harness: "opencode",
+        harness: args.hiddenCompletionExecutor?.capabilities.harness ?? "opencode",
         subagent: "dreamer",
         task: "refresh-primers",
         startedAt,
         status: params.status,
         messages: params.messages,
+        attemptedModel: args.model,
+        configuredModels: args.fallbackModels,
         error: params.error,
     });
 }

@@ -3,7 +3,13 @@ import { createHash } from "node:crypto";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { sessionLog } from "../../shared/logger";
 import { clearCapturedLkgMeasurement } from "./lkg-measured-request";
+import {
+    clearLkgRecoveryPrefixes,
+    clearLkgRecoverySession,
+    noteLkgCapturedPrefix,
+} from "./lkg-recovery-prefix";
 import { providerVisibleMessage } from "./provider-visible-parts";
+import { resetServedCheckForTest } from "./served-check";
 import type { MessageLike } from "./transform-operations";
 
 export interface LkgSlot {
@@ -34,8 +40,32 @@ export interface LkgEntryNote {
     anchorIndex: number;
 }
 
-const LKG_TOTAL_BYTES = 64 * 1024 * 1024;
-const LKG_SINGLE_SLOT_BYTES = 24 * 1024 * 1024;
+const POSITIONAL_SYSTEM_KEY = "\0mc-system:";
+
+/**
+ * Identity used only to match a last-good replay against the current input.
+ * Never assign it to a host message's `info.id`, and never tag a message by
+ * it: tags are the `§N§` numbers the model passes to `ctx_reduce`, and they
+ * must stay keyed by real host message ids so a drop survives restarts.
+ */
+export function lkgInputIdentity(id: unknown, role: unknown, index: number): string | null {
+    if (typeof id === "string" && id.length > 0)
+        return id.startsWith(POSITIONAL_SYSTEM_KEY) ? null : id;
+    // Content is checked separately by the aligned pristine digest. Position
+    // distinguishes repeated announcements without inventing a host message id.
+    return role === "system" ? `${POSITIONAL_SYSTEM_KEY}${index}` : null;
+}
+
+// One slot must hold any request a provider will accept. Anthropic's limit is
+// 32 MB of request JSON, and screenshot-heavy sessions reach it long before the
+// token window. Slot size is counted as two heap bytes per JSON character, so a
+// 32 MB request needs 64 MiB plus its digests. A smaller cap rejects the
+// synchronous capture a rebuilding pass requires, so every such pass is refused
+// and the session cannot leave its frozen replay.
+const LKG_SINGLE_SLOT_BYTES = 72 * 1024 * 1024;
+// Room for two sessions at that size; older slots are evicted first and reload
+// from durable storage when needed.
+const LKG_TOTAL_BYTES = 160 * 1024 * 1024;
 const LKG_METADATA_BYTES = 256;
 
 class MagicContextLkgHeapHolder {
@@ -43,6 +73,7 @@ class MagicContextLkgHeapHolder {
 }
 
 const lkgHeapHolder = new MagicContextLkgHeapHolder();
+const pendingCaptureGenerations = new Map<string, { generation: number; pending: number }>();
 let totalBytes = 0;
 const hydrationPassBySession = new BoundedSessionMap<number>(1_000);
 const hydrationAttemptBySession = new BoundedSessionMap<number>(1_000);
@@ -72,6 +103,31 @@ export function registerLkgPersistence(backend: LkgPersistenceBackend | undefine
 export function beginLkgPass(sessionId: string): void {
     const next = (hydrationPassBySession.peek(sessionId) ?? 0) + 1;
     hydrationPassBySession.set(sessionId, next);
+}
+
+function advanceCaptureGeneration(sessionId: string): void {
+    const active = pendingCaptureGenerations.get(sessionId);
+    if (active) active.generation++;
+}
+
+/** Track replacement or invalidation while a callback holds a slot, even if the cache evicts it. */
+export function holdLkgCaptureGeneration(sessionId: string) {
+    let active = pendingCaptureGenerations.get(sessionId);
+    if (!active) {
+        active = { generation: 0, pending: 0 };
+        pendingCaptureGenerations.set(sessionId, active);
+    }
+    const state = active;
+    const { generation } = state;
+    state.pending++;
+    return {
+        isCurrent: () =>
+            state.generation === generation && pendingCaptureGenerations.get(sessionId) === state,
+        release: () => {
+            if (--state.pending === 0 && pendingCaptureGenerations.get(sessionId) === state)
+                pendingCaptureGenerations.delete(sessionId);
+        },
+    };
 }
 
 function slotBytes(slot: LkgSlot): number {
@@ -641,8 +697,10 @@ export function captureSlot(sessionId: string, slot: LkgSlot): boolean {
         bytes,
     };
     lkgHeapHolder.entries.set(sessionId, entry);
+    advanceCaptureGeneration(sessionId);
     totalBytes += bytes;
     hydrationAttemptBySession.delete(sessionId);
+    noteLkgCapturedPrefix(sessionId);
     return true;
 }
 
@@ -721,6 +779,11 @@ export function getInMemorySlot(sessionId: string): LkgSlot | undefined {
     return entry ? copySlotForRead(entry.slot) : undefined;
 }
 
+/** Identify a single capture without exposing its mutable slot or hydrating from disk. */
+export function getInMemorySlotIdentity(sessionId: string): object | undefined {
+    return lkgHeapHolder.entries.get(sessionId);
+}
+
 export function getSlot(sessionId: string): LkgSlot | undefined {
     const entry = lkgHeapHolder.entries.get(sessionId);
     if (!entry) {
@@ -738,6 +801,7 @@ export function getSlot(sessionId: string): LkgSlot | undefined {
 
 /** Evict only the process copy; durable replay authority is unchanged. */
 export function forgetInMemorySlot(sessionId: string): void {
+    clearLkgRecoverySession(sessionId);
     const entry = lkgHeapHolder.entries.get(sessionId);
     if (entry) {
         lkgHeapHolder.entries.delete(sessionId);
@@ -746,6 +810,7 @@ export function forgetInMemorySlot(sessionId: string): void {
 }
 
 export function dropSlot(sessionId: string, _reason?: string): void {
+    advanceCaptureGeneration(sessionId);
     clearCapturedLkgMeasurement(sessionId);
     forgetInMemorySlot(sessionId);
     // The durable row must follow the drop: a slot invalidated in memory
@@ -762,13 +827,16 @@ export function dropSlot(sessionId: string, _reason?: string): void {
     if (pass !== undefined) hydrationAttemptBySession.set(sessionId, pass);
 }
 
-export function noteEntry(sessionId: string, messages: MessageLike[]): LkgEntryNote | null {
+export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote | null {
     const slot = getSlot(sessionId);
     if (!slot) return null;
-    const entryInputIds = messages.map((message) => {
-        const id = (message.info as { id?: unknown } | undefined)?.id;
-        return typeof id === "string" ? id : "";
-    });
+    // Covered instructions can still be served from the saved prefix. Their
+    // positions and bytes must be proved too, even while transform stages set
+    // them aside to keep them out of tagging and ordinary history trimming.
+    const messages = input;
+    const entryInputIds = messages.map(
+        (message, index) => lkgInputIdentity(message.info?.id, message.info?.role, index) ?? "",
+    );
     const anchorIndex = entryInputIds.indexOf(slot.lastInputMessageId);
     if (anchorIndex < 0) return null;
     // Digest the whole input, not only the prefix the slot needs: the entry
@@ -1104,6 +1172,9 @@ export function getLkgDigestsComputedForTest(): number {
 }
 
 export function resetLkgSlotsForTest(): void {
+    clearLkgRecoveryPrefixes();
+    // A simulated restart forgets what this process served, as a real one does.
+    resetServedCheckForTest();
     digestMemo.clear();
     digestMemoBytes = 0;
     sharedLkgEntryDigests.clear();
@@ -1112,6 +1183,7 @@ export function resetLkgSlotsForTest(): void {
     }
     lkgDigestsComputed = 0;
     lkgHeapHolder.entries.clear();
+    pendingCaptureGenerations.clear();
     totalBytes = 0;
     persistenceBackend = undefined;
     hydrationPassBySession.clear();

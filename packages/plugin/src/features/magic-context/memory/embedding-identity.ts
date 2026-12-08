@@ -2,6 +2,7 @@ import type { EmbeddingConfig } from "../../../config/schema/magic-context";
 import { DEFAULT_LOCAL_EMBEDDING_MODEL } from "../../../config/schema/magic-context";
 import { resolveEmbeddingTextPrefixes } from "./embedding-model-match";
 import { getSynapseLaneIdentity } from "./embedding-synapse";
+import { getCachedLocalEmbeddingPooling } from "./local-embedding-pooling";
 import { computeNormalizedHash } from "./normalize-hash";
 
 function normalizeEndpoint(endpoint?: string): string {
@@ -41,6 +42,12 @@ export function getEmbeddingProviderIdentity(config: EmbeddingConfig): string {
     }
 
     const truncate = config.provider === "openai-compatible" ? config.truncate?.trim() : undefined;
+    // A requested output width picks a different vector subspace out of the same
+    // weights (Matryoshka MRL), so it MUST fold into identity exactly like the
+    // model name does. Spread CONDITIONALLY and omit when unset: the identity
+    // stays byte-identical for every config that never sets it, so this field
+    // forces no global re-embed on upgrade.
+    const dimensions = config.provider === "openai-compatible" ? config.dimensions : undefined;
     const documentPrefix =
         config.provider === "openai-compatible"
             ? resolveEmbeddingTextPrefixes(
@@ -60,6 +67,18 @@ export function getEmbeddingProviderIdentity(config: EmbeddingConfig): string {
         config.provider === "local" && config.local_dtype && config.local_dtype !== "fp32"
             ? config.local_dtype
             : undefined;
+    const localPooling =
+        config.provider === "local"
+            ? getCachedLocalEmbeddingPooling(config.model?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL)
+            : null;
+    // The original local default was mean pooling with normalization. Preserve
+    // its identity for declared mean models with a Normalize module and for
+    // models that do not declare a sentence-transformers Pooling module.
+    const localPoolingFingerprint =
+        localPooling?.status === "ready" &&
+        (localPooling.pooling !== "mean" || !localPooling.normalize)
+            ? `${localPooling.pooling};normalize=${localPooling.normalize}`
+            : undefined;
     const identityInput =
         config.provider === "openai-compatible"
             ? {
@@ -75,6 +94,7 @@ export function getEmbeddingProviderIdentity(config: EmbeddingConfig): string {
                   inputType: config.input_type?.trim() || "",
                   ...(documentPrefix ? { documentPrefix } : {}),
                   ...(truncate ? { truncate } : {}),
+                  ...(dimensions ? { dimensions } : {}),
               }
             : {
                   provider: "local",
@@ -83,6 +103,7 @@ export function getEmbeddingProviderIdentity(config: EmbeddingConfig): string {
                   apiKeyPresent: false,
                   runtimeFingerprint: LOCAL_EMBEDDING_RUNTIME_FINGERPRINT,
                   ...(localDtype ? { localDtype } : {}),
+                  ...(localPoolingFingerprint ? { localPooling: localPoolingFingerprint } : {}),
               };
 
     return `embedding-provider:${computeNormalizedHash(JSON.stringify(identityInput))}`;

@@ -2,7 +2,16 @@ import { Buffer } from "node:buffer";
 import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
+import { raiseForHeadWrite, readStoredHead } from "./storage-unserved-rewrite";
 import type { SessionMeta } from "./types";
+
+/** Read the boundary's coverage in the same SELECT as the cached summary. */
+export const CACHED_TRIM_PARTIAL_SQL = `EXISTS (
+    SELECT 1 FROM compartments
+    WHERE compartments.session_id = session_meta.session_id
+      AND compartments.end_message_id = session_meta.cached_m0_last_baseline_end_message_id
+      AND compartments.end_block_index IS NOT NULL
+)`;
 
 export interface SessionMetaRow {
     session_id: string;
@@ -12,7 +21,7 @@ export interface SessionMetaRow {
     last_nudge_tokens: number;
     last_nudge_band: string;
     last_transform_error: string;
-    is_subagent: number;
+    is_subagent: number | null;
     last_context_percentage: number;
     last_input_tokens: number;
     observed_safe_input_tokens: number;
@@ -35,6 +44,8 @@ export interface SessionMetaRow {
     /** Coverage watermarks paired atomically with cached_m1_bytes. */
     cached_m1_max_memory_id: number | null;
     cached_m1_max_memory_mutation_id: number | null;
+    cached_m0_last_baseline_end_message_id: string | null;
+    cached_trim_partial?: number;
     cached_m0_project_memory_epoch: number | null;
     cached_m0_workspace_fingerprint: string | null;
     cached_m0_project_user_profile_version: number | null;
@@ -95,6 +106,7 @@ export const SESSION_META_SELECT_COLUMNS = [
     "cached_m1_bytes",
     "cached_m1_max_memory_id",
     "cached_m1_max_memory_mutation_id",
+    "cached_m0_last_baseline_end_message_id",
     "cached_m0_project_memory_epoch",
     "cached_m0_workspace_fingerprint",
     "cached_m0_project_user_profile_version",
@@ -259,7 +271,7 @@ export function isSessionMetaRow(row: unknown): row is SessionMetaRow {
         typeof r.last_nudge_tokens === "number" &&
         isStringOrNull(r.last_nudge_band) &&
         isStringOrNull(r.last_transform_error) &&
-        typeof r.is_subagent === "number" &&
+        isNumberOrNull(r.is_subagent) &&
         typeof r.last_context_percentage === "number" &&
         typeof r.last_input_tokens === "number" &&
         isNumberOrNull(r.observed_safe_input_tokens) &&
@@ -345,6 +357,8 @@ export function getDefaultSessionMeta(sessionId: string): SessionMeta {
         cachedM1Bytes: null,
         cachedM1MaxMemoryId: null,
         cachedM1MaxMemoryMutationId: null,
+        cachedM0TrimBoundaryId: null,
+        cachedM0TrimBoundaryPartial: false,
         cachedM0ProjectMemoryEpoch: null,
         cachedM0WorkspaceFingerprint: null,
         cachedM0ProjectUserProfileVersion: null,
@@ -381,8 +395,10 @@ const sessionMetaExistsStatements = new WeakMap<Database, Statement>();
 export function ensureSessionMetaRow(
     db: Database,
     sessionId: string,
-    initialIsSubagent = false,
+    initialIsSubagent: boolean | null = getHarness() === "opencode2" ? null : false,
 ): void {
+    // OC2 callers that only write metadata have not read the host parent yet.
+    // Keep that classification unknown until getOrCreateSessionMeta resolves it.
     let exists = sessionMetaExistsStatements.get(db);
     if (!exists) {
         exists = prepareCachedStatement(db, "SELECT 1 FROM session_meta WHERE session_id = ?");
@@ -406,7 +422,7 @@ export function ensureSessionMetaRow(
         defaults.lastNudgeTokens,
         defaults.lastNudgeBand ?? "",
         defaults.lastTransformError ?? "",
-        initialIsSubagent ? 1 : 0,
+        initialIsSubagent === null ? null : initialIsSubagent ? 1 : 0,
         defaults.lastContextPercentage,
         defaults.lastInputTokens,
         defaults.observedSafeInputTokens,
@@ -482,6 +498,8 @@ export function toSessionMeta(row: SessionMetaRow): SessionMeta {
         cachedM1Bytes: toBufferOrNull(row.cached_m1_bytes),
         cachedM1MaxMemoryId: numOrNull(row.cached_m1_max_memory_id),
         cachedM1MaxMemoryMutationId: numOrNull(row.cached_m1_max_memory_mutation_id),
+        cachedM0TrimBoundaryId: row.cached_m0_last_baseline_end_message_id || null,
+        cachedM0TrimBoundaryPartial: row.cached_trim_partial === 1,
         cachedM0ProjectMemoryEpoch: numOrNull(row.cached_m0_project_memory_epoch),
         cachedM0WorkspaceFingerprint: stringOrNull(row.cached_m0_workspace_fingerprint),
         cachedM0ProjectUserProfileVersion: numOrNull(row.cached_m0_project_user_profile_version),
@@ -543,6 +561,15 @@ export function persistCachedM0(
     payload: PersistCachedM0Payload,
 ): void {
     ensureSessionMetaRow(db, sessionId);
+    // The new head and the saved-change raise it may need commit together.
+    db.transaction(() => {
+        const before = readStoredHead(db, sessionId);
+        writeCachedM0(db, sessionId, payload);
+        raiseForHeadWrite(db, sessionId, before);
+    }).immediate();
+}
+
+function writeCachedM0(db: Database, sessionId: string, payload: PersistCachedM0Payload): void {
     db.prepare(
         `UPDATE session_meta SET
             cached_m0_bytes = ?,
@@ -591,6 +618,40 @@ export function persistCachedM0(
         payload.projectIdentity ?? null,
         sessionId,
     );
+}
+
+/**
+ * Store head columns that were staged earlier (OpenCode 2's compaction hook
+ * renders a head, puts the old one back, and commits the staged one once the
+ * host admits the compaction). Writes only while every column still holds
+ * `expected`, so a head changed meanwhile is not overwritten; returns whether
+ * it wrote. A changed head raises the saved-change counter in the same
+ * transaction, like every other head write.
+ */
+export function commitStagedHeadColumns(
+    db: Database,
+    sessionId: string,
+    columns: readonly string[],
+    staged: Readonly<Record<string, unknown>>,
+    expected: Readonly<Record<string, unknown>>,
+): boolean {
+    return db
+        .transaction(() => {
+            const before = readStoredHead(db, sessionId);
+            const result = db
+                .prepare(
+                    `UPDATE session_meta SET ${columns.map((key) => `${key} = ?`).join(", ")} WHERE session_id = ? AND ${columns.map((key) => `${key} IS ?`).join(" AND ")}`,
+                )
+                .run(
+                    ...(columns.map((key) => staged[key] ?? null) as never[]),
+                    sessionId,
+                    ...(columns.map((key) => expected[key] ?? null) as never[]),
+                );
+            if (result.changes !== 1) return false;
+            raiseForHeadWrite(db, sessionId, before);
+            return true;
+        })
+        .immediate();
 }
 
 export function clearCachedM0M1(db: Database, sessionId: string): void {

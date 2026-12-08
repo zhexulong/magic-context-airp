@@ -9,9 +9,17 @@ import { indexMessagesAfterOrdinal } from "../../features/magic-context/message-
 import { runMigrations } from "../../features/magic-context/migrations";
 import type { UnifiedSearchResult } from "../../features/magic-context/search";
 import * as searchModule from "../../features/magic-context/search";
-import { MAX_UNIFIED_SEARCH_LIMIT } from "../../features/magic-context/search";
+import {
+    MAX_UNIFIED_SEARCH_LIMIT,
+    searchMessageHistory,
+} from "../../features/magic-context/search";
 import { getOrCreateSessionMeta, queueMemoryMutation } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
+import {
+    insertTag,
+    markTagDropped,
+    updateTagStatus,
+} from "../../features/magic-context/storage-tags";
 import {
     injectM0M1,
     materializeM0,
@@ -26,7 +34,7 @@ import { createCtxSearchTools } from "./tools";
 const toolContext = (sessionID = "ses-search", directory?: string) =>
     ({ sessionID, directory }) as never;
 const EXPAND_HINT =
-    "Use ctx_expand(start, end) with the range from any message result above to read the full conversation context.";
+    "Use ctx_expand(start, end) with the range from any message result above to read the conversation context. If the host no longer holds those messages, ctx_expand returns indexed text from the search archive only, with no surrounding messages or tool output.";
 const NOTE_EXPAND_HINT =
     "Use ctx_expand(start=N-10, end=N) around any note @msg anchor above to read the surrounding conversation context.";
 
@@ -46,6 +54,107 @@ describe("createCtxSearchTools", () => {
 
     afterEach(() => {
         closeQuietly(db);
+    });
+
+    it("hosted reranking reaches OpenCode output and cancellation without exposing the key", async () => {
+        const originalSearch = searchModule.unifiedSearch;
+        // Repeated comparisons must not change retrieval counters and reorder tied hits.
+        const search = spyOn(searchModule, "unifiedSearch").mockImplementation(
+            (database, session, project, query, options) =>
+                originalSearch(database, session, project, query, {
+                    ...options,
+                    countRetrievals: false,
+                    measurementDisabled: true,
+                }),
+        );
+        const key = "FAKE_OPENCODE_RERANK_KEY_765";
+        let mode = "success";
+        let calls = 0;
+        let started: (() => void) | undefined;
+        const server = Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            async fetch(req) {
+                calls++;
+                expect(req.headers.get("Authorization")).toBe(`Bearer ${key}`);
+                const { documents } = (await req.json()) as { documents: string[] };
+                if (mode === "abort") {
+                    started?.();
+                    return new Promise<Response>(() => {});
+                }
+                if (mode === "failure") return new Response(key, { status: 401 });
+                return Response.json({
+                    results: documents.map((_, index) => ({ index, relevance_score: index })),
+                });
+            },
+        });
+        const query = "why does prompt cache budget stay stable";
+        for (let i = 0; i < 3; i++)
+            insertMemory(db, {
+                projectPath: "git:rerank",
+                category: "ARCHITECTURE",
+                content: `prompt cache budget stable memory ${i}`,
+            });
+        const deps = {
+            db,
+            resolveProjectPath: () => "git:rerank",
+            embeddingEnabled: false,
+            memoryEnabled: true,
+            readMessages: () => [],
+            rerankConnectionFile: "/nonexistent/rerank-test-765",
+        };
+        const config = {
+            provider: "remote" as const,
+            endpoint: String(server.url),
+            model: "reranker",
+            api_key: key,
+            timeout_ms: 1500,
+            top_n: 20,
+        };
+        try {
+            const defaults = createCtxSearchTools(deps);
+            const off = createCtxSearchTools({
+                ...deps,
+                rerankConfig: { provider: "off", timeout_ms: 1500, top_n: 20 },
+            });
+            const baseline = await defaults.ctx_search.execute(
+                { query, sources: ["memory"] },
+                toolContext(),
+            );
+            expect(baseline).toBe(
+                await off.ctx_search.execute({ query, sources: ["memory"] }, toolContext()),
+            );
+            expect(calls).toBe(0);
+            const tools = createCtxSearchTools({ ...deps, rerankConfig: config });
+            const success = await tools.ctx_search.execute(
+                { query, sources: ["memory"] },
+                toolContext(),
+            );
+            expect(success).not.toContain("Reranking skipped");
+            expect(success).not.toBe(baseline);
+            mode = "failure";
+            expect(
+                await tools.ctx_search.execute({ query, sources: ["memory"] }, toolContext()),
+            ).toBe(`${baseline}\nReranking skipped: http_401`);
+            mode = "abort";
+            const seen = new Promise<void>((resolve) => {
+                started = resolve;
+            });
+            const controller = new AbortController();
+            const pending = tools.ctx_search.execute({ query, sources: ["memory"] }, {
+                sessionID: "ses-search",
+                abort: controller.signal,
+            } as never);
+            await seen;
+            controller.abort(new Error(key));
+            const aborted = await pending;
+            expect(aborted).toBe(`${baseline}\nReranking skipped: aborted`);
+            expect(aborted).not.toContain(key);
+            expect(calls).toBe(3);
+        } finally {
+            search.mockRestore();
+            server.stop(true);
+        }
     });
 
     it("validates required query", async () => {
@@ -107,6 +216,8 @@ describe("createCtxSearchTools", () => {
             });
             expect(memory.id).toBe(id);
         }
+        // Equal FTS scores break ties by update time, not by insertion speed.
+        db.prepare("UPDATE memories SET updated_at = id").run();
         const visibleIds = [3, 4, 54, 5, 7, 49, 53, 6, 50, 51, 52, 55];
         db.prepare("INSERT INTO session_meta (session_id, memory_block_ids) VALUES (?, ?)").run(
             "ses-reporter",
@@ -126,7 +237,7 @@ describe("createCtxSearchTools", () => {
         );
 
         expect(result).toBe(
-            'No hidden results found for "Odoo".\n\nMemories: 7 matches found, all already visible in your project-memory block (ids 3, 6, 7, 49, 50, 51, 55).',
+            'No hidden results found for "Odoo".\n\nMemories: 7 matches found, all already visible in your project-memory block (ids 55, 51, 50, 49, 7, 6, 3).',
         );
     });
 
@@ -138,6 +249,7 @@ describe("createCtxSearchTools", () => {
                 content: `Aurora ${label}`,
             }),
         );
+        db.prepare("UPDATE memories SET updated_at = id").run();
         db.prepare("INSERT INTO session_meta (session_id, memory_block_ids) VALUES (?, ?)").run(
             "ses-mixed",
             JSON.stringify([memories[0]?.id, memories[1]?.id]),
@@ -158,7 +270,7 @@ describe("createCtxSearchTools", () => {
         expect(result).toContain(`id=${memories[2]?.id}`);
         expect(result).not.toContain(`id=${memories[0]?.id} `);
         expect(result).toContain(
-            `Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids ${memories[0]?.id}, ${memories[1]?.id}).`,
+            `Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids ${memories[1]?.id}, ${memories[0]?.id}).`,
         );
     });
 
@@ -264,6 +376,235 @@ describe("createCtxSearchTools", () => {
         expect(result).toBe(
             'No hidden results found for "boundaryneedle".\n\nMessage history: 2 raw-message matches are newer than the last compartment boundary (already in your context).',
         );
+    });
+
+    it.each([
+        true,
+        false,
+    ])("finds a dropped message with summary=%s and hides its present neighbors", async (summarized) => {
+        const sessionId = "ses-dropped-live-tail";
+        indexMessagesAfterOrdinal(
+            db,
+            sessionId,
+            [1, 2, 3, 4].map((ordinal) => ({
+                ordinal,
+                id: `live-${ordinal}`,
+                role: "user",
+                parts: [
+                    {
+                        type: "text",
+                        text: ordinal === 1 ? "earlier context" : `dropneedle distinct ${ordinal}`,
+                    },
+                ],
+            })),
+            0,
+        );
+        if (summarized)
+            replaceAllCompartments(db, sessionId, [
+                {
+                    sequence: 1,
+                    startMessage: 1,
+                    endMessage: 1,
+                    title: "Earlier",
+                    content: "Earlier",
+                    p1: "Earlier",
+                },
+            ]);
+        insertTag(db, sessionId, "live-2:p0", "message", 50, 1);
+        markTagDropped(db, sessionId, 1);
+        insertTag(db, sessionId, "live-3:p0", "message", 50, 2);
+        updateTagStatus(db, sessionId, 2, "compacted");
+        insertTag(db, "other-session", "live-4:p0", "message", 50, 1);
+        markTagDropped(db, "other-session", 1);
+        const search = createCtxSearchTools({
+            db,
+            resolveProjectPath: () => "git:messages",
+            memoryEnabled: false,
+            embeddingEnabled: false,
+        }).ctx_search;
+
+        const result = await search.execute(
+            { query: "dropneedle", sources: ["message"] },
+            toolContext(sessionId),
+        );
+        expect(result).toContain("ordinal=2");
+        expect(result).toContain("dropped from context");
+        expect(result).toContain("ctx_expand(message=2)");
+        expect(result).not.toContain("distinct 3");
+        expect(result).not.toContain("distinct 4");
+        expect(result).toContain(
+            "2 raw-message matches are newer than the last compartment boundary (already in your context).",
+        );
+    });
+
+    it("filters present live-tail FTS matches before ranking and LIMIT", async () => {
+        const sessionId = "ses-crowded-live-tail";
+        indexMessagesAfterOrdinal(
+            db,
+            sessionId,
+            Array.from({ length: 85 }, (_, index) => ({
+                ordinal: index + 1,
+                id: `msg-${index + 1}`,
+                role: "assistant",
+                parts: [
+                    {
+                        type: "text",
+                        text:
+                            index === 84
+                                ? `crowdneedle dropped text ${"unrelated ".repeat(200)}`
+                                : "crowdneedle",
+                    },
+                ],
+            })),
+            0,
+        );
+        insertTag(db, sessionId, "msg-85:p0", "message", 50, 1);
+        markTagDropped(db, sessionId, 1);
+        const search = createCtxSearchTools({
+            db,
+            resolveProjectPath: () => "git:messages",
+            memoryEnabled: false,
+            embeddingEnabled: false,
+        }).ctx_search;
+        const result = await search.execute(
+            { query: "crowdneedle", sources: ["message"], limit: 1 },
+            toolContext(sessionId),
+        );
+        expect(result).toContain("ordinal=85");
+        expect(result).toContain("ctx_expand(message=85)");
+        expect(result).toContain(
+            "84 raw-message matches are newer than the last compartment boundary (already in your context).",
+        );
+    });
+
+    const lane = (sessionId: string, route: string, cutoff: number, query: string) =>
+        searchMessageHistory(db, {
+            sessionId,
+            query,
+            limit: 10,
+            maxOrdinal: cutoff,
+            includeDroppedTailMessages: true,
+            probes: route === "probes" ? [query] : [],
+            relaxedRecall: true,
+            collectDiagnostics: route === "diagnostic",
+            dateRange:
+                route === "dated" ? { from: 1_600_000_000_000, to: 1_800_000_000_000 } : null,
+        }).results.map((result) => result.messageOrdinal);
+
+    for (const route of ["plain", "diagnostic", "probes", "dated"]) {
+        it(`${route} text search does not borrow a split-part drop from an ID with a colon`, () => {
+            const sessionId = `ses-colon-${route}`;
+            indexMessagesAfterOrdinal(
+                db,
+                sessionId,
+                ["a0", "a", "a:p3"].map((id, index) => ({
+                    id,
+                    ordinal: index + 1,
+                    role: "user",
+                    createdAt: 1_700_000_000_000 + index * 1000,
+                    parts: [
+                        {
+                            type: "text",
+                            text:
+                                index === 1 ? "colonneedle present message" : "other conversation",
+                        },
+                    ],
+                })),
+                0,
+            );
+            insertTag(db, sessionId, "a:p0", "message", 40, 1);
+            insertTag(db, sessionId, "a:p3:p0", "message", 40, 2);
+            markTagDropped(db, sessionId, 2);
+            expect(lane(sessionId, route, 1, "colonneedle")).toEqual([]);
+        });
+    }
+
+    it("keeps the last summarized ordinal searchable without any tag", () => {
+        const sessionId = "ses-summary-end-hit";
+        indexMessagesAfterOrdinal(
+            db,
+            sessionId,
+            [1, 2].map((ordinal) => ({
+                ordinal,
+                id: `msg-${ordinal}`,
+                role: "user",
+                parts: [{ type: "text", text: "endneedle" }],
+            })),
+            0,
+        );
+        expect(lane(sessionId, "plain", 1, "endneedle")).toEqual([1]);
+    });
+
+    for (const resolvedAfter of [false, true]) {
+        it(`uses historical search coverage for an unresolved ${resolvedAfter ? "middle" : "last"} compartment`, async () => {
+            const sessionId = `ses-search-unresolved-${resolvedAfter}`;
+            const messages = Array.from({ length: 12 }, (_, index) => ({
+                ordinal: index + 1,
+                id: `m${index + 1}`,
+                role: index % 2 ? "assistant" : "user",
+                parts: [{ type: "text", text: `unresneedle message ${index + 1}` }],
+            }));
+            indexMessagesAfterOrdinal(db, sessionId, messages, 0);
+            replaceAllCompartments(db, sessionId, [
+                { sequence: 0, startMessage: 1, endMessage: 2, title: "First", content: "First" },
+                { sequence: 1, startMessage: 3, endMessage: 6, title: "Stale", content: "Stale" },
+                ...(resolvedAfter
+                    ? [
+                          {
+                              sequence: 2,
+                              startMessage: 7,
+                              endMessage: 8,
+                              title: "Next",
+                              content: "Next",
+                          },
+                      ]
+                    : []),
+            ]);
+            db.prepare(
+                "UPDATE compartments SET rebase_status = 'unresolved' WHERE session_id = ? AND sequence = 1",
+            ).run(sessionId);
+            for (let ordinal = 3; ordinal <= 6; ordinal++) {
+                insertTag(db, sessionId, `m${ordinal}:p0`, "message", 50, ordinal);
+                markTagDropped(db, sessionId, ordinal);
+            }
+            const search = createCtxSearchTools({
+                db,
+                resolveProjectPath: () => "git:messages",
+                memoryEnabled: false,
+                embeddingEnabled: false,
+            }).ctx_search;
+            const found = String(
+                await search.execute(
+                    { query: "unresneedle", sources: ["message"], limit: 20 },
+                    toolContext(sessionId),
+                ),
+            );
+            const boundary = resolvedAfter ? 8 : 2;
+            expect([...found.matchAll(/ordinal=(\d+)/g)].map((match) => Number(match[1]))).toEqual(
+                Array.from({ length: boundary }, (_, index) => index + 1),
+            );
+            expect(found).toContain(`${12 - boundary} raw-message matches`);
+        });
+    }
+
+    it("recovers legacy exact-ID text tags and content-derived Pi text tags", () => {
+        const sessionId = "ses-legacy-tag-identity";
+        indexMessagesAfterOrdinal(
+            db,
+            sessionId,
+            [1, 2].map((ordinal) => ({
+                ordinal,
+                id: `msg-${ordinal}`,
+                role: "user",
+                parts: [{ type: "text", text: "identityneedle" }],
+            })),
+            0,
+        );
+        insertTag(db, sessionId, "msg-1", "message", 40, 1);
+        insertTag(db, sessionId, "msg-2:mc-text-v1:abcd:1234:o0", "message", 40, 2);
+        markTagDropped(db, sessionId, 1);
+        markTagDropped(db, sessionId, 2);
+        expect(lane(sessionId, "plain", 0, "identityneedle").sort()).toEqual([1, 2]);
     });
 
     it("explains why commit search is unavailable for a non-repository project", async () => {

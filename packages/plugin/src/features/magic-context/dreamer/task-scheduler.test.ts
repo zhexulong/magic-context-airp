@@ -1,11 +1,16 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { getHarness } from "../../../shared/harness";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { cleanupTestTempDir, createTestTempDir } from "../../../shared/test-temp-dir";
 import { insertMemory } from "../memory/storage-memory";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
+import * as lease from "./lease";
 import { acquireLease, releaseLease } from "./lease";
 import { setDreamState } from "./storage-dream-state";
 import {
@@ -24,12 +29,13 @@ import {
 
 let db: Database | null = null;
 afterEach(() => {
+    jest.useRealTimers();
     if (db) closeQuietly(db);
     db = null;
 });
 
-function freshDb(): Database {
-    const d = new Database(":memory:");
+function freshDb(path = ":memory:"): Database {
+    const d = new Database(path);
     initializeDatabase(d);
     runMigrations(d);
     return d;
@@ -60,24 +66,39 @@ describe("task-scheduler — manual lease wait", () => {
     it("manual run waits for a briefly-held domain lease instead of reporting busy", async () => {
         db = freshDb();
         seedActiveMemory(db);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         const leaseKey = leaseKeyFor("curate", PROJECT);
         const otherHolder = "other-process";
         expect(acquireLease(db, otherHolder, leaseKey)).toBe(true);
-        // Free the lease shortly after the manual run starts waiting.
-        setTimeout(() => releaseLease(db as Database, otherHolder, leaseKey), 150);
-
         let executed = 0;
         const executor = async (): Promise<TaskExecOutcome> => {
             executed += 1;
             return { status: "completed" };
         };
-        const result = await runManualDream({
+        let finished = false;
+        const pending = runManualDream({
             db,
             projectIdentity: PROJECT,
             tasks: [cfg("curate", "0 4 * * 0")],
             executor,
             task: "curate",
+        }).then((result) => {
+            finished = true;
+            return result;
         });
+        const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+        await flush();
+        expect(finished).toBe(false);
+        expect(executed).toBe(0);
+        // Release the lease only after the run's first try to take it has found it held.
+        releaseLease(db, otherHolder, leaseKey);
+        jest.advanceTimersByTime(1_999);
+        await flush();
+        expect(executed).toBe(0);
+        jest.advanceTimersByTime(1);
+        await flush();
+        expect(finished).toBe(true);
+        const result = await pending;
         expect(executed).toBe(1);
         expect(result.ran).toEqual(["curate"]);
         expect(result.deferredBusy).toEqual([]);
@@ -86,6 +107,7 @@ describe("task-scheduler — manual lease wait", () => {
     it("scheduled ticks do not wait on a busy lease", async () => {
         db = freshDb();
         seedActiveMemory(db);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         const leaseKey = leaseKeyFor("curate", PROJECT);
         expect(acquireLease(db, "other-process", leaseKey)).toBe(true);
 
@@ -105,17 +127,23 @@ describe("task-scheduler — manual lease wait", () => {
             executed += 1;
             return { status: "completed" };
         };
-        const started = Date.now();
-        await runDueTasksForProject({
+        let finished = false;
+        const pending = runDueTasksForProject({
             db,
             projectIdentity: PROJECT,
             tasks: [cfg("curate", "0 4 * * 0")],
             executor,
             now,
+        }).then((result) => {
+            finished = true;
+            return result;
         });
-        expect(executed).toBe(0);
         // No lease-wait loop on the scheduled path: returns immediately.
-        expect(Date.now() - started).toBeLessThan(1500);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(finished).toBe(true);
+        expect(Date.now()).toBe(now);
+        expect(executed).toBe(0);
+        await pending;
     });
 });
 
@@ -354,6 +382,94 @@ function forceDue(d: Database, task: DreamTaskRuntimeConfig["task"], now: number
 }
 
 describe("task-scheduler — runDueTasksForProject", () => {
+    it.each([
+        "curate",
+        "retrospective",
+    ] as const)("does not run a collected %s slot that another scheduler consumed", async (task) => {
+        const { dir } = createTestTempDir("dream-slot-");
+        const path = join(dir, "context.db");
+        const d = freshDb(path);
+        try {
+            const now = Date.now();
+            seedActiveMemory(d);
+            d.prepare(
+                "INSERT INTO session_projects (session_id, project_path, harness, updated_at) VALUES (?, ?, ?, ?)",
+            ).run("source", PROJECT, getHarness(), now);
+            const tasks = [cfg(task, "0 3 * * *")];
+            forceDue(d, task, now);
+            d.exec(`CREATE TABLE slot_writes (status TEXT);
+                    CREATE TRIGGER count_slot_write AFTER UPDATE ON task_schedule_state
+                    BEGIN INSERT INTO slot_writes VALUES (NEW.last_status); END;`);
+
+            // Pause A at lease acquisition, after it has already collected the due slot.
+            // A separate process can run B to completion while A is still on the stack.
+            const acquire = lease.acquireLeaseWithAcquisition;
+            let otherCalls = 0;
+            const beforeLease = spyOn(lease, "acquireLeaseWithAcquisition").mockImplementationOnce(
+                (conn, holder, key) => {
+                    const child = spawnSync(
+                        process.execPath,
+                        [
+                            "--eval",
+                            `
+                            import { Database } from "../../../shared/sqlite";
+                            import { runDueTasksForProject } from "./task-scheduler";
+                            const db = new Database(${JSON.stringify(path)});
+                            let calls = 0;
+                            const ran = await runDueTasksForProject({
+                                db, projectIdentity: ${JSON.stringify(PROJECT)},
+                                tasks: ${JSON.stringify(tasks)}, now: ${now},
+                                executor: async () => { calls++; return { status: "completed" }; },
+                            });
+                            db.close();
+                            console.log(JSON.stringify({ calls, ran }));
+                        `,
+                        ],
+                        {
+                            cwd: import.meta.dir,
+                            timeout: 5_000,
+                            encoding: "utf8",
+                            windowsHide: true,
+                        },
+                    );
+                    if (child.error) throw child.error;
+                    if (child.status !== 0) throw new Error(child.stderr);
+                    const winner = JSON.parse(child.stdout) as { calls: number; ran: number };
+                    otherCalls = winner.calls;
+                    expect(otherCalls).toBe(1);
+                    expect(winner.ran).toBe(1);
+                    expect(lease.getLeaseHolder(d, key)).toBeNull();
+                    expect(getTaskScheduleState(d, PROJECT, task)?.nextDueAt).toBeGreaterThan(now);
+                    return acquire(conn, holder, key);
+                },
+            );
+            let ownCalls = 0;
+            let ownRan: number;
+            try {
+                ownRan = await runDueTasksForProject({
+                    db: d,
+                    projectIdentity: PROJECT,
+                    tasks,
+                    now,
+                    executor: async () => {
+                        ownCalls++;
+                        return { status: "completed" };
+                    },
+                });
+            } finally {
+                beforeLease.mockRestore();
+            }
+            expect(otherCalls + ownCalls).toBe(1);
+            expect(ownRan).toBe(0);
+            expect(d.prepare("SELECT status FROM slot_writes").all()).toEqual([
+                { status: "completed" },
+            ]);
+        } finally {
+            closeQuietly(d);
+            cleanupTestTempDir(dir);
+        }
+    });
+
     it("runs a due+gated task and advances next_due to the future", async () => {
         db = freshDb();
         seedActiveMemory(db);
@@ -384,26 +500,26 @@ describe("task-scheduler — runDueTasksForProject", () => {
     it("advances last_run_at from the run START on completion (not completion time)", async () => {
         db = freshDb();
         seedActiveMemory(db);
-        const now = Date.now();
+        const now = Date.UTC(2026, 0, 1);
         const tasks = [cfg("verify", "0 3 * * *")];
         planDueTasks(db, PROJECT, tasks, now);
         forceDue(db, "verify", now);
 
-        // Slow executor: a long run makes the start↔finish gap visible, so the
-        // assertion can discriminate run-start from run-completion advancement.
-        const executor = async (): Promise<TaskExecOutcome> => {
-            await new Promise((r) => setTimeout(r, 200));
-            return { status: "completed" };
-        };
-        const before = Date.now();
-        await runDueTasksForProject({ db, projectIdentity: PROJECT, tasks, executor, now });
-        const after = Date.now();
-        const state = getTaskScheduleState(db, PROJECT, "verify");
-        expect(state?.lastStatus).toBe("completed");
-        // last_run_at reflects the run START (~before), not the completion (~after):
-        // a message landing mid-run is newer than the cutoff and re-triggers next slot.
-        expect(state?.lastRunAt).toBeGreaterThanOrEqual(before);
-        expect(state?.lastRunAt).toBeLessThan(after - 150);
+        let clock = now;
+        const date = spyOn(Date, "now").mockImplementation(() => clock);
+        try {
+            const executor = async (): Promise<TaskExecOutcome> => {
+                clock = now + 200;
+                return { status: "completed" };
+            };
+            await runDueTasksForProject({ db, projectIdentity: PROJECT, tasks, executor, now });
+            const state = getTaskScheduleState(db, PROJECT, "verify");
+            expect(state?.lastStatus).toBe("completed");
+            // Messages that arrived during the run must remain newer than the cutoff.
+            expect(state?.lastRunAt).toBe(now);
+        } finally {
+            date.mockRestore();
+        }
     });
 
     it("skips a due task whose gate fails (no active memories) and advances it", async () => {
@@ -698,6 +814,42 @@ describe("task-scheduler — runDueTasksForProject", () => {
 });
 
 describe("task-scheduler — runManualDream", () => {
+    // Only project-memory tasks are refused with memory off; maintain-docs and the
+    // other tasks that serve different settings stay runnable (task-settings-gate.test.ts).
+    it("memory-off refuses even forced memory and classifier tasks before any store read", async () => {
+        const unreadable = {
+            prepare() {
+                throw new Error("memory-off store read");
+            },
+        } as unknown as Database;
+        let executed = 0;
+        const executor = async (): Promise<TaskExecOutcome> => {
+            executed += 1;
+            return { status: "completed" };
+        };
+        for (const task of [
+            "curate",
+            "classify-memories",
+            "map-memories",
+            "refresh-primers",
+        ] as const) {
+            const tasks = [cfg(task, "0 3 * * *")];
+            const deps = {
+                db: unreadable,
+                projectIdentity: PROJECT,
+                tasks,
+                executor,
+                projectMemoryEnabled: false,
+            };
+            const result = await runManualDream({ ...deps, task });
+            expect(result.ran).toEqual([]);
+            expect(result.backlogBefore).toEqual({});
+            expect((await runManualDream(deps)).ran).toEqual([]);
+            expect(await runDueTasksForProject(deps)).toBe(0);
+        }
+        expect(executed).toBe(0);
+    });
+
     it("no task arg runs ALL enabled tasks regardless of schedule (not due)", async () => {
         db = freshDb();
         seedActiveMemory(db);
@@ -756,6 +908,37 @@ describe("task-scheduler — runManualDream", () => {
         });
 
         expect(result.details).toEqual(["curate: 2 memory operations applied (merge, archive)"]);
+    });
+
+    it("manual reload cancellation drops a late failure and never starts the next task", async () => {
+        db = freshDb();
+        seedActiveMemory(db);
+        const controller = new AbortController();
+        const entered = Promise.withResolvers<void>();
+        const worker = Promise.withResolvers<TaskExecOutcome>();
+        const executed: string[] = [];
+        const deps = {
+            db,
+            projectIdentity: PROJECT,
+            tasks: [cfg("verify", "0 3 * * *"), cfg("curate", "0 3 * * *")],
+            signal: controller.signal,
+            executor: async ({ task }: DreamTaskRuntimeConfig): Promise<TaskExecOutcome> => {
+                executed.push(task);
+                if (task !== "verify") return { status: "completed" };
+                entered.resolve();
+                return worker.promise;
+            },
+        };
+        const run = runManualDream(deps);
+        await entered.promise;
+        const before = getTaskScheduleState(db, PROJECT, "verify");
+        controller.abort();
+        worker.resolve({ status: "failed", transient: true, error: "late worker failure" });
+        const result = await run;
+        expect(executed).toEqual(["verify"]);
+        expect(result.failed).toEqual([]);
+        expect(getTaskScheduleState(db, PROJECT, "verify")).toEqual(before);
+        expect(acquireLease(db, "replacement", leaseKeyFor("verify", PROJECT))).toBe(true);
     });
 
     it("a single DISABLED task can still be force-run by name", async () => {

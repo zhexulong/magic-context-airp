@@ -46,7 +46,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 
 # Bun: the CLI's setup wizard may invoke Bun-shaped tooling on some paths, and
 # real users frequently have it installed.
-RUN curl -fsSL https://bun.sh/install | bash
+# The installer downloads a release asset from GitHub, which now and then
+# answers 5xx for a minute. Try again a few times before failing the build.
+# A failed download of the installer itself leaves the pipe's exit status at
+# zero, so success also needs the binary to be there.
+RUN for attempt in 1 2 3 4 5; do \
+        if curl -fsSL https://bun.sh/install | bash && [ -x "$HOME/.bun/bin/bun" ]; then break; fi; \
+        if [ "$attempt" = 5 ]; then echo "bun install failed 5 times" >&2; exit 1; fi; \
+        sleep $((attempt * 20)); \
+    done
 ENV PATH="/root/.bun/bin:$PATH"
 
 # OpenCode (official curl|bash install), so the OpenCode setup/doctor path has a
@@ -57,7 +65,9 @@ ENV PATH="/root/.opencode/bin:$PATH"
 
 # Pi coding agent, so the Pi setup/doctor path (`--harness pi`) has a real
 # binary to detect and a real ~/.pi/agent to edit.
-RUN npm install -g @earendil-works/pi-coding-agent@latest \
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN npm-install-retry "Pi host" --global-package @earendil-works/pi-coding-agent pi --version -- \
+    -g @earendil-works/pi-coding-agent@latest \
     && mkdir -p /root/.pi/agent
 
 # A clean test project that is a git repo, so Magic Context's project-identity
@@ -75,8 +85,8 @@ RUN git config --global user.email "sandbox@cortexkit.local" && \
 ARG MC_VERSION=latest
 ARG CACHE_BUST=0
 RUN echo "cache-bust=${CACHE_BUST}" \
-    && npm install -g "@cortexkit/magic-context@${MC_VERSION}" \
-    && magic-context --version
+    && npm-install-retry "Published Magic Context CLI" --global-package @cortexkit/magic-context \
+        magic-context --version -- -g "@cortexkit/magic-context@${MC_VERSION}"
 
 # A help banner on every interactive shell so the manual test steps are obvious.
 # Sourced from .bashrc only (the login shell sources .bashrc via /etc/profile on

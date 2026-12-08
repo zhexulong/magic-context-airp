@@ -1,6 +1,10 @@
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import type { MagicContextPluginConfig } from "../config";
-import { isCompactionEnabled, isDreamerRunnable } from "../config/agent-disable";
+import {
+    isCompactionEnabled,
+    isDreamerRunnable,
+    isSmartNoteSurfaceAvailable,
+} from "../config/agent-disable";
 import { resolveProjectIdentityForSession } from "../features/magic-context/memory/project-identity";
 import { getProtectionWindowForSession } from "../features/magic-context/protection-window";
 import {
@@ -19,8 +23,8 @@ import type { Database } from "../shared/sqlite";
 import { createCtxExpandTools } from "../tools/ctx-expand";
 import {
     CTX_MEMORY_ACTIONS,
-    createCtxMemoryListTools,
     createCtxMemoryTools,
+    createDreamerMemoryTools,
 } from "../tools/ctx-memory";
 import { createCtxNoteTools } from "../tools/ctx-note";
 import { withoutSmartNoteText } from "../tools/ctx-note/constants";
@@ -155,7 +159,11 @@ export function createToolRegistry(args: {
                       ),
                   rustToolBackends,
               })),
-        ...createCtxExpandTools({ db, expandTools: pluginConfig.historian?.expand_tools }),
+        ...createCtxExpandTools({
+            db,
+            expandTools: pluginConfig.historian?.expand_tools,
+            transformMode: pluginConfig.transform_mode,
+        }),
         ...createCtxNoteTools({
             db,
             dreamerEnabled: isDreamerRunnable(pluginConfig),
@@ -165,6 +173,8 @@ export function createToolRegistry(args: {
         }),
         ...createCtxSearchTools({
             db,
+            rerankConnectionFile: pluginConfig.subc?.connection_file,
+            rerankConfig: pluginConfig.rerank,
             resolveProjectPath,
             ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
         }),
@@ -175,15 +185,14 @@ export function createToolRegistry(args: {
                   ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
                   // Primary agents get the full mutation surface (write/archive/
                   // update/merge) on memories they can already see (with ids) in
-                  // the injected <project-memory> block. Only `list` (bulk
-                  // enumeration) stays dreamer-only (runtime-gated via
-                  // toolContext.agent in tools.ts).
+                  // the injected <project-memory> block. Bulk enumeration and
+                  // Curate's successor argument stay on dreamer-only tools.
                   allowedActions: [...CTX_MEMORY_ACTIONS],
                   rustToolBackends,
               })
             : {}),
         ...(memoryEnabled && args.includeDreamerOnlyTools
-            ? createCtxMemoryListTools({
+            ? createDreamerMemoryTools({
                   db,
                   resolveProjectPath,
                   ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
@@ -205,12 +214,16 @@ export function createToolRegistry(args: {
     const registration = promptSurfaceRuntime.resolveRegistration(
         args.registrationPromptSurface ?? pluginConfig.prompt_surface,
     );
+    // Smart notes need both smart_notes.enabled and a runnable dreamer, which
+    // evaluates their conditions; without either, ctx_note is surfaced without
+    // its surface_condition argument and smart-note text.
+    const smartNotesAvailable = isSmartNoteSurfaceAvailable(pluginConfig);
     const surfacedTools = Object.fromEntries(
         Object.entries(allTools).map(([toolId, definition]) => {
             const parameterDescriptions = parameterDescriptionsFor(
                 toolId,
                 registration.preset,
-                pluginConfig.smart_notes?.enabled,
+                smartNotesAvailable,
             );
             const argsWithPresetDescriptions = parameterDescriptions
                 ? Object.fromEntries(
@@ -232,7 +245,7 @@ export function createToolRegistry(args: {
                     ...definition,
                     args: argsWithPresetDescriptions,
                     description:
-                        toolId === "ctx_note" && pluginConfig.smart_notes?.enabled === false
+                        toolId === "ctx_note" && !smartNotesAvailable
                             ? withoutSmartNoteText(
                                   registration.preset === "light"
                                       ? CTX_NOTE_LIGHT_DESCRIPTION

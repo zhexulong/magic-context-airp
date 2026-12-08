@@ -40,7 +40,7 @@ import {
     snapRangeToCompartments,
 } from "./compartment-runner-partial-recomp";
 import { resolveContextWindowGeometry } from "./event-resolvers";
-import { executeFlush } from "./execute-flush";
+import { executeFlushCounted } from "./execute-flush";
 import { executeStatus } from "./execute-status";
 import { RUST_PARTIAL_RECOMP_REFUSAL } from "./maintenance-authority";
 import { MAX_WRAPUP_REQUEST_BUDGET_MS } from "./module-transport";
@@ -217,15 +217,19 @@ const ERROR_REPORTER_IGNORE = "~effect/ErrorReporter/ignore";
  *  An official `command.execute.before` handled/cancel/noReply contract remains
  *  the real fix; this is a duck-typed shim until then. */
 function throwSentinel(command: string): never {
-    const sentinel = new Error(`${SENTINEL_PREFIX}${command.toUpperCase()}_HANDLED__`) as Error &
-        Record<string, unknown>;
-    sentinel[HTTP_SERVER_RESPONSE_TYPE_ID] = HTTP_SERVER_RESPONSE_TYPE_ID;
-    sentinel[ERROR_REPORTER_IGNORE] = true;
-    sentinel.status = 204;
-    sentinel.statusText = undefined;
-    sentinel.headers = {};
-    sentinel.cookies = { [HTTP_COOKIES_TYPE_ID]: HTTP_COOKIES_TYPE_ID, cookies: {} };
-    sentinel.body = { [HTTP_BODY_TYPE_ID]: HTTP_BODY_TYPE_ID, _tag: "Empty" };
+    const fields: Record<string, unknown> = {
+        [HTTP_SERVER_RESPONSE_TYPE_ID]: HTTP_SERVER_RESPONSE_TYPE_ID,
+        [ERROR_REPORTER_IGNORE]: true,
+        status: 204,
+        statusText: undefined,
+        headers: {},
+        cookies: { [HTTP_COOKIES_TYPE_ID]: HTTP_COOKIES_TYPE_ID, cookies: {} },
+        body: { [HTTP_BODY_TYPE_ID]: HTTP_BODY_TYPE_ID, _tag: "Empty" },
+    };
+    const sentinel = Object.assign(
+        new Error(`${SENTINEL_PREFIX}${command.toUpperCase()}_HANDLED__`),
+        fields,
+    );
     throw sentinel;
 }
 
@@ -339,9 +343,10 @@ function readDreamTaskBacklogsSafely(
     db: Database,
     projectPath: string,
     tasks: readonly DreamTaskName[],
+    display = false,
 ) {
     try {
-        return getDreamTaskBacklogs(db, projectPath, tasks);
+        return getDreamTaskBacklogs(db, projectPath, tasks, { display });
     } catch {
         // Command handling must remain available while an older/empty database is migrating.
         return {};
@@ -382,6 +387,9 @@ async function executeDreaming(
             /** Run dream tasks NOW (Dreamer v2 per-task scheduler manual path).
              *  `task` forces one task ignoring its gate; omitted runs all enabled. */
             runManual: (task?: DreamTaskName) => Promise<ManualDreamSummary>;
+            /** Whether the current configuration sets `dreamer.disable`, re-read
+             *  on every call because the key applies without a restart. */
+            isDisabled?: () => boolean;
         };
     },
     sessionId: string,
@@ -391,7 +399,7 @@ async function executeDreaming(
         toastDurationMs: deps.sampleToastDurationMs?.() ?? deps.toastDurationMs ?? 5000,
     };
 
-    if (!deps.dreamer) {
+    if (!deps.dreamer || deps.dreamer.isDisabled?.() === true) {
         await deps.sendNotification(
             sessionId,
             "## /ctx-dream\n\nDreaming is not configured for this project.",
@@ -492,6 +500,8 @@ export function createMagicContextCommandHandler(deps: {
     /** Cached U/T token measurement of the final rendered conversation tail, shared by both nudge mechanisms. */
     getTailHygiene?: (sessionId: string) => import("./ctx-reduce-nudge").Channel1State | undefined;
     onFlush?: (sessionId: string) => void;
+    /** /ctx-flush saved at least one drop; called after onFlush. */
+    onFlushedChange?: (sessionId: string) => void;
     /** Runs /ctx-recomp. When `range` is provided, runs partial recomp over
      *  that range (snapped to enclosing compartment boundaries). When omitted,
      *  runs full recomp from message 1 to the protected tail. */
@@ -500,7 +510,10 @@ export function createMagicContextCommandHandler(deps: {
         options?: { range?: PartialRecompRange },
     ) => Promise<string>;
     /** Runs /ctx-wrapup over the live raw tail, keeping the newest N raw messages. */
-    executeWrapup?: (sessionId: string, options: { messagesToKeep: number }) => Promise<string>;
+    executeWrapup?: (
+        sessionId: string,
+        options: { messagesToKeep: number; model?: { providerID: string; modelID: string } },
+    ) => Promise<string>;
     /** `/ctx-embed start` — backfill this session's compartment embeddings. */
     executeEmbedHistory?: (
         sessionId: string,
@@ -518,6 +531,8 @@ export function createMagicContextCommandHandler(deps: {
     sampleToastDurationMs?: () => number | undefined;
     transformMode?: ResolvedTransformMode;
     rustModeModuleClient?: RustModeModuleClient;
+    /** Rust mode: the historian settings resolved from the current config, sent with /ctx-wrapup. */
+    resolveRustWrapupHistorianFields?: () => Record<string, unknown>;
     projectRoot?: string;
     dreamer?: {
         config: DreamerConfig;
@@ -525,6 +540,8 @@ export function createMagicContextCommandHandler(deps: {
         /** Dreamer v2 manual `/ctx-dream` entry — runs tasks now via the per-task
          *  scheduler (one forced task, or all enabled). Wired in hook.ts. */
         runManual: (task?: DreamTaskName) => Promise<ManualRunResult>;
+        /** Whether the current configuration sets `dreamer.disable`. */
+        isDisabled?: () => boolean;
     };
 }) {
     // Notification delivery MUST NOT bypass the sentinel. Every command path
@@ -660,6 +677,7 @@ export function createMagicContextCommandHandler(deps: {
             }
 
             if (isFlush) {
+                let flushedChange = false;
                 if (rustMode) {
                     try {
                         const value = await callRust("session.flush", {
@@ -680,9 +698,12 @@ export function createMagicContextCommandHandler(deps: {
                         result = renderCapabilityRefusal("context_cleanup");
                     }
                 } else {
-                    result = executeFlush(deps.db, sessionId);
+                    const flushed = executeFlushCounted(deps.db, sessionId);
+                    result = flushed.message;
+                    flushedChange = flushed.dropped > 0;
                 }
                 deps.onFlush?.(sessionId);
+                if (flushedChange) deps.onFlushedChange?.(sessionId);
                 if (isTuiConnected(sessionId)) {
                     pushNotification(
                         "action",
@@ -766,6 +787,7 @@ export function createMagicContextCommandHandler(deps: {
                                                   deps.smartNotesEnabled !== false ||
                                                   task !== "evaluate-smart-notes",
                                           ),
+                                          true,
                                       ),
                                       progress: deps.getDreamerProgress?.() ?? null,
                                       skipped: readSkippedDreamTasksSafely(
@@ -839,9 +861,22 @@ export function createMagicContextCommandHandler(deps: {
                                 session_id: sessionId,
                                 keep,
                                 command_id: rustCommandId("wrapup"),
+                                ...deps.resolveRustWrapupHistorianFields?.(),
                             },
                             MAX_WRAPUP_REQUEST_BUDGET_MS,
                         );
+                        if (
+                            value.disposition !== "completed" &&
+                            value.disposition !== "nothing_to_compact"
+                        ) {
+                            // The user sees one generic line for every retryable reason
+                            // (a transform still applying, a historian failure backoff, a
+                            // spent budget); the log keeps which one it was.
+                            sessionLog(
+                                sessionId,
+                                `ctx-wrapup not completed disposition=${String(value.disposition)} reason=${String(value.reason ?? "none")} summary=${JSON.stringify(value.summary ?? "")}`,
+                            );
+                        }
                         result = formatRustOperationMessage("wrapup", value);
                     } catch (error) {
                         sessionLog(
@@ -857,6 +892,14 @@ export function createMagicContextCommandHandler(deps: {
                 } else {
                     result = await deps.executeWrapup(sessionId, {
                         messagesToKeep: parsed.messagesToKeep,
+                        ...(_params.providerId && _params.modelId
+                            ? {
+                                  model: {
+                                      providerID: _params.providerId,
+                                      modelID: _params.modelId,
+                                  },
+                              }
+                            : {}),
                     });
                 }
             }

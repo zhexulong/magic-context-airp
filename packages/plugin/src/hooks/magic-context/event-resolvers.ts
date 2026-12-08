@@ -1,4 +1,12 @@
-import { type ContextDatabase, updateSessionMeta } from "../../features/magic-context/storage";
+import {
+    type OverflowDetection,
+    overflowLimitToStore,
+} from "../../features/magic-context/overflow-detection";
+import {
+    type ContextDatabase,
+    getOrCreateSessionMeta,
+    updateSessionMeta,
+} from "../../features/magic-context/storage";
 import {
     getOverflowState,
     loadPersistedUsage,
@@ -8,15 +16,17 @@ import { modelRefLookupOrder, piModelRefToCanonical } from "../../shared/harness
 import { log, sessionLog } from "../../shared/logger";
 import { resolveModelCacheTtl } from "../../shared/model-cache-ttl";
 import {
+    DEFAULT_CONTEXT_LIMIT,
     getSdkContextLimit,
     getSdkWindowGeometry,
     isSaneLimit,
+    logCatalogModelLimitIssues,
 } from "../../shared/models-dev-cache";
 import { applyProvenInputFloor, hasTrustedAbsoluteWall } from "../../shared/window-geometry";
 import { resolveOpenCodeProvenInputFloor } from "./opencode-proven-floor";
+import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
 
-export { escalationBands, MAX_EXECUTE_THRESHOLD };
-export const DEFAULT_CONTEXT_LIMIT = 200_000;
+export { DEFAULT_CONTEXT_LIMIT, escalationBands, MAX_EXECUTE_THRESHOLD };
 
 function modelMatchedPersistedUsage(
     db: ContextDatabase | undefined,
@@ -45,22 +55,26 @@ function modelMatchedProvenContextLimit(
     sessionID: string | undefined,
     modelKey: string | undefined,
 ): number | undefined {
-    const persisted = modelMatchedPersistedUsage(db, sessionID, modelKey);
-    return isSaneLimit(persisted?.observedSafeInputTokens)
-        ? persisted.observedSafeInputTokens
-        : undefined;
+    if (!db || !sessionID || !modelKey) return undefined;
+    try {
+        // Reload clears stale pressure, not the model's accepted-input proof.
+        // Read the floor independently of loadPersistedUsage's zero-usage gate.
+        const provenLimit = resolveOpenCodeProvenInputFloor(db, sessionID, modelKey);
+        return isSaneLimit(provenLimit) ? provenLimit : undefined;
+    } catch {
+        // Floor resolution is best-effort; catalog and overflow limits still apply.
+        return undefined;
+    }
 }
 
 function applySessionProvenFloor(
     geometry: NonNullable<ReturnType<typeof getSdkWindowGeometry>>,
-    persisted: NonNullable<ReturnType<typeof modelMatchedPersistedUsage>> | undefined,
+    provenLimit: number | undefined,
     ctx?: { db?: ContextDatabase; sessionID?: string },
 ) {
-    const provenLimit = isSaneLimit(persisted?.observedSafeInputTokens)
-        ? persisted.observedSafeInputTokens
-        : undefined;
     const result = applyProvenInputFloor(geometry, provenLimit);
     if (result.refused && ctx?.db && ctx.sessionID) {
+        const persisted = loadPersistedUsage(ctx.db, ctx.sessionID);
         const impossiblePressure = persisted?.usage.inputTokens
             ? persisted.usage.inputTokens > result.refused.absoluteWall
             : false;
@@ -106,7 +120,7 @@ export function resolveContextWindowGeometry(
     if (!geometry || detected !== undefined) return geometry;
     return applySessionProvenFloor(
         geometry,
-        modelMatchedPersistedUsage(ctx?.db, ctx?.sessionID, modelKey),
+        modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey),
         ctx,
     );
 }
@@ -152,20 +166,26 @@ export function resolveContextLimit(
                   detectedLimitProvenance,
               })
             : undefined;
-    const resolved = fromModelsDev ?? detected ?? DEFAULT_CONTEXT_LIMIT;
-    if (detected !== undefined) return resolved;
-    const provenLimit = modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey);
-    if (!isSaneLimit(provenLimit)) return resolved;
-    const geometry = resolveContextWindowGeometry(providerID, modelID, ctx);
-    if (ctx?.reservation !== "none" && geometry) return geometry.usableSoft;
-    if (
-        geometry &&
-        hasTrustedAbsoluteWall(geometry) &&
-        provenLimit > geometry.derivation.absoluteWall
-    ) {
-        return resolved;
+    let resolved = fromModelsDev ?? detected ?? DEFAULT_CONTEXT_LIMIT;
+    if (detected === undefined) {
+        const provenLimit = modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey);
+        if (isSaneLimit(provenLimit)) {
+            const geometry = resolveContextWindowGeometry(providerID, modelID, ctx);
+            if (ctx?.reservation !== "none" && geometry) {
+                resolved = geometry.usableSoft;
+            } else if (
+                !geometry ||
+                !hasTrustedAbsoluteWall(geometry) ||
+                provenLimit <= geometry.derivation.absoluteWall
+            ) {
+                resolved = Math.max(resolved, provenLimit);
+            }
+        }
     }
-    return Math.max(resolved, provenLimit);
+    // Display-only native usage can still use the raw, unreserved denominator.
+    if (providerID && modelID && ctx?.reservation !== "none")
+        logCatalogModelLimitIssues(providerID, modelID, resolved);
+    return resolved;
 }
 
 /**
@@ -234,6 +254,55 @@ export function resolveTrustedContextLimit(
     return isSaneLimit(persisted?.lastUsageContextLimit)
         ? persisted.lastUsageContextLimit
         : undefined;
+}
+
+export function resolveOpenCodeOverflowLimit(
+    detection: OverflowDetection,
+    providerID: string | undefined,
+    modelID: string | undefined,
+    ctx: { db: ContextDatabase; sessionID: string },
+): number | undefined {
+    return overflowLimitToStore(detection, () => {
+        if (!providerID || !modelID) return undefined;
+        return (
+            resolveContextWindowGeometry(providerID, modelID, ctx)?.usableSoft ??
+            resolveTrustedContextLimit(providerID, modelID, ctx)
+        );
+    });
+}
+
+export const WRAPUP_WINDOW_UNAVAILABLE =
+    "Cannot run /ctx-wrapup: the model's context window is unknown. Select a model with a configured context window or send a message with that model, then retry.";
+
+export function readPersistedWrapupWindow(
+    db: ContextDatabase,
+    sessionId: string,
+    modelKey?: string,
+): { contextLimit: number; modelKey: string } | undefined {
+    // Pressure can reset to zero without invalidating the saved input budget.
+    // This denominator is already output-reserved; do not resolve it as a raw window.
+    const { lastUsageContextLimit, lastObservedModelKey } = getOrCreateSessionMeta(db, sessionId);
+    if (!isSaneLimit(lastUsageContextLimit) || !lastObservedModelKey) return undefined;
+    if (modelKey && piModelRefToCanonical(modelKey) !== piModelRefToCanonical(lastObservedModelKey))
+        return undefined;
+    return { contextLimit: lastUsageContextLimit, modelKey: lastObservedModelKey };
+}
+
+export function resolveOpenCodeWrapupWindow(
+    db: ContextDatabase,
+    sessionId: string,
+    model?: { providerID: string; modelID: string },
+): { contextLimit: number; modelKey: string } | undefined {
+    const route = model ?? findLastAssistantModelFromOpenCodeDb(sessionId);
+    const modelKey = resolveModelKey(route?.providerID, route?.modelID);
+    if (modelKey) {
+        const contextLimit = resolveTrustedContextLimit(route?.providerID, route?.modelID, {
+            db,
+            sessionID: sessionId,
+        });
+        if (contextLimit !== undefined) return { contextLimit, modelKey };
+    }
+    return readPersistedWrapupWindow(db, sessionId, modelKey);
 }
 
 export function resolveCacheTtl(cacheTtl: CacheTtlConfig, modelKey: string | undefined): string {

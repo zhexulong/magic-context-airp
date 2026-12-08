@@ -1,9 +1,14 @@
 import { compareOpenCodeMessagesByCanonicalOrder } from "../../features/magic-context/compaction-marker";
 import {
+    type FrozenReasoningPart,
+    readFrozenMergedReasoningParts,
+} from "../../features/magic-context/merged-reasoning-decisions";
+import {
     mergeProtectedTools,
     normalizeProtectedToolName,
     protectedToolTagNumbers,
 } from "../../features/magic-context/reclaim-protection";
+import type { RequestToolsChange } from "../../features/magic-context/request-tool-definitions";
 import {
     HYGIENE_PROVIDER_UNITS_VERSION,
     sessionDecisionCalibration,
@@ -17,9 +22,11 @@ import {
     captureChannel1PostReduceGraceBaseline,
     clearPendingCompactionMarkerStateIf,
     clearPersistedTodoSyntheticAnchor,
+    flushAutoSearchHintDecisionRetirement,
     getActiveTagsBySession,
     getAutoSearchHintDecisions,
     getChannel1NudgeState,
+    getMaxDroppedTagNumber,
     getMaxM0MutationId,
     getNoteNudgeAnchors,
     getPendingCompactionMarkerState,
@@ -27,8 +34,8 @@ import {
     getPendingOpsCount,
     getPersistedTodoPermissionDenied,
     getPersistedTodoSyntheticAnchor,
+    getTagsBySession,
     type PendingCompactionMarker,
-    pruneAutoSearchHintDecisions,
     pruneNoteNudgeAnchors,
     replacePendingCompactionMarkerStateIf,
     setPendingCompactionMarkerState,
@@ -37,14 +44,21 @@ import {
     updateSessionMeta,
 } from "../../features/magic-context/storage";
 import {
+    hostInstructionRetentionEnabled,
+    isHostInstructionRetentionOn,
+} from "../../features/magic-context/storage-host-instruction-retention";
+import {
     addMergedReasoningStrippedIds,
     addTrailingBlankDecisions,
     clearEmergencyDropSample,
+    compactionOffFrozenThinkingIds,
+    compactionOffThinkingFrozenId,
     demoteTrailingBlankKeepDecisions,
     getDeferredClearedCompactionMarkerState,
     getEmergencyInputSample,
     getMergedReasoningStrippedIds,
     getPersistedCompactionMarkerState,
+    getProcessedImageMarkers,
     getThinkingBindingRecoveryTarget,
     getTrailingBlankDecisions,
     type PersistedCompactionMarkerState,
@@ -66,6 +80,13 @@ import {
     tryGetReasoningTokenEstimatesByMessage,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
+import {
+    beginPassRewriteEpoch,
+    passSawForeignRaise,
+    peekHeadWriteRaise,
+    raiseRewriteEpoch,
+    takeHeadWriteRaise,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import type { Tagger } from "../../features/magic-context/tagger";
 import {
     freezeTemporalDecisions,
@@ -73,6 +94,7 @@ import {
 } from "../../features/magic-context/temporal-decisions";
 import type { SessionMeta, TagEntry } from "../../features/magic-context/types";
 import type { PluginContext } from "../../plugin/types";
+import { getUnpublishedAutoSearchNoHint } from "../../shared/auto-search-lifecycle";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { getErrorMessage } from "../../shared/error-message";
 import { sessionLog } from "../../shared/logger";
@@ -83,11 +105,13 @@ import {
     applyFlushedStatuses,
     type ConvertedToolDropMode,
     foldBustsServedPrefix,
+    foldChangesServedPrefix,
+    prepareAgedToolSkeletonConversions,
     prepareLegacyToolSkeletonConversions,
     renderConvertedToolSkeletons,
 } from "./apply-operations";
 import { runAutoSearchHint } from "./auto-search-runner";
-import { hasReclaimRide, reclaimRideLabel } from "./cache-busting-signals";
+import { reclaimRideLabel, reclaimRidePermitted } from "./cache-busting-signals";
 import type { CavemanWordRules } from "./caveman";
 import {
     rearmChannel2AfterCoverageAdvancingHardFold,
@@ -111,18 +135,38 @@ import {
 } from "./ctx-reduce-availability";
 import type { Channel1State } from "./ctx-reduce-nudge";
 import { degradedPassError } from "./degraded-pass-refusal";
+import { diagnosticStateChanged } from "./diagnostic-log-state";
 import { dropStaleReduceCalls } from "./drop-stale-reduce-calls";
 import {
     type DroppedTokenReduction,
     estimateDroppedTokensFromTagReductions,
 } from "./dropped-token-estimate";
 import {
+    type EmergencyServedSnapshot,
+    snapshotEmergencyServedMass,
+    tagsSinceReading,
+} from "./emergency-drop";
+import {
     contextRefusalError,
     EmergencyFailClosedError,
     outgoingContextRefusal,
 } from "./emergency-fail-closed";
+import {
+    clearExecuteReclaimState,
+    estimateExecuteReclaimTokens,
+    originateExecuteReclaim,
+    readExecuteReclaimState,
+} from "./execute-reclaim";
+import { openCode2ThinkingPayload } from "./final-wire-token-estimate";
 import { foldExecutesThisPass } from "./fold-execution-gate";
 import { applyHeuristicCleanup } from "./heuristic-cleanup";
+import {
+    beginHostCheckpointPass,
+    completeHostCheckpointPass,
+    hostCheckpointHeadChange,
+    stageServedHead,
+} from "./host-checkpoint-ride";
+import type { HostRowReclaim } from "./host-served-rows";
 import {
     clearInjectionCache,
     getVisibleMemoryIds,
@@ -135,13 +179,20 @@ import {
     MaterializeContentionError,
     type MaterializeDecision,
     mustMaterialize,
+    type PrefixTrimRefusal,
     type PrefixTrimSourceOrder,
     type PrefixTrimStatus,
     type PreparedCompartmentInjection,
     prepareCachedM0M1Replay,
     renderCompartmentInjection,
+    servedHeadTexts,
 } from "./inject-compartments";
-import { protectNewTagMutations, retainedActiveThinkingParts } from "./latest-assistant-turn";
+import {
+    isAnthropicThinkingPart,
+    protectNewTagMutations,
+    retainedActiveThinkingParts,
+} from "./latest-assistant-turn";
+import { isLatestThinkingRecoveryTarget } from "./latest-thinking-recovery";
 import { markNoteNudgeDelivered, observeNoteNudgeServe, peekNoteNudgeText } from "./note-nudger";
 import { hasVisibleNoteReadCall } from "./note-visibility";
 import type { PassDegradationKind, PassDegradationSite, PassOutcome } from "./pass-outcome";
@@ -150,6 +201,10 @@ import {
     postprocessReplaySnapshot,
     postprocessTailTags,
 } from "./postprocess-read-cache";
+import {
+    prepareStructuralSentinelChoices,
+    projectStructuralSentinels,
+} from "./project-structural-sentinels";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { estimateTokens } from "./read-session-formatting";
 import { DEFAULT_KEEP_REASONING_TOKENS, opencodeReasoningBudgetCutoff } from "./reasoning-budget";
@@ -161,12 +216,28 @@ import {
     settleDroppedReasoningParts,
 } from "./reasoning-removal";
 import {
+    forceRide,
+    forgetRoutinePressureEpisode,
+    heuristicsAlreadyRanThisTurn,
+    heuristicsRunOnPass,
+    markRoutinePressureApplied,
+    pressureBands,
+    routineCleanupRunsOnPass,
+    routinePressureAlreadyApplied,
+    safeReasoningCutoff as sharedSafeReasoningCutoff,
+    updateRoutinePressureEpisode,
+} from "./routine-cleanup-decision";
+import {
+    isAnthropicFamilyRoute,
     isNeutralizedReasoningPart,
     modelAcceptsEmptyContent,
     replaySentinelByMessageIds,
 } from "./sentinel";
+import { prepareServedShapeRepair } from "./served-shape-repair";
+import { servedPrefixMatches } from "./strict-thinking-prefix";
 import {
     applyFrozenTrailingBlankDecisions,
+    captureInlineThinkingRepairs,
     clearOldReasoning,
     findLatestAssistantReasoningMutationExemptMessage,
     findMergedReasoningStripDecisions,
@@ -204,8 +275,9 @@ import {
 import { injectTemporalMarkers } from "./temporal-awareness";
 import { buildSyntheticTodoPart, isSyntheticTodoPart, type SyntheticTodoPart } from "./todo-view";
 import {
-    advanceToolReclaimWatermarkToCurrentMax,
+    advanceToolReclaimWatermarkByDistance,
     buildSyntheticToolReclaimOps,
+    toolReclaimDistanceEntries,
 } from "./tool-reclaim";
 import {
     appendReminderToUserMessageById,
@@ -230,11 +302,10 @@ const SYSTEM_INJECTION_ACTIONABLE_TAIL_MESSAGES = 40;
 // Bounded (LRU, max 100) so a crashed/never-reset session can't leak an entry
 // forever in a long-running process — matches the other per-session caches.
 const degradedCacheCountBySession = new BoundedSessionMap<number>(100);
-const routinePressureAppliedBySession = new BoundedSessionMap<boolean>(100);
 
 export function resetDegradedCacheCount(sessionId: string): void {
     degradedCacheCountBySession.delete(sessionId);
-    routinePressureAppliedBySession.delete(sessionId);
+    forgetRoutinePressureEpisode(sessionId);
 }
 
 export type DeferredCompactionMarkerClearOutcome =
@@ -560,6 +631,8 @@ export function freezeReasoningOnBustingPass(args: {
     messages: MessageLike[];
     protectedMessages?: ReadonlySet<MessageLike>;
     alreadyFrozen: ReadonlySet<string>;
+    /** Also record the strip for compaction-off, which replays only its own strips. */
+    compactionOff?: boolean;
 }): { strip: ProactiveThinkingStrip | null; persistenceFailed: boolean } {
     const protectedMessages = args.protectedMessages ?? new Set<MessageLike>();
     const messageIds = findReasoningBearingAssistantIds(
@@ -568,11 +641,10 @@ export function freezeReasoningOnBustingPass(args: {
     if (messageIds.length === 0) return { strip: null, persistenceFailed: false };
     let persisted = false;
     try {
-        persisted = addMergedReasoningStrippedIds(
-            args.db,
-            args.sessionId,
-            messageIds.map(thinkingBindingRecoveryFrozenId),
-        );
+        persisted = addMergedReasoningStrippedIds(args.db, args.sessionId, [
+            ...messageIds.map(thinkingBindingRecoveryFrozenId),
+            ...(args.compactionOff ? messageIds.map(compactionOffThinkingFrozenId) : []),
+        ]);
     } catch (error) {
         sessionLog(args.sessionId, "proactive thinking strip: persistence threw:", error);
     }
@@ -631,6 +703,111 @@ function proactiveStripStartIndex(args: {
     });
     if (lastServed.proven) return divergence;
     return divergence ?? lastServed.messages.length;
+}
+
+/**
+ * Copies of `owners` as the request will carry them once this pass replays the
+ * thinking strips recorded by earlier passes: a strip of every reasoning part
+ * of a message, recorded after the provider rejected a signature or when an
+ * edit invalidated it, and a strip of chosen reasoning parts of an older
+ * assistant message. Those strips run only when the pass finalizes its
+ * representation, after the emergency planner, so the host's fresh messages
+ * still hold the original reasoning parts. Surviving parts are the original
+ * objects; a stripped one is left out. Only the messages whose reasoning a
+ * queued drop could take are needed, so only they are copied. A legacy merged
+ * entry that names no exact parts is replayed by a layout rule that depends on
+ * the whole array; its message counts as stripped whole, which can only leave
+ * reasoning out of the credit, never add it.
+ */
+function messagesAfterReplayedThinkingStrips(
+    args: Pick<
+        RunPostTransformPhaseArgs,
+        "db" | "sessionId" | "resolvedProviderID" | "restoreThinkingMessageIds"
+    >,
+    owners: Iterable<MessageLike>,
+    compactionOff: boolean,
+    compactionOffFrozenThinking: ReadonlySet<string>,
+): MessageLike[] {
+    const mergedIds = compactionOff
+        ? new Set<string>()
+        : new Set(getMergedReasoningStrippedIds(args.db, args.sessionId));
+    const bindingIds = compactionOff
+        ? new Set(compactionOffFrozenThinking)
+        : new Set(
+              [...mergedIds]
+                  .filter((id) => id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX))
+                  .map((id) => id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length)),
+          );
+    const mergedReplays = args.resolvedProviderID === "anthropic";
+    const exactParts = mergedReplays
+        ? readFrozenMergedReasoningParts(mergedIds)
+        : new Map<string, FrozenReasoningPart[]>();
+    const reasoningType = (part: unknown) =>
+        isRecord(part) &&
+        ["reasoning", "thinking", "redacted_thinking"].includes(String(part.type));
+    const copies: MessageLike[] = [];
+    for (const message of new Set(owners)) {
+        const id = typeof message.info.id === "string" ? message.info.id : undefined;
+        if (id === undefined || args.restoreThinkingMessageIds?.has(id)) {
+            copies.push(message);
+            continue;
+        }
+        const legacy = mergedReplays && mergedIds.has(id);
+        const whole = bindingIds.has(id) || legacy;
+        const exact = exactParts.get(id);
+        copies.push({
+            ...message,
+            parts: message.parts.filter((part, index) => {
+                if (!reasoningType(part)) return true;
+                if (whole) return false;
+                if (!exact) return true;
+                const partId = isRecord(part) && typeof part.id === "string" ? part.id : undefined;
+                return !exact.includes(index) && !(partId !== undefined && exact.includes(partId));
+            }),
+        });
+    }
+    return copies;
+}
+
+/**
+ * True when the array about to be served still carries a thinking part that
+ * may be signed (its signature is not inspected). A part counts by the same route rule that finds an open signed turn
+ * (`isAnthropicThinkingPart`): on an Anthropic-family route (Anthropic,
+ * Bedrock, Vertex, Copilot) every thinking part counts, whichever metadata key
+ * holds its signature. Parts that never reach the provider do not count: an
+ * ignored part, or an empty one that carries no redacted payload (and, in
+ * OpenCode 2's part shape, no signature either). On a
+ * prefix-bound model such a block is bound to every byte in front of it, the
+ * system prompt included, so this is the fact that decides whether the system
+ * date may move. It reads the outcome of every strip the pass made instead of
+ * predicting it, so it also covers blocks of a turn whose opening user message
+ * was trimmed away.
+ */
+export function servesThinkingBlock(
+    messages: readonly MessageLike[],
+    providerID: string | undefined,
+    modelID: string | undefined,
+): boolean {
+    const familyRoute = isAnthropicFamilyRoute(providerID, modelID);
+    for (const message of messages) {
+        if (message.info.role !== "assistant") continue;
+        for (const part of message.parts) {
+            if (!isAnthropicThinkingPart(part, familyRoute) || part.ignored === true) continue;
+            if (part.type === "redacted_thinking") return true;
+            if (typeof part.text === "string" && part.text !== "") return true;
+            const records = isRecord(part.metadata) ? Object.values(part.metadata) : [];
+            if (records.some((record) => isRecord(record) && record.redactedData !== undefined))
+                return true;
+            // A signature-only part reaches the provider on OpenCode 2, whose
+            // encoder sends it as a thinking block with empty text (see
+            // openCode2ThinkingPayload). OpenCode 1's signature under `metadata`
+            // is left out on purpose: OpenCode 1's Anthropic adapter drops an
+            // empty reasoning part before the request is sent (see
+            // modelAcceptsEmptyContent), so that block never reaches the provider.
+            if (openCode2ThinkingPayload(part) !== undefined) return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -919,6 +1096,37 @@ export function applyRustModeDeferredCompactionMarker(args: {
                   endMessageId: boundary.endMessageId,
               }
             : undefined;
+    // Summary discovery runs on a worker and the pass never waits for it. While it
+    // runs, the checks that need no discovery still retire a stale or already-
+    // covered target; the cut itself waits, with no fence armed and no retry
+    // spent. A host store that cannot be opened starts no discovery; the drain
+    // below reports that as a retryable failure, as before.
+    if (
+        (args.applyDeferred ?? applyDeferredCompactionMarker) === applyDeferredCompactionMarker &&
+        startCompactionMarkerCandidatePreparation(args.sessionId) === "preparing"
+    ) {
+        const settled = applyDeferredCompactionMarker(
+            args.db,
+            args.sessionId,
+            pending,
+            args.sessionDirectory,
+            trustedBoundary,
+            { validateOnly: true },
+        );
+        if (settled.kind === "stale-skip" || settled.kind === "already-current") {
+            if (!clearPendingCompactionMarkerStateIf(args.db, args.sessionId, pending))
+                sessionLog(
+                    args.sessionId,
+                    `rust compaction-marker drain: CAS lost${boundary ? ` after module row ${boundary.rowVersion}` : ""}; newer pending target retained`,
+                );
+            return;
+        }
+        sessionLog(
+            args.sessionId,
+            "rust compaction-marker drain: candidate preparation deferred; pending target retained",
+        );
+        return;
+    }
     args.beforeApply?.();
     const outcome = (args.applyDeferred ?? applyDeferredCompactionMarker)(
         args.db,
@@ -929,6 +1137,12 @@ export function applyRustModeDeferredCompactionMarker(args: {
     );
     args.afterApply?.(outcome);
     switch (outcome.kind) {
+        case "deferred":
+            sessionLog(
+                args.sessionId,
+                "rust compaction-marker drain: candidate preparation deferred; pending target retained",
+            );
+            break;
         case "applied":
         case "already-current":
         case "stale-skip":
@@ -987,6 +1201,9 @@ export function clearRustModeBoundaryRecord(db: ContextDatabase, sessionId: stri
  * Rust-mode host thinking strips for prefix-bound models: replay the persisted
  * binding-mismatch set, apply an armed reactive recovery, and on a busting pass
  * freeze and remove every remaining signed block past the pass's first change.
+ * A module signed-thinking reset (bytes before the active turn's kept thinking
+ * changed) removes every signed block, the active turn's included, and skips the
+ * reactive restore of the turn's originals, which are bound to the old bytes.
  */
 function applyRustModeThinkingStrips(
     args: Parameters<typeof runRustModePostprocess>[0],
@@ -998,6 +1215,11 @@ function applyRustModeThinkingStrips(
     const recoveryMessageIds = new Set<string>();
     let thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null = null;
     let proactiveThinkingStrip: ProactiveThinkingStrip | null = null;
+    // A module signed-thinking reset invalidates every signed block served before this
+    // pass, the active turn's included, so no thinking is protected from it.
+    const signedThinkingReset =
+        args.cacheBustingPass === true && args.moduleSignedThinkingReset === true;
+    const stripProtection = signedThinkingReset ? undefined : args.protectedThinkingMessages;
     {
         try {
             for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
@@ -1010,7 +1232,7 @@ function applyRustModeThinkingStrips(
                 !args.activeThinkingTurn && args.thinkingBindingRecoveryEnabledForModel
                     ? getThinkingBindingRecoveryTarget(args.db, args.sessionId)
                     : null;
-            if (flagTarget) {
+            if (flagTarget && !isLatestThinkingRecoveryTarget(flagTarget)) {
                 thinkingBindingRecovery = freezeAllReasoningForBindingRecovery({
                     db: args.db,
                     sessionId: args.sessionId,
@@ -1035,7 +1257,7 @@ function applyRustModeThinkingStrips(
             args.messages,
             args.resolvedProviderID,
             recoveryMessageIds,
-            args.protectedThinkingMessages,
+            stripProtection,
         );
         // On a busting pass of a prefix-bound model, every remaining assistant
         // with reasoning past the pass's first changed byte is persisted into the
@@ -1047,34 +1269,45 @@ function applyRustModeThinkingStrips(
         // is no permission to strip them, unless this host edited earlier
         // bytes itself on the same pass.
         const moduleBustStrips =
-            !args.activeThinkingTurn &&
-            args.cacheBustingPass === true &&
-            (args.moduleReasoningTrimOnly !== true || hostEditBeforeNewestThinking);
+            signedThinkingReset ||
+            (!args.activeThinkingTurn &&
+                args.cacheBustingPass === true &&
+                (args.moduleReasoningTrimOnly !== true || hostEditBeforeNewestThinking));
         const stripFrom =
-            args.thinkingBindingRecoveryEnabledForModel === true
+            args.thinkingBindingRecoveryEnabledForModel === true || signedThinkingReset
                 ? proactiveStripStartIndex({ ...args, cacheBustingPass: moduleBustStrips })
                 : null;
         if (stripFrom !== null) {
+            const stripped = args.messages.slice(stripFrom);
             const outcome = freezeReasoningOnBustingPass({
                 db: args.db,
                 sessionId: args.sessionId,
-                messages: args.messages.slice(stripFrom),
-                protectedMessages: args.protectedThinkingMessages,
+                messages: stripped,
+                protectedMessages: stripProtection,
                 alreadyFrozen: recoveryMessageIds,
             });
             if (outcome.strip) {
                 proactiveThinkingStrip = outcome.strip;
                 for (const id of outcome.strip.messageIds) recoveryMessageIds.add(id);
+            }
+            // The module already persisted the reset, so its removal is served even when
+            // this host's own record of it could not be written.
+            const removed = signedThinkingReset
+                ? new Set(findReasoningBearingAssistantIds(stripped))
+                : new Set(outcome.strip?.messageIds ?? []);
+            if (removed.size > 0) {
                 stripReasoningFromAssistantIds(
                     args.messages,
                     args.resolvedProviderID,
-                    new Set(outcome.strip.messageIds),
-                    args.protectedThinkingMessages,
+                    removed,
+                    stripProtection,
                 );
             }
         }
     }
-    args.restoreLatestTurnOriginals?.();
+    // The turn's originals are bound to the bytes the reset changed: restoring them would
+    // put back exactly the thinking the reset removed.
+    if (!signedThinkingReset) args.restoreLatestTurnOriginals?.();
     return { thinkingBindingRecovery, proactiveThinkingStrip };
 }
 
@@ -1112,6 +1345,14 @@ export function runRustModePostprocess(args: {
      * blocks on a prefix-bound model.
      */
     moduleReasoningTrimOnly?: boolean;
+    /**
+     * The module removed every signed thinking block it serves on this busting pass
+     * (`signed_thinking_reset` in its response): bytes before the active turn's kept
+     * thinking changed, so no signed block from before this pass is valid any more.
+     * The host strips and freezes all of them, the active turn's included, and skips
+     * the reactive restore of the turn's originals.
+     */
+    moduleSignedThinkingReset?: boolean;
     /**
      * Set when the module deferred but this pass stops serving a frozen
      * last-known-good replay. The frozen replay served the messages that arrived
@@ -1196,11 +1437,6 @@ export function runRustModePostprocess(args: {
     for (const anchor of getNoteNudgeAnchors(args.db, args.sessionId)) {
         appendReminderToUserMessageById(args.messages, anchor.messageId, anchor.text);
     }
-    for (const decision of getAutoSearchHintDecisions(args.db, args.sessionId)) {
-        if (decision.decision === "hint") {
-            appendReminderToUserMessageById(args.messages, decision.messageId, decision.text);
-        }
-    }
     const trailingBlankDecisions = new Map<string, TrailingBlankDecision>();
     // Only visible assistants can be stripped or become candidates. The persisted
     // replay document also contains archived turns, often far larger than this tail.
@@ -1273,7 +1509,10 @@ export function runRustModePostprocess(args: {
             .map((m) => m.info.id as string),
         anchorMessageId: currentUserMessageId,
         isLiveTail: args.messages.at(-1)?.info.id === currentUserMessageId,
-        isCacheBustingPass: args.cacheBustingPass === true,
+        // Rust's prefix_bust_permitted flag authorizes edits but does not prove
+        // any bytes before this user message actually changed. Wait for an
+        // unserved user message at the tail rather than originate a rewrite.
+        prefixRewriteCoversAnchor: false,
     });
     const noteReadStillVisible = hasVisibleNoteReadCall(args.messages);
     const deferredNoteText = peekNoteNudgeText(
@@ -1301,6 +1540,17 @@ export function runRustModePostprocess(args: {
                 args.sessionId,
                 `rust note-nudge delivery skipped wire append: ${outcome.kind}`,
             );
+        }
+    }
+
+    // Render a newly delivered note before the saved auto-search hint so the
+    // next request's note-then-hint replay preserves these exact message bytes.
+    for (const decision of getAutoSearchHintDecisions(args.db, args.sessionId)) {
+        if (
+            decision.decision === "hint" &&
+            getUnpublishedAutoSearchNoHint(args.sessionId, decision.messageId) === undefined
+        ) {
+            appendReminderToUserMessageById(args.messages, decision.messageId, decision.text);
         }
     }
 
@@ -1520,10 +1770,34 @@ export const defaultCompactionMarkerStrategy: CompactionMarkerStrategy = {
 };
 
 interface RunPostTransformPhaseArgs {
+    opencode1?: boolean;
+    opencode2?: boolean;
+    releaseRecoveryPrefix?: () => void;
+    /**
+     * The request a frozen last-good replay serves, present only while this
+     * pass starts from one. Read only on a pass that releases it, to tell
+     * whether the history head this pass renders differs from the replay's.
+     */
+    frozenRecoveryRequest?: () => readonly unknown[] | null;
+    /**
+     * The saved last-good request, present only on this process's first pass
+     * of the session when no frozen replay is in memory: after a restart it is
+     * the only record of the request served before this pass.
+     */
+    restartedLastServedRequest?: () => readonly unknown[] | null;
+    /** Add §N§ reduction handles to messages sent untagged during recovery, once a fold replaces the provider's cached prefix. */
+    normalizeRecoveryTail?: () => void;
     compactionMarkerStrategy?: CompactionMarkerStrategy;
     sessionId: string;
     db: ContextDatabase;
     messages: MessageLike[];
+    reclaimHostRows?: (
+        sessionId: string,
+        messages: MessageLike[],
+        permitted: boolean,
+        /** Covered host instruction rows this pass serves ahead of `messages`. */
+        covered: MessageLike[],
+    ) => HostRowReclaim;
     tags: TagEntry[];
     targets: Map<number, TagTarget>;
     reasoningByMessage: Map<MessageLike, { type: string; thinking?: string; text?: string }[]>;
@@ -1542,6 +1816,16 @@ interface RunPostTransformPhaseArgs {
     activeAgent?: string;
     batch: { finalize: () => void } | null;
     contextUsage: { percentage: number; inputTokens: number };
+    /**
+     * True when `contextUsage` was raised by a local count of the request, not
+     * by a provider measurement or an overflow latch (the first pass after a
+     * restart or a model switch, or any priced pass of a session whose provider
+     * reports no usage). Such a reading below 95% may not by itself grant the
+     * force ride, lift the signed-thinking hold or run the tiered emergency
+     * tool drop, and it leaves the execute pass's own bounded rebuild
+     * available.
+     */
+    contextUsageFromEstimate?: boolean;
     /** Usable tokens available for soft scheduling thresholds and usage-ratio calculation. */
     usableWindow: number;
     schedulerDecision: "execute" | "defer";
@@ -1568,8 +1852,33 @@ interface RunPostTransformPhaseArgs {
      * knows a fallback directory that may belong to another project.
      */
     freezeM0M1?: boolean;
+    activeThinkingPrefixHold?: boolean;
+    directoryPrefixHold?: boolean;
+    forceSignedRebuildForFit?: boolean;
+    /**
+     * The session's compaction mode changed (managed <-> compaction-off) and no
+     * pass has completed in the new mode yet. The new mode serves the message
+     * bytes differently (compaction-off writes no tags), so every signed
+     * thinking block on the wire sits behind changed bytes.
+     */
+    compactionModeTransition?: boolean;
+    /**
+     * What changed in the request's tools since the session's last pass on this
+     * prefix-bound model, or null. Signed thinking is bound to the tools, so
+     * every block on the wire is invalid on this pass.
+     */
+    requestToolsChange?: RequestToolsChange | null;
+    /**
+     * The model changed since the last measured turn and the new one is
+     * prefix-bound: signed thinking kept from before is not bound to what this
+     * request sends in front of it.
+     */
+    modelChangedOntoPrefixBound?: boolean;
+    readLastServedMessages?: () => readonly unknown[] | null;
+    structuralSentinelUpgradeFailed?: boolean;
     deferredHistoryWasPendingAtPassStart: boolean;
     compartmentInjectionRebuiltFromDb: boolean;
+    expectedAbsentCompartmentBoundary?: boolean;
     rebuiltHistoryFromInitialPrepare: boolean;
     historyRebuiltThisPass: boolean;
     canConsumeDeferredLate: boolean;
@@ -1591,6 +1900,7 @@ interface RunPostTransformPhaseArgs {
     clearReasoningAge?: number;
     /** Canonical token-window membership consumed by pending-operation application. */
     protectedTagIds: ReadonlySet<number>;
+    onPendingDropEligibility?: (eligible: ReadonlySet<number>) => void;
     /** Canonical token-window membership in tag-number space. */
     protectedTagNumbers: ReadonlySet<number>;
     /** Canonical token-window cutoff in tag-number space. */
@@ -1603,9 +1913,16 @@ interface RunPostTransformPhaseArgs {
      * emergency drop then skips (the 95% block stays the backstop).
      */
     emergencyCeilingTokens?: number;
+    refusedInputTokens?: number;
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
     /** Save host-order IDs before tag replay or tool pruning can remove the message that marks the prefix-trimming boundary. */
     prefixTrimSourceOrder?: PrefixTrimSourceOrder;
+    /**
+     * OpenCode 2 id-less instruction rows the history boundary covers, set aside
+     * by the history trim (and by the OpenCode 2 restore after a host checkpoint)
+     * until this phase decides whether the session serves them.
+     */
+    coveredHostInstructions?: MessageLike[];
     /**
      * Messages trimmed while this transform rebuilds history. OpenCode rebuilds
      * the next request from the boundary written later in this pass, so some rows
@@ -1664,6 +1981,13 @@ interface RunPostTransformPhaseArgs {
      * strip of thinking that a busting pass invalidates.
      */
     thinkingBindingRecoveryEnabledForModel?: boolean;
+    /**
+     * An armed binding-recovery target this process already applied on an
+     * earlier pass and could not clear. The pass does not apply it again: its
+     * strips are saved, and applying it again would strip thinking produced
+     * after it.
+     */
+    appliedBindingRecoveryTarget?: string;
     /** Raw harness observations captured before any Magic Context insertion or sentinelization. */
     trailingBlankSourceDecisions?: TrailingBlankSourceDecisions;
     temporalCandidates?: ReadonlyMap<string, string>;
@@ -1689,6 +2013,24 @@ interface RunPostTransformPhaseArgs {
 }
 
 export interface PostTransformPhaseResult {
+    /**
+     * This process's first pass serves a history head that differs from the
+     * saved last-good request's, and stripped the signed thinking bound to it.
+     */
+    restartHeadChanged?: boolean;
+    /**
+     * Instruction-row decisions transform.ts saves in one update right before
+     * it captures the request: the rows this pass retires, and whether it turns
+     * on the switch that serves covered rows.
+     */
+    pendingHostInstructionDecisions?: { reclaim?: HostRowReclaim; retention: boolean };
+    thinkingReleasedForFit?: boolean;
+    /**
+     * The saved-change counter this pass carries (storage-unserved-rewrite.ts):
+     * transform.ts records it once the request is decided. Undefined when the
+     * pass keeps no such record (compaction off).
+     */
+    servedRewriteEpoch?: number;
     explicitMaterializedSuccessfully: boolean;
     deferredMaterializedSuccessfully: boolean;
     materialized: boolean;
@@ -1706,9 +2048,13 @@ export interface PostTransformPhaseResult {
     emergencyReclaimedTokens: number;
     droppedCount: number;
     emergency: boolean;
+    /** Permission to rebuild the prefix, distinct from whether any bytes changed. */
+    prefixMutationPermitted: boolean;
     bustedThisPass: boolean;
     /** How the delivered prefix cut the raw conversation; null when no m[0]/m[1] prefix was delivered. */
     prefixTrimStatus: PrefixTrimStatus | null;
+    /** Why a `refused` trim made no cut; null otherwise. */
+    prefixTrimRefusal: PrefixTrimRefusal | null;
     /** Pending flag applied to the live output; the caller clears it only after the live lane succeeds. */
     thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null;
     /** Thinking this busting pass removed because its own edit invalidated it. */
@@ -1748,6 +2094,7 @@ export interface EmergencyFailClosedDecision {
         | "below-emergency-band"
         | "provider-overflow-abort"
         | "proceed"
+        | "recovery-request-over-limit"
         | "refusal-grade-final-wire-over-limit"
         | "trusted-final-wire-disarm";
     /** Trusted current-pass wire evidence that lets the caller clear its durable latch. */
@@ -1758,7 +2105,11 @@ export interface EmergencyFailClosedDecision {
 export function evaluateEmergencyFailClosed(input: {
     usagePercentage: number;
     emergencyRecoveryArmed: boolean;
-    emergencyRecoveryOrigin: "provider_overflow" | "proactive_model_shrink" | null;
+    emergencyRecoveryOrigin:
+        | "provider_overflow"
+        | "proactive_model_shrink"
+        | "history_boundary_over_window"
+        | null;
     foldMaterializedThisPass: boolean;
     finalWireEstimate?: {
         tokens: number;
@@ -1770,6 +2121,14 @@ export function evaluateEmergencyFailClosed(input: {
     providerProvenLimitTokens?: number;
     contextLimitTokens?: number;
     protectedToolTokens?: number;
+    /**
+     * The request this pass will send, counted the way the served-request
+     * sizing counts it, and the most it may be: the 95% line of the current
+     * model's usable window while older history remains to summarize, else the
+     * whole usable window (see recoveryAdmissionLimitTokens). Only a pass in
+     * overflow or model-shrink recovery supplies it.
+     */
+    recoveryServedRequest?: { tokens: number; lineTokens: number };
 }): EmergencyFailClosedDecision {
     const estimate = input.finalWireEstimate;
     const limit = input.providerProvenLimitTokens;
@@ -1803,14 +2162,25 @@ export function evaluateEmergencyFailClosed(input: {
     // Without route-specific proof that the final request does not fit, retain
     // the existing rule based on a provider-reported overflow. A conservative
     // estimate used to decide whether to send is not enough to refuse.
-    const shouldAbort =
-        input.emergencyRecoveryArmed &&
-        input.emergencyRecoveryOrigin === "provider_overflow" &&
-        !input.foldMaterializedThisPass;
-    return {
-        shouldAbort,
-        reason: shouldAbort ? "provider-overflow-abort" : "proceed",
-    };
+    const recoveryOrigin = input.emergencyRecoveryArmed ? input.emergencyRecoveryOrigin : null;
+    if (recoveryOrigin === "provider_overflow" && !input.foldMaterializedThisPass) {
+        return { shouldAbort: true, reason: "provider-overflow-abort" };
+    }
+    // Recovery that summarized or folded part of the history is progress, not
+    // proof that the request now fits: after a switch to a much smaller model a
+    // single historian run can leave the request several times over the new
+    // window. Whatever this pass reclaimed, a recovery request over its limit
+    // is not sent, so the provider never rejects it.
+    const served = input.recoveryServedRequest;
+    if (
+        recoveryOrigin !== null &&
+        served !== undefined &&
+        served.lineTokens > 0 &&
+        (!Number.isFinite(served.tokens) || served.tokens > served.lineTokens)
+    ) {
+        return { shouldAbort: true, reason: "recovery-request-over-limit" };
+    }
+    return { shouldAbort: false, reason: "proceed" };
 }
 
 export interface FinalizeMessageRepresentationOptions {
@@ -1870,14 +2240,14 @@ export function finalizeMessageRepresentation(
             );
         }
     }
-    const bindingRecoveryParts = options?.skipMergedReasoningStrip
-        ? 0
-        : stripReasoningFromAssistantIds(
-              messages,
-              resolvedProviderID,
-              options?.frozenThinkingBindingMessageIds ?? new Set(),
-              restoredMessages,
-          );
+    // Compaction-off skips the merged-reasoning strip but still replays the
+    // binding strips it is given (its own, see COMPACTION_OFF_THINKING_FROZEN_PREFIX).
+    const bindingRecoveryParts = stripReasoningFromAssistantIds(
+        messages,
+        resolvedProviderID,
+        options?.frozenThinkingBindingMessageIds ?? new Set(),
+        restoredMessages,
+    );
     const mergedReasoningParts =
         bindingRecoveryParts +
         (options?.skipMergedReasoningStrip
@@ -1892,6 +2262,61 @@ export function finalizeMessageRepresentation(
         applyFrozenTrailingBlankDecisions(messages, options?.trailingBlankDecisions ?? new Map());
     }
     return { clearedParts, mergedReasoningParts };
+}
+
+// The legacy renderer embeds history in the first user message rather than m[1].
+// Rebuilding its cache is not evidence that the provider will see different text.
+function legacyPublishedHeadChanged(args: RunPostTransformPhaseArgs): boolean {
+    if (!args.pendingCompartmentInjection || !args.readLastServedMessages) return false;
+    const served = args.readLastServedMessages();
+    // A known first request has no served prefix to preserve. An absent reader,
+    // unlike an empty served snapshot, cannot establish that it is a first render.
+    if (served === null) return true;
+    return legacyHeadDiffersFrom(args, served);
+}
+
+/** Whether the legacy history block this pass renders differs from the one `served` begins with. */
+function legacyHeadDiffersFrom(
+    args: RunPostTransformPhaseArgs,
+    served: readonly unknown[],
+): boolean {
+    const previous = served[0] as MessageLike | undefined;
+    if (!Array.isArray(previous?.parts) || !args.pendingCompartmentInjection) return false;
+    const text = previous.parts.find(
+        (part): part is { type: "text"; text: unknown } =>
+            typeof part === "object" &&
+            part !== null &&
+            "type" in part &&
+            part.type === "text" &&
+            "text" in part,
+    )?.text;
+    if (typeof text !== "string") return false;
+    const block = `<session-history>\n${args.pendingCompartmentInjection.block}\n</session-history>`;
+    return text !== block && !text.startsWith(`${block}\n\n`);
+}
+
+/**
+ * Whether the history head this pass renders differs from the head of `frozen`,
+ * the request a frozen last-good replay served. The m[0]/m[1] pair is read from
+ * the session's cached bytes as the final injection serves them: prefix
+ * preparation has already brought them up to date. Both sides are compared as
+ * they go out on the wire. A missing or unreadable frozen request counts as
+ * different, so the caller strips rather than keeps.
+ */
+function frozenRecoveryHeadDiffers(
+    args: RunPostTransformPhaseArgs,
+    m0M1Enabled: boolean,
+    frozen: readonly unknown[] | null,
+): boolean {
+    if (m0M1Enabled)
+        return !servedPrefixMatches({
+            messages: frozen,
+            ...servedHeadTexts(args.sessionMeta as M0M1State),
+            muralDataUrl: (args.sessionMeta as M0M1State).cachedM0MuralDataUrl ?? null,
+        });
+    if ((args.pendingCompartmentInjection?.compartmentCount ?? 0) > 0)
+        return frozen === null || legacyHeadDiffersFrom(args, frozen);
+    return false;
 }
 
 export async function runPostTransformPhase(
@@ -1932,6 +2357,34 @@ export async function runPostTransformPhase(
     };
     const trailingBlankSourceDecisions =
         args.trailingBlankSourceDecisions ?? snapshotTrailingBlankSourceDecisions(args.messages);
+    let structuralSentinelUpgradeFailed = args.structuralSentinelUpgradeFailed ?? false;
+    if (
+        !structuralSentinelUpgradeFailed &&
+        args.opencode1 &&
+        !compactionOff &&
+        modelAcceptsEmptyContent(args.resolvedProviderID)
+    )
+        structuralSentinelUpgradeFailed =
+            prepareStructuralSentinelChoices(args).structuralSentinelUpgrade === undefined;
+    if (!modelAcceptsEmptyContent(args.resolvedProviderID) && !compactionOff)
+        captureInlineThinkingRepairs(
+            args.messages,
+            args.messageTagNumbers,
+            args.sessionMeta?.clearedReasoningThroughTag ?? 0,
+        );
+    // The replay snapshot this pass starts from. It also carries the
+    // saved-change counters (storage-unserved-rewrite.ts), so reading them adds
+    // no store read to the pass.
+    const replayAtStart = compactionOff
+        ? undefined
+        : postprocessReplaySnapshot(args.db, args.sessionId);
+    const servedShapeRepair = prepareServedShapeRepair(
+        args.db,
+        args.sessionId,
+        args.messages,
+        args.readLastServedMessages,
+        replayAtStart,
+    );
     // Capture before todo/history synthesis can add assistant messages. Reasoning replay skips a
     // metadata-only OpenCode request shell, while trailing-blank freezing still tracks that newest
     // host message because its shape can change before the next pass.
@@ -1945,49 +2398,80 @@ export async function runPostTransformPhase(
     const reasoningMutationExemptMessage = findLatestAssistantReasoningMutationExemptMessage(
         args.messages,
     );
-    // `isExplicitFlush` reads pendingMaterializationSessions — the persistent
-    // "user wants pending ops + heuristics to run" signal. Survives across
-    // blocked defer passes (compartmentRunning) so /ctx-flush intent is not
-    // lost when historian races the user's command.
+    // Keep queued drops and cleanup work after a pass that cannot apply them.
+    // A user command, fit retry or system change may have requested that work;
+    // the request is not necessarily an explicit user flush.
     const pendingMaterializationAtPassStart = args.pendingMaterializationSessions.has(
         args.sessionId,
+    );
+    beginHostCheckpointPass(args.sessionId, args.pendingMaterializationSessions);
+    const pendingOrigin = pendingMaterializationOrigin(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+    );
+    const wrapupPending = hasPendingMaterializationOrigin(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+        "user_wrapup",
     );
     const deferredMaterializationAtPassStart = args.deferredMaterializationSessions.has(
         args.sessionId,
     );
-    const isExplicitFlush = pendingMaterializationAtPassStart;
+    let isExplicitFlush = pendingMaterializationAtPassStart;
     const deferredMaterializationWasPending = deferredMaterializationAtPassStart;
-    const alreadyRanThisTurn =
-        args.currentTurnId !== null &&
-        args.lastHeuristicsTurnId.get(args.sessionId) === args.currentTurnId;
-    const forceMaterialization =
-        args.fullFeatureMode &&
-        !compactionOff &&
-        args.contextUsage.percentage >= args.forceMaterializationPercentage;
+    const alreadyRanThisTurn = heuristicsAlreadyRanThisTurn(
+        args.lastHeuristicsTurnId,
+        args.sessionId,
+        args.currentTurnId,
+    );
     // Tiered emergency drop eligibility (Phase 2). Unlike `forceMaterialization`
     // (primary-only — it also forces m[0] materialization), the emergency tool
     // floor fires at the derived force band for BOTH primary AND subagent: it's the only tool
     // floor subagents have now that routine age-drops are gone. It's still a
     // cache-busting-pass operation (selection persisted, defer passes replay),
     // so it only runs when heuristics run (see shouldRunHeuristics) AND usage is
-    // ≥ the force-materialize threshold.
-    const emergencyDropEligible =
-        !compactionOff && args.contextUsage.percentage >= args.forceMaterializationPercentage;
-    const executePressureEligible = args.schedulerDecision === "execute" || emergencyDropEligible;
-    if (!executePressureEligible) {
-        routinePressureAppliedBySession.delete(args.sessionId);
-    } else if (args.fullFeatureMode && alreadyRanThisTurn) {
-        // The shared once-per-turn map proves an earlier pass in this pressure
-        // episode already ran even when this process-local episode map is cold.
-        routinePressureAppliedBySession.set(args.sessionId, true);
-    }
-    const routinePressureAlreadyApplied =
-        args.fullFeatureMode &&
-        executePressureEligible &&
-        routinePressureAppliedBySession.get(args.sessionId) === true;
+    // ≥ the force-materialize threshold. A reading that only a local count put
+    // in the force band confirms it only at 95% (see `forceRideWaitsOnLocalCount`).
+    const readingBands = pressureBands({
+        percentage: args.contextUsage.percentage,
+        fromEstimate: args.contextUsageFromEstimate === true,
+        forceMaterializationPercentage: args.forceMaterializationPercentage,
+        compactionOff,
+        fullFeatureMode: args.fullFeatureMode,
+        schedulerDecision: args.schedulerDecision,
+    });
+    const measuredSizeRefusal = !compactionOff && args.refusedInputTokens !== undefined;
+    // The failed send authorizes reclaim, not an independent history fold.
+    const bands =
+        measuredSizeRefusal && !readingBands.forceBandConfirmed
+            ? {
+                  ...readingBands,
+                  emergencyDropEligible: true,
+                  forceBandConfirmed: true,
+                  executePressureEligible: true,
+              }
+            : readingBands;
+    const {
+        forceMaterialization,
+        emergencyDropEligible,
+        forceRideWaitsOnLocalCount,
+        forceBandConfirmed,
+        executePressureEligible,
+    } = bands;
+    const episode = {
+        fullFeatureMode: args.fullFeatureMode,
+        executePressureEligible,
+        alreadyRanThisTurn,
+    };
+    updateRoutinePressureEpisode(args.sessionId, episode);
+    const routinePressureApplied = routinePressureAlreadyApplied(args.sessionId, episode);
     // Require five points below the force band so a batch-induced dip cannot
-    // immediately rearm another cache rewrite as the tail regrows.
+    // immediately rearm another cache rewrite as the tail regrows. Only a
+    // provider-measured reading may end the episode: a local count can read
+    // low (a provider tokenizer denser than the local one), and clearing on it
+    // would let the next real reading rearm a second rewrite.
     if (
+        args.contextUsageFromEstimate !== true &&
         args.contextUsage.percentage > 0 &&
         args.contextUsage.percentage < args.forceMaterializationPercentage - 5 &&
         getEmergencyInputSample(args.db, args.sessionId) > 0
@@ -2001,8 +2485,11 @@ export async function runPostTransformPhase(
         args.canRunCompartments &&
         !args.awaitedCompartmentRun &&
         activeCompartmentRun !== undefined;
-    const deferredMaterialize = args.canConsumeDeferredLate && deferredMaterializationWasPending;
-    const materializationRequested = isExplicitFlush || deferredMaterialize;
+    let deferredMaterialize =
+        (args.canConsumeDeferredLate || servedShapeRepair.needsRebuild) &&
+        deferredMaterializationWasPending;
+    let materializationRequested =
+        isExplicitFlush || deferredMaterialize || servedShapeRepair.needsRebuild;
     // Persist eligible prefix work off-wire before authorizing automatic cleanup.
     // Execute may refresh m[1] without changing it: only changed bytes supply a ride.
     // A failed or contended advisory alone must never open the reduction lanes.
@@ -2016,13 +2503,23 @@ export async function runPostTransformPhase(
         (!!args.m0M1.projectPath || !!args.m0M1.projectDirectory) &&
         (args.fullFeatureMode || compactionOff);
     const frozenThinking = new Set(
-        args.activeThinkingTurn ? getMergedReasoningStrippedIds(args.db, args.sessionId) : [],
+        args.activeThinkingTurn || compactionOff
+            ? getMergedReasoningStrippedIds(args.db, args.sessionId)
+            : [],
     );
-    const bindingThinking = new Set(
-        [...frozenThinking]
-            .filter((id) => id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX))
-            .map((id) => id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length)),
-    );
+    // Compaction-off replays only the thinking strips it chose itself (see
+    // COMPACTION_OFF_THINKING_FROZEN_PREFIX): it never applied the managed
+    // mode's binding-mismatch entries, so the blocks they name stay on its wire.
+    const compactionOffFrozenThinking = compactionOff
+        ? compactionOffFrozenThinkingIds(frozenThinking)
+        : new Set<string>();
+    const bindingThinking = compactionOff
+        ? new Set(compactionOffFrozenThinking)
+        : new Set(
+              [...frozenThinking]
+                  .filter((id) => id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX))
+                  .map((id) => id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length)),
+          );
     const retainedThinking = args.activeThinkingTurn
         ? retainedActiveThinkingParts({
               messages: args.messages,
@@ -2033,27 +2530,259 @@ export async function runPostTransformPhase(
               removedIds: getReasoningRemovalState(args.db, args.sessionId).messageIds,
           })
         : new Set<unknown>();
-    const activeThinkingTurn = retainedThinking.size > 0;
+    let activeThinkingTurn = retainedThinking.size > 0;
     const protectedThinkingMessages = new Set(
         args.messages.filter((message) => message.parts.some((part) => retainedThinking.has(part))),
     );
-    const newTargets = protectNewTagMutations(
+    let newTargets = protectNewTagMutations(
         args.messages,
         args.targets,
         retainedThinking,
         args.thinkingBindingRecoveryEnabledForModel === true,
     );
-    let maxReasoningTag = 0;
-    for (const tag of args.messageTagNumbers.values())
-        maxReasoningTag = Math.max(maxReasoningTag, tag);
-    let safeReasoningCutoff = maxReasoningTag;
-    for (const message of protectedThinkingMessages) {
-        const tag = args.messageTagNumbers.get(message);
-        if (tag && tag > 0) safeReasoningCutoff = Math.min(safeReasoningCutoff, tag - 1);
+    const safeReasoningCutoff = sharedSafeReasoningCutoff(
+        args.messageTagNumbers,
+        protectedThinkingMessages,
+    );
+    // The caller decides the hold (decideSignedThinkingHold): on a prefix-bound
+    // model it holds only right after heavy reasoning, below the cap and outside
+    // the force band (`forceBandConfirmed` below, read from the same reading). Any
+    // other pass of a signed turn busts like a pass of any other model, and
+    // strips the turn's signed thinking when it does (see below).
+    let activeThinkingPrefixHold = args.activeThinkingPrefixHold === true;
+    let freezeM0M1 = args.freezeM0M1 === true || activeThinkingPrefixHold;
+    let rewritingSignedPrefix = false;
+    let thinkingReleasedForFit = false;
+    // `stripInCompactionOff` makes a compaction-off pass remove the frozen
+    // blocks from its own wire too (it otherwise only records them), for a
+    // release whose head change compaction-off cannot avoid. `saved` is a strip
+    // the caller already persisted (a compaction-off fold saves its strip in the
+    // fold's transaction); the release then only applies it.
+    const releaseThinkingForRewrite = (
+        forFit = false,
+        stripInCompactionOff = false,
+        saved?: ReturnType<typeof freezeReasoningOnBustingPass>,
+    ) => {
+        const stripOffWire = compactionOff && stripInCompactionOff;
+        const stripped =
+            saved ??
+            freezeReasoningOnBustingPass({
+                db: args.db,
+                sessionId: args.sessionId,
+                messages: args.messages,
+                alreadyFrozen: bindingThinking,
+                compactionOff: stripOffWire,
+            });
+        if (stripped.persistenceFailed)
+            throw new Error("Cannot persist signed thinking omission before prefix rewrite");
+        if (stripOffWire)
+            for (const id of stripped.strip?.messageIds ?? []) compactionOffFrozenThinking.add(id);
+        // A later release on the same pass then has nothing left to record.
+        for (const id of stripped.strip?.messageIds ?? []) bindingThinking.add(id);
+        retainedThinking.clear();
+        protectedThinkingMessages.clear();
+        activeThinkingTurn = false;
+        activeThinkingPrefixHold = false;
+        freezeM0M1 = args.directoryPrefixHold === true;
+        newTargets = args.targets;
+        rewritingSignedPrefix = true;
+        thinkingReleasedForFit ||= forFit;
+    };
+    // Replacing a previously served empty text slot cannot wait for the signed-prefix hold. Reuse
+    // the normal rewrite release so no signature remains bound to old bytes.
+    if (servedShapeRepair.needsRebuild && activeThinkingTurn)
+        releaseThinkingForRewrite(false, true);
+    // Fit proof authorizes rebuilding the signed prefix, independently of
+    // pressure. Release before prefix preparation so it can refresh history
+    // without pretending the protected tool window has reached 95% usage.
+    if (
+        args.forceSignedRebuildForFit &&
+        (activeThinkingPrefixHold ||
+            (activeThinkingTurn && args.thinkingBindingRecoveryEnabledForModel === true))
+    ) {
+        releaseThinkingForRewrite(true);
     }
-    const freezeM0M1 =
-        args.freezeM0M1 === true ||
-        (activeThinkingTurn && args.thinkingBindingRecoveryEnabledForModel === true);
+    // A compaction mode switch adds or removes the tags in front of every
+    // signed block, whatever the head does, and the switch pass rebuilds the
+    // head anyway (the switch clears the cached m[0]/m[1]). Strip every signed
+    // block on that pass, before the head is prepared, so the rebuild carries
+    // no thinking bound to the other mode's bytes.
+    if (
+        args.compactionModeTransition === true &&
+        args.thinkingBindingRecoveryEnabledForModel === true
+    ) {
+        sessionLog(args.sessionId, "compaction mode switch: stripping signed thinking");
+        releaseThinkingForRewrite(false, true);
+    }
+    // OpenCode 2 can replace the history head outside any pass: its compaction
+    // hook commits a new m[0]/m[1] for a manual /compact and asks for a
+    // `host_compaction` materialization. When that proves the head this request
+    // serves differs from the one the provider cached, the cache is already
+    // lost, so this pass is the hardFold ride every queued lane lands on. The
+    // request stays pending until a pass settles it (see the end of this phase).
+    const hostCheckpointRequested = hasPendingMaterializationOrigin(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+        "host_compaction",
+    );
+    const hostCheckpointProof =
+        hostCheckpointRequested && m0M1EnabledForFold
+            ? hostCheckpointHeadChange(args.sessionId, () => {
+                  hydrateCachedM0Mural(args.db, args.sessionId, args.sessionMeta as M0M1State);
+                  return {
+                      m0Text: args.sessionMeta.cachedM0Bytes?.toString("utf8"),
+                      m1Text: args.sessionMeta.cachedM1Bytes?.toString("utf8"),
+                      muralDataUrl: (args.sessionMeta as M0M1State).cachedM0MuralDataUrl ?? null,
+                  };
+              })
+            : undefined;
+    const hostCheckpointRide = hostCheckpointProof?.changed === true;
+    if (hostCheckpointRequested) {
+        sessionLog(
+            args.sessionId,
+            `host checkpoint head: changed=${hostCheckpointRide} proof=${hostCheckpointProof?.source ?? "none"}`,
+        );
+    }
+    // A held pass replays the persisted head, and the hook already replaced
+    // it: the hold keeps nothing unchanged. As on a first render, the new head
+    // goes out, so the open turn's signed thinking leaves the wire with it.
+    if (hostCheckpointRide && activeThinkingPrefixHold) {
+        sessionLog(
+            args.sessionId,
+            "host checkpoint head changed under a signed-thinking hold: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
+    // The request's tools changed (the caller logged what changed and lifted any
+    // hold). Tools come first in the request, so this pass already loses the
+    // whole provider cache: strip every signed block, compaction-off included,
+    // and let the queued work ride the rewrite. Only the m[0] fold decision
+    // below is unaffected: a name or description change still folds through
+    // its own trigger, and a schema-only change never does.
+    if (args.requestToolsChange && args.thinkingBindingRecoveryEnabledForModel === true) {
+        releaseThinkingForRewrite(false, true);
+    }
+    // A switch onto a prefix-bound model loses the provider cache anyway, and
+    // the signed thinking it would keep was produced on another model or behind
+    // a head that changed while on it (the passes on the other model settled
+    // that change). Remove it on the switch pass, saved first, as any other
+    // declared rebuild does.
+    const modelSwitchRelease =
+        args.modelChangedOntoPrefixBound === true &&
+        args.thinkingBindingRecoveryEnabledForModel === true &&
+        !rewritingSignedPrefix &&
+        !compactionOff &&
+        args.messages.some(
+            (message) =>
+                message.info.role === "assistant" &&
+                message.parts.some(
+                    (part) =>
+                        (part as { type?: string }).type === "reasoning" ||
+                        (part as { type?: string }).type === "redacted_thinking",
+                ),
+        );
+    if (modelSwitchRelease) {
+        sessionLog(
+            args.sessionId,
+            "model switched onto a prefix-bound model: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
+    // A /ctx-flush that saved a drop changed bytes in front of the held
+    // thinking when the command ran: every pass renders stored drops, held or
+    // not. As with a host checkpoint head, the hold keeps nothing unchanged any
+    // more, so this pass is the flush's declared rebuild: signed thinking leaves
+    // the wire (the removal saved first) and the flush rides it.
+    const liveFlushedChange = hasLiveFlushedChange(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+    );
+    const flushedChangeRelease = liveFlushedChange && activeThinkingPrefixHold && !compactionOff;
+    if (flushedChangeRelease) {
+        sessionLog(
+            args.sessionId,
+            "flushed drops under a signed-thinking hold: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
+    // A change to bytes already sent was saved, no served main request has
+    // carried it, and nothing in this process holds it back: a /ctx-flush
+    // before a restart, or a rebuilding pass that saved its change and was then
+    // refused. This pass would replay that change as old state, so its bytes
+    // differ from the last served request whatever it decides: it is a rebuild.
+    // Kept signed thinking leaves the wire (saved before anything else this
+    // pass saves), the hold keeps nothing unchanged any more, and queued work
+    // rides the rewrite. Two existing mechanisms already hold such a change
+    // back until a pass that may rebuild, and they keep doing so: a live
+    // /ctx-flush whose drops no pass carried yet (this pass carries them, see
+    // above; a flush that dropped nothing holds nothing back), and the frozen
+    // last-good replay of a refused fold (it serves the head the provider
+    // already has until a rewriting pass releases it).
+    const unservedRewriteAtStart = replayAtStart?.unservedRewrite;
+    const unservedRewrite =
+        unservedRewriteAtStart?.owed === true &&
+        !liveFlushedChange &&
+        args.frozenRecoveryRequest === undefined &&
+        // Only the model this request goes to matters: when its signed
+        // thinking is not bound to the bytes in front of it, keeping it behind
+        // the change is no risk, and the pass replays the last served bytes as
+        // it always has.
+        args.thinkingBindingRecoveryEnabledForModel === true;
+    if (unservedRewrite) {
+        sessionLog(
+            args.sessionId,
+            `saved change not yet served: rebuilding (rewriteEpoch=${unservedRewriteAtStart?.rewriteEpoch} servedEpoch=${unservedRewriteAtStart?.servedEpoch})`,
+        );
+        if (args.thinkingBindingRecoveryEnabledForModel === true) releaseThinkingForRewrite();
+    }
+    // The saved-change counter this pass carries when it is served: the value
+    // read at entry, or the one this pass raised itself.
+    let passRewriteEpoch = unservedRewriteAtStart?.rewriteEpoch ?? 0;
+    // Nothing to raise when the debt is already recorded, or when the document
+    // cannot be read (it is then neither consulted nor written).
+    let passRewriteRaised =
+        unservedRewriteAtStart === undefined ||
+        !unservedRewriteAtStart.readable ||
+        unservedRewriteAtStart.owed;
+    // This pass wrote a changed history head, and the head write raised the
+    // counter (raiseForHeadWrite): the pass serves that head, so it records it.
+    let passHeadRaised = false;
+    // A head written before this pass (OpenCode 2's compaction hook) raised in
+    // its own transaction; the counters read at entry already carry it.
+    takeHeadWriteRaise(args.sessionId);
+    // Every raise this pass makes compares the stored value with what the pass
+    // knows, so a raise by another writer meanwhile is noticed.
+    if (unservedRewriteAtStart?.readable === true)
+        beginPassRewriteEpoch(args.sessionId, unservedRewriteAtStart.rewriteEpoch);
+    // Once per pass, at the decision that the pass may change bytes an earlier
+    // request served, and before any lane can save: one raise in its own
+    // write, never taken back. A pass refused afterwards leaves the debt, so
+    // the next pass rebuilds instead of replaying a saved change in front of
+    // kept thinking. One that saved nothing costs the next pass one needless
+    // removal of kept thinking, never a wrong request.
+    const raiseForPermission = (): void => {
+        if (compactionOff || passRewriteRaised) return;
+        passRewriteRaised = true;
+        // A counter that cannot be read or is at its largest value returns null
+        // and the pass goes on as before this record existed. A raise that lost
+        // every compare-and-swap, or met a busy store, throws and ends the pass:
+        // nothing after it runs or saves.
+        let raised: number | null = null;
+        try {
+            raised = raiseRewriteEpoch(args.db, args.sessionId, true);
+        } catch (error) {
+            // Only a model whose signed thinking is bound to the bytes in front
+            // of it acts on the record (the owed rule's own test), so only there
+            // is a raise that cannot be written a reason to end the pass.
+            // Elsewhere the request goes out as it did before the record existed.
+            if (args.thinkingBindingRecoveryEnabledForModel === true) throw error;
+            sessionLog(
+                args.sessionId,
+                `saved-change counter: raise not written on a model that is not prefix-bound; going on (${error instanceof Error ? error.message : String(error)})`,
+            );
+        }
+        if (raised !== null) passRewriteEpoch = raised;
+    };
     const foldDueDecision =
         m0M1EnabledForFold && args.m0M1 && !freezeM0M1
             ? mustMaterialize({
@@ -2087,16 +2816,22 @@ export async function runPostTransformPhase(
             !shouldCaptureCachedPrefix &&
             hasCompleteCachedM0M1(args.db, args.sessionId));
     const firstRenderBust = m0M1EnabledForFold && !completeCachedPrefixAvailable;
+    const servedBeforeFirstRender = firstRenderBust ? args.readLastServedMessages?.() : null;
     let foldExecutedThisPass = false;
     // The one bust permission an executed fold grants: true only when the fold
     // also loses the provider's cached prefix (see foldBustsServedPrefix). Every
     // lane that rides a fold consults it: legacy skeleton conversion, pending-op
     // drains, heuristics, synthetic todo and sentinel first-application.
     let foldBustsServedPrefixThisPass = false;
+    let foldChangesHeadThisPass = false;
+    let recoveryExternalFoldCause: string | null = null;
     let publishedM1RefreshedThisPass = false;
     let prefixPreflightFailed = false;
     const softRefreshOpportunity =
-        !freezeM0M1 && (args.schedulerDecision === "execute" || deferredMaterialize);
+        !freezeM0M1 &&
+        (args.schedulerDecision === "execute" ||
+            deferredMaterialize ||
+            servedShapeRepair.needsRebuild);
     let m0RematerializedThisPass = false;
     const m0CoverageBeforeFold =
         args.sessionMeta.cachedM0Bytes === null ? -1 : args.sessionMeta.cachedM0MaxCompartmentSeq;
@@ -2122,8 +2857,75 @@ export async function runPostTransformPhase(
         m1Bytes: args.sessionMeta.cachedM1Bytes ?? null,
         muralDataUrl: (args.sessionMeta as M0M1State).cachedM0MuralDataUrl ?? null,
     };
-    if ((foldDueDecision.value || softRefreshOpportunity) && m0M1EnabledForFold && args.m0M1) {
+    // How a head rendered on this pass compares with the head the session last
+    // served: whether it loses the provider's cached prefix (`bustsPrefix`), and
+    // whether it changes the served bytes signed thinking is bound to
+    // (`changesHead`).
+    const compareRenderedHead = (rendered: {
+        m0Bytes: Buffer;
+        m1Bytes: Buffer;
+        muralDataUrl: string | null;
+    }) => {
+        const servedMatches = () =>
+            servedPrefixMatches({
+                messages: servedBeforeFirstRender,
+                m0Text: rendered.m0Bytes.toString(),
+                m1Text: rendered.m1Bytes.toString(),
+                muralDataUrl: rendered.muralDataUrl,
+            });
+        return {
+            bustsPrefix: activeThinkingPrefixHold
+                ? !servedMatches()
+                : foldBustsServedPrefix(foldDueDecision.reason, servedPrefixBeforeFold, rendered),
+            changesHead: firstRenderBust
+                ? !servedMatches()
+                : foldChangesServedPrefix(servedPrefixBeforeFold, rendered),
+        };
+    };
+    // Compaction-off never refuses a pass, so a head it renders in front of
+    // kept signed thinking saves the strip of that thinking inside the render's
+    // own transaction: a failed strip write then rolls the head back with it,
+    // and a later pass renders and strips together. Saved after the commit, a
+    // failed write would leave the new head saved and nothing would strip again,
+    // since compaction-off strips only on the pass whose render changed the head.
+    // A first render under a hold strips the held turn's thinking; any other
+    // render strips when it changes the head.
+    const compactionOffRenderStrip = (
+        db: ContextDatabase,
+        head: { bustsPrefix: boolean; changesHead: boolean },
+    ): ReturnType<typeof freezeReasoningOnBustingPass> | undefined => {
+        const due =
+            compactionOff &&
+            (activeThinkingPrefixHold
+                ? firstRenderBust && head.bustsPrefix
+                : args.thinkingBindingRecoveryEnabledForModel === true && head.changesHead);
+        if (!due) return undefined;
+        const strip = freezeReasoningOnBustingPass({
+            db,
+            sessionId: args.sessionId,
+            messages: args.messages,
+            alreadyFrozen: bindingThinking,
+            compactionOff: true,
+        });
+        if (strip.persistenceFailed)
+            throw new Error("Cannot persist signed thinking omission with the compaction-off fold");
+        return strip;
+    };
+    if (
+        (foldDueDecision.value ||
+            softRefreshOpportunity ||
+            (firstRenderBust && activeThinkingPrefixHold)) &&
+        m0M1EnabledForFold &&
+        args.m0M1
+    ) {
         let committedFoldBustsServedPrefix: boolean | undefined;
+        // Whether the committed fold serves m[0]/m[1]/mural bytes that differ
+        // from the head the session last served. Unlike the bust permission it
+        // ignores reasons that only lose the provider cache: signed thinking is
+        // bound to bytes, so only a byte change invalidates it.
+        let committedFoldChangesHead: boolean | undefined;
+        // The thinking strip a compaction-off fold saved in its own transaction.
+        let compactionOffFoldStrip: ReturnType<typeof freezeReasoningOnBustingPass> | undefined;
         try {
             const previousM1 = args.sessionMeta.cachedM1Bytes?.toString("utf8");
             // Omitting messages keeps prefix preparation off-wire. The final
@@ -2141,6 +2943,7 @@ export async function runPostTransformPhase(
                 historyBudgetPolicyIdentity: args.m0M1.historyBudgetPolicyIdentity,
                 temporalAwareness: args.m0M1.temporalAwareness,
                 isCacheBustingPass: true,
+                skipPressureRefold: wrapupPending,
                 contentionFallbackPrefix: cachedPrefixBeforePreflight,
                 allowFreshContentionFallback: forceMaterialization || emergencyDropEligible,
                 hardSignals: args.m0M1.hardSignals,
@@ -2153,11 +2956,9 @@ export async function runPostTransformPhase(
                         args.targets,
                     );
                     return (db, rendered) => {
-                        const bustsPrefix = foldBustsServedPrefix(
-                            foldDueDecision.reason,
-                            servedPrefixBeforeFold,
-                            rendered,
-                        );
+                        const head = compareRenderedHead(rendered);
+                        const bustsPrefix = head.bustsPrefix;
+                        committedFoldChangesHead = head.changesHead;
                         if (bustsPrefix) {
                             if (!conversions.isCurrent(db)) {
                                 throw new MaterializeContentionError({
@@ -2170,10 +2971,35 @@ export async function runPostTransformPhase(
                             }
                         }
                         committedFoldBustsServedPrefix = bustsPrefix;
+                        compactionOffFoldStrip = compactionOffRenderStrip(db, head);
                     };
                 },
             });
             preparedPrefix = foldResult;
+            if (activeThinkingPrefixHold && firstRenderBust && committedFoldBustsServedPrefix) {
+                // Compaction-off holds every open signed turn, but a first render
+                // has no cached head to replay: the new head goes out, so the
+                // turn's thinking must leave the wire with it.
+                releaseThinkingForRewrite(false, true, compactionOffFoldStrip);
+            } else if (
+                compactionOff &&
+                !activeThinkingPrefixHold &&
+                args.thinkingBindingRecoveryEnabledForModel === true &&
+                committedFoldChangesHead
+            ) {
+                // Compaction-off holds the head only while the open turn has
+                // signed thinking. A fold on any other pass (the first request of
+                // a new turn after a memory edit, for example) re-renders the
+                // head in front of the earlier turns' signed thinking, which a
+                // prefix-bound model invalidates as well. That fold is the
+                // rewrite, so the blocks leave the wire on the same pass and
+                // stay stripped on every later one.
+                sessionLog(
+                    args.sessionId,
+                    "compaction-off fold changed the head: stripping signed thinking",
+                );
+                releaseThinkingForRewrite(false, true, compactionOffFoldStrip);
+            }
             prefixPreflightFailed = foldResult.materializationContentionRetryExhausted === true;
             foldExecutedThisPass = foldExecutesThisPass(
                 foldDueDecision.value || softRefreshOpportunity,
@@ -2183,11 +3009,27 @@ export async function runPostTransformPhase(
             // execute without it, keep the permission executed folds always had.
             foldBustsServedPrefixThisPass =
                 foldExecutedThisPass && (committedFoldBustsServedPrefix ?? true);
+            foldChangesHeadThisPass = foldExecutedThisPass && committedFoldChangesHead === true;
             publishedM1RefreshedThisPass =
                 !foldResult.materializationContentionRetryExhausted &&
                 previousM1 !== args.sessionMeta.cachedM1Bytes?.toString("utf8");
             m0RematerializedThisPass = foldResult.m0RematerializedThisPass;
             m0MaterializeReason = foldResult.decision.reason;
+            // An unknown previous identity is not proof that this request
+            // changed before the conversation. Tool-definition adoption is
+            // already excluded by the materialization decision itself.
+            if (!prefixPreflightFailed && foldExecutedThisPass) {
+                const decision = foldResult.decision;
+                if (
+                    (decision.reason === "system_hash" &&
+                        decision.systemHashPrev &&
+                        decision.systemHashPrev !== "0") ||
+                    (decision.reason === "model_change" && decision.m0ModelKeyPrev) ||
+                    decision.reason === "tool_definitions"
+                ) {
+                    recoveryExternalFoldCause = decision.reason;
+                }
+            }
             // Only a committed fold persisted the conversions; render them now,
             // before the batch finalizes, so this pass serves what later passes
             // replay from the new drop modes.
@@ -2232,6 +3074,22 @@ export async function runPostTransformPhase(
             args.sessionId,
             `m[0] HARD fold decision: reason=${m0MaterializeReason ?? foldDueDecision.reason ?? (foldExecutedThisPass ? "drift" : "soft_refresh")} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
         );
+        const toolChange = m0ComparisonDecision?.toolDefinitionsChange;
+        if (foldExecutedThisPass && toolChange) {
+            sessionLog(
+                args.sessionId,
+                "m[0] request tool definitions changed:",
+                JSON.stringify(toolChange),
+            );
+        }
+    }
+    // A changed head written above raised the counter in its own transaction:
+    // that is this pass's raise (taken when the pass records what it served).
+    const headRaise = peekHeadWriteRaise(args.sessionId);
+    if (headRaise !== undefined) {
+        passHeadRaised = true;
+        passRewriteRaised = true;
+        passRewriteEpoch = Math.max(passRewriteEpoch, headRaise);
     }
     // Fold decision, cached-prefix capture and the m[1] soft refresh run above;
     // time precomputation and commit together so setup has no untimed stretch.
@@ -2242,6 +3100,19 @@ export async function runPostTransformPhase(
         `foldExecuted=${foldExecutedThisPass} m1Refreshed=${publishedM1RefreshedThisPass}`,
     );
     const tPassDecisions = performance.now();
+    // A fit proof releases a held turn here too. No usage-based release sits
+    // beside it: with compaction on a held pass never reaches 95% (the hold
+    // ends in force-band pressure, which a 95% reading always is; see
+    // escalation-bands.test.ts), and with compaction off the pass has no tool
+    // tags whose reclaim the held thinking could block.
+    if (activeThinkingPrefixHold && args.forceSignedRebuildForFit) {
+        releaseThinkingForRewrite(true);
+    }
+    if (activeThinkingPrefixHold) {
+        isExplicitFlush = false;
+        deferredMaterialize = false;
+        materializationRequested = false;
+    }
 
     const shouldReadPendingOps =
         !compactionOff &&
@@ -2256,61 +3127,277 @@ export async function runPostTransformPhase(
     const hasPendingUserOps = pendingOps.length > 0;
     // Preserve the requested application opportunity when thinking safety, not
     // cache policy, prevents this batch. The next real user releases the veto.
+    // Prefix-bound models request nothing: their queued drops ride the next
+    // bust of the turn, which strips the signed thinking that protected them,
+    // so a request here would originate a bust no other model takes.
     if (
         args.schedulerDecision === "execute" &&
+        args.thinkingBindingRecoveryEnabledForModel !== true &&
         pendingOps.some((op) => newTargets.get(op.tagId)?.thinkingDropProtected)
     )
-        args.pendingMaterializationSessions.add(args.sessionId);
+        requestPendingMaterialization(
+            args.pendingMaterializationSessions,
+            args.sessionId,
+            "thinking_hold",
+        );
     const formatPendingOpsDepth = (): string => {
         const depth = getPendingOpsCount(args.db, args.sessionId);
         return depth === null ? "not loaded (deferred pass)" : String(depth);
     };
     // All first applications share an independently priced cache-bust permission.
-    // A retry after an aborted idle fold is still provider-cold even though its
-    // persisted pair needs no second fold. Any newly queued work belongs on that
-    // retry, not on the warm tool step after the provider finally answers.
-    const idleExpiryRebuild = !freezeM0M1 && args.m0M1?.hardSignals?.cacheExpired === true;
+    // An expired provider cache is not one of them: when only the provider forgot
+    // the cache, the pass replays byte-identically like a warm one, so queued
+    // drops, cleanup and signed thinking all wait for a real ride.
     const rideSignals = {
+        servedShapeRepair: servedShapeRepair.needsRebuild,
+        executeReclaim: false,
         subagentExecute: !args.fullFeatureMode && args.schedulerDecision === "execute",
-        hardFold: foldBustsServedPrefixThisPass || firstRenderBust || idleExpiryRebuild,
-        force:
-            emergencyDropEligible &&
-            (args.contextUsage.percentage >= 95 ||
-                getEmergencyInputSample(args.db, args.sessionId) === 0),
-        explicitFlush: isExplicitFlush || (deferredMaterialize && !prefixPreflightFailed),
-        publishedHistory:
-            publishedM1RefreshedThisPass ||
-            (!m0M1EnabledForFold &&
-                (args.pendingCompartmentInjection?.compartmentCount ?? 0) > 0 &&
-                (args.historyRebuiltThisPass ||
-                    args.rebuiltHistoryFromInitialPrepare ||
-                    (args.canConsumeDeferredLate && args.deferredHistoryWasPendingAtPassStart))),
-    };
-    // A cache-bust opportunity is not permission to edit an unfinished signed
-    // turn. Retain pending drops until a real user message ends the tool loop.
-    const publishedWorkDrainAllowed = !compactionOff && hasReclaimRide(rideSignals);
-    const shouldApplyPendingOps = publishedWorkDrainAllowed;
-    const shouldRunHeuristics =
-        !compactionOff &&
-        hasReclaimRide(rideSignals) &&
-        (rideSignals.publishedHistory ||
-            materializationRequested ||
-            forceMaterialization ||
-            // The off-wire fold changed the served prefix, so the prefix already
-            // busted. Heuristics may ride it and bypass the once-per-turn guard
-            // without creating an independent prefix rewrite.
+        hardFold:
+            rewritingSignedPrefix ||
             foldBustsServedPrefixThisPass ||
             firstRenderBust ||
-            // the derived force band emergency floor for BOTH primary and subagent. For a primary
-            // this coincides with forceMaterialization (fullFeatureMode && the derived force band);
-            // for a subagent (no forceMaterialization) it's the only path that
-            // fires the tiered drop even when the ordinary scheduler defers.
-            emergencyDropEligible ||
-            (args.schedulerDecision === "execute" &&
-                (!alreadyRanThisTurn || !args.fullFeatureMode)));
+            hostCheckpointRide,
+        force:
+            measuredSizeRefusal ||
+            forceRide({
+                bands,
+                percentage: args.contextUsage.percentage,
+                fromEstimate: args.contextUsageFromEstimate === true,
+                emergencySample: () => getEmergencyInputSample(args.db, args.sessionId),
+            }),
+        explicitFlush:
+            isExplicitFlush &&
+            hasExplicitRefreshRequest(args.pendingMaterializationSessions, args.sessionId),
+        publishedHistory:
+            !prefixPreflightFailed &&
+            (publishedM1RefreshedThisPass ||
+                (!m0M1EnabledForFold &&
+                    (args.pendingCompartmentInjection?.compartmentCount ?? 0) > 0 &&
+                    legacyPublishedHeadChanged(args))),
+        unservedRewrite,
+    };
+    const protectedToolTags = protectedToolTagNumbers(args.tags, args.protectedTools);
+    // From the force band up, the force ride normally takes over from the
+    // execute pass's own rebuild. A reading that only a local count put there
+    // gets no force ride below 95%, so cutting the execute rebuild off at the
+    // force band would leave a session whose provider reports no usage with no
+    // rebuild at all until 95%: it stays available there. Its own bounds still
+    // apply: the 2% queued-work bound, the third held pass and the hold while
+    // a summary can come.
+    rideSignals.executeReclaim =
+        !compactionOff &&
+        originateExecuteReclaim({
+            db: args.db,
+            sessionId: args.sessionId,
+            primaryExecute:
+                args.fullFeatureMode &&
+                args.schedulerDecision === "execute" &&
+                (args.contextUsage.percentage < args.forceMaterializationPercentage ||
+                    forceRideWaitsOnLocalCount),
+            alreadyBusting: Object.values(rideSignals).some(Boolean) || args.historyRebuiltThisPass,
+            summaryCanCome:
+                compartmentRunning ||
+                args.sessionMeta.compartmentInProgress ||
+                ((prefixPreflightFailed || freezeM0M1 || activeThinkingPrefixHold) &&
+                    (args.deferredHistoryRefreshSessions.has(args.sessionId) ||
+                        args.deferredMaterializationSessions.has(args.sessionId) ||
+                        args.historyRefreshSessions?.has(args.sessionId) === true)) ||
+                readExecuteReclaimState(args.db, args.sessionId).floorOrdinal !== null,
+            reclaimableTokens: estimateExecuteReclaimTokens({
+                db: args.db,
+                sessionId: args.sessionId,
+                pendingOps,
+                tags: args.tags,
+                targets: newTargets,
+                protectedTagIds: new Set([...args.protectedTagIds, ...protectedToolTags]),
+            }),
+            usableWindow: args.usableWindow,
+        });
+    // Thinking holds defer every new prefix edit, whether or not the provider
+    // cache is still warm. First render and pressure relief can admit work,
+    // but the target guards still forbid changes before any retained
+    // signature. A genuine prefix rewrite first omits every signed block. The
+    // directory veto freezes injection only. The historian trigger
+    // (compartment-trigger.ts) asks reclaimRidePermitted the same question
+    // before it skips a historian run on the grounds that queued drops will
+    // land, so both agree on whether those drops can land on this pass.
+    const publishedWorkDrainAllowed =
+        (!compactionOff || servedShapeRepair.needsRebuild) &&
+        reclaimRidePermitted(rideSignals, {
+            signedThinkingHold: activeThinkingPrefixHold,
+            firstRender: firstRenderBust,
+            hostCheckpointHead: hostCheckpointRide,
+            unservedRewrite,
+            // A reading that only a local count put in the force band lifts the
+            // signed-thinking hold only at 95% or more, by the same rule as the
+            // force ride.
+            emergency: forceBandConfirmed,
+        });
+    const shouldApplyPendingOps = !compactionOff && publishedWorkDrainAllowed;
+    const shouldRunHeuristics = heuristicsRunOnPass({
+        compactionOff,
+        drainAllowed: publishedWorkDrainAllowed,
+        rides: rideSignals,
+        materializationRequested,
+        bands,
+        foldBustsServedPrefix: foldBustsServedPrefixThisPass,
+        firstRender: firstRenderBust,
+        schedulerDecision: args.schedulerDecision,
+        alreadyRanThisTurn,
+        fullFeatureMode: args.fullFeatureMode,
+    });
     // Every first-application lane and m[1] refresh uses this same permission.
     // It authorizes mutation; individual lanes may still find no eligible work.
     const isCacheBustingPass = publishedWorkDrainAllowed;
+    if (isCacheBustingPass) raiseForPermission();
+    // Another writer raised the counter after this pass read it (another
+    // process's /ctx-flush): the pass has permission, so it is that change's
+    // owed rebuild itself and removes the kept thinking now, before any lane.
+    const foreignRaiseRelease =
+        isCacheBustingPass &&
+        !rewritingSignedPrefix &&
+        args.thinkingBindingRecoveryEnabledForModel === true &&
+        passSawForeignRaise(args.sessionId);
+    if (foreignRaiseRelease) {
+        sessionLog(
+            args.sessionId,
+            "saved-change counter raised by another writer during this pass: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
+    if (servedShapeRepair.needsRebuild && !isCacheBustingPass)
+        throw new Error("Served-shape repair requires a rebuilding pass");
+    servedShapeRepair.apply(isCacheBustingPass);
+    // A frozen last-good replay keeps the history head it went out with until a
+    // pass that may rewrite the whole prefix releases it (see the end of this
+    // phase), and that pass serves the head saved now. A pass refused after it
+    // saved a new head leaves exactly that difference behind, unserved, so this
+    // pass has changed nothing in the head itself. Every signed block served
+    // since the replay is still bound to the replay's head, so a release that
+    // changes the head is a head change like a fold, and both strips below
+    // count it.
+    const releasedFrozenHeadChanged =
+        isCacheBustingPass &&
+        !activeThinkingPrefixHold &&
+        args.frozenRecoveryRequest !== undefined &&
+        frozenRecoveryHeadDiffers(args, m0M1EnabledForFold, args.frozenRecoveryRequest());
+    if (releasedFrozenHeadChanged)
+        sessionLog(
+            args.sessionId,
+            "frozen replay release: the history head differs from the replay's; counting it as a head change",
+        );
+    // A frozen replay lives only in memory, so after a restart the first pass
+    // can serve a head that a refused pass saved but never served, on a pass
+    // without rewrite permission. Every signed block served since was produced
+    // behind the head of the saved last-good request. When the head this pass
+    // serves differs from that one, the change is already on this request, so
+    // the pass strips every kept signed block, as any head change does, and
+    // transform.ts records the rewrite with its reason.
+    const restartHeadChanged =
+        !compactionOff &&
+        args.thinkingBindingRecoveryEnabledForModel === true &&
+        args.restartedLastServedRequest !== undefined &&
+        frozenRecoveryHeadDiffers(args, m0M1EnabledForFold, args.restartedLastServedRequest());
+    if (restartHeadChanged) {
+        sessionLog(
+            args.sessionId,
+            "restart: the history head differs from the saved last-good request's; stripping signed thinking",
+        );
+        releaseThinkingForRewrite();
+    }
+    // An unheld bust of a prefix-bound model whose turn still keeps signed
+    // thinking lands like a bust on any other model: latest-turn protection is
+    // lifted so queued drops and cleanup in the turn apply on it. A bust that
+    // changes anything before the kept thinking must then strip every signed
+    // block, because those blocks no longer match their prefix:
+    // - a pass whose head changed (fold, first render, m[1] refresh, a frozen
+    //   replay released with a different head) strips now, before any lane
+    //   edits, through the same persisted freeze a held pass's release uses;
+    // - any other bust (flush, pressure, subagent execute) strips
+    //   at the end of the pass through the proactive strip, only if one of its
+    //   edits lies before newer thinking, so a bust with nothing to apply keeps
+    //   the turn's thinking.
+    let unheldSignedTurnBust = false;
+    if (
+        isCacheBustingPass &&
+        !activeThinkingPrefixHold &&
+        activeThinkingTurn &&
+        args.thinkingBindingRecoveryEnabledForModel === true
+    ) {
+        if (
+            foldBustsServedPrefixThisPass ||
+            firstRenderBust ||
+            publishedM1RefreshedThisPass ||
+            hostCheckpointRide ||
+            releasedFrozenHeadChanged
+        )
+            releaseThinkingForRewrite();
+        else {
+            unheldSignedTurnBust = true;
+            retainedThinking.clear();
+            protectedThinkingMessages.clear();
+            newTargets = args.targets;
+        }
+    }
+    // Recovery tags and first-time sentinel omissions in served history may
+    // ride only a proven earlier request change: changed memory/docs (m[0]) or
+    // history (m[1]) bytes, or an executed system-prompt, model/provider or tool-
+    // definition fold. A later conversation repair cannot move its first edit
+    // backwards. Sessions rendering no history head instead normalize on
+    // scheduler execution, a pressure-driven rebuild or explicit flush; an
+    // otherwise deferred repair does not qualify. Their rewrite may then start
+    // at the oldest recovered reply.
+    const recoveryHasHistoryHead =
+        m0M1EnabledForFold || (args.pendingCompartmentInjection?.compartmentCount ?? 0) > 0;
+    const recoveryHeadChangedThisPass =
+        !prefixPreflightFailed &&
+        (foldChangesHeadThisPass ||
+            hostCheckpointRide ||
+            (!firstRenderBust && publishedM1RefreshedThisPass) ||
+            (!m0M1EnabledForFold && legacyPublishedHeadChanged(args)));
+    const recoveryHeadlessRebuild =
+        !recoveryHasHistoryHead &&
+        (args.schedulerDecision === "execute" ||
+            isExplicitFlush ||
+            forceMaterialization ||
+            emergencyDropEligible);
+    const recoveredShapeRewriteProof = recoveryHeadChangedThisPass
+        ? "head_bytes"
+        : (recoveryExternalFoldCause ?? (recoveryHeadlessRebuild ? "headless_rebuild" : null));
+    const canNormalizeRecoveredShape =
+        isCacheBustingPass && !activeThinkingPrefixHold && recoveredShapeRewriteProof !== null;
+    sessionLog(
+        args.sessionId,
+        `rewrite permission: allowed=${isCacheBustingPass} ${reclaimRideLabel(rideSignals)} served_shape_repair=${servedShapeRepair.needsRebuild} signed_prefix_release=${rewritingSignedPrefix} fold_prefix_loss=${foldBustsServedPrefixThisPass} first_render=${firstRenderBust} cache_expired=${args.m0M1?.hardSignals?.cacheExpired === true} thinking_hold=${activeThinkingPrefixHold} recovery_has_head=${recoveryHasHistoryHead} recovery_head_changed=${recoveryHeadChangedThisPass} recovery_headless_rebuild=${recoveryHeadlessRebuild} proven_external_fold=${recoveryExternalFoldCause ?? "none"} recovered_shape_proof=${recoveredShapeRewriteProof ?? "none"}`,
+    );
+    // The served check compares the request this pass returns with the one
+    // served before it; it needs this permission and its inputs to say whether
+    // a change it finds was allowed. A memory note only, read after the pass.
+    noteServedPassPermission(args.sessionId, {
+        permitted: isCacheBustingPass,
+        rides: reclaimRideLabel(rideSignals),
+        signedThinkingHold: activeThinkingPrefixHold,
+        firstRender: firstRenderBust,
+        hostCheckpointHead: hostCheckpointRide,
+        emergency: forceBandConfirmed,
+        schedulerDecision: args.schedulerDecision,
+    });
+    let recoveryTailNormalizedThisPass = false;
+    if (args.normalizeRecoveryTail && canNormalizeRecoveredShape) {
+        args.normalizeRecoveryTail();
+        recoveryTailNormalizedThisPass = true;
+        args.tags = getTagsBySession(args.db, args.sessionId);
+        newTargets = protectNewTagMutations(
+            args.messages,
+            args.targets,
+            retainedThinking,
+            args.thinkingBindingRecoveryEnabledForModel === true,
+        );
+    }
+    const reclaimDistance = isCacheBustingPass
+        ? toolReclaimDistanceEntries(args.messages, args.targets)
+        : [];
+    const canEditWholePrefix = isCacheBustingPass && !activeThinkingPrefixHold;
     const previousTemporalDecisions =
         args.temporalCandidates && !compactionOff
             ? new Map([
@@ -2324,7 +3411,7 @@ export async function runPostTransformPhase(
             : undefined;
     const temporalDecisions =
         args.temporalCandidates && !compactionOff
-            ? isCacheBustingPass
+            ? canEditWholePrefix
                 ? new Map([
                       ...(previousTemporalDecisions ?? []),
                       ...freezeTemporalDecisions(args.db, args.sessionId, args.temporalCandidates),
@@ -2463,6 +3550,25 @@ export async function runPostTransformPhase(
             );
         }
     }
+    const heuristicsLogChanged = diagnosticStateChanged(
+        args.sessionId,
+        "heuristics",
+        JSON.stringify([
+            args.currentTurnId,
+            shouldRunHeuristics,
+            shouldRunHeuristics ? null : args.schedulerDeferReason,
+        ]),
+    );
+    const pendingLogChanged = diagnosticStateChanged(
+        args.sessionId,
+        "pending-ops",
+        JSON.stringify([
+            args.currentTurnId,
+            shouldApplyPendingOps,
+            shouldApplyPendingOps ? null : args.schedulerDeferReason,
+            shouldApplyPendingOps ? null : (getPendingOpsCount(args.db, args.sessionId) ?? 0) > 0,
+        ]),
+    );
     if (shouldRunHeuristics) {
         const subagentRerun =
             !args.fullFeatureMode &&
@@ -2471,7 +3577,7 @@ export async function runPostTransformPhase(
             !isExplicitFlush &&
             !forceMaterialization;
         const reason = isExplicitFlush
-            ? "explicit_flush"
+            ? `pending_materialization origin=${pendingOrigin}`
             : deferredMaterialize
               ? "deferred_materialization"
               : forceMaterialization
@@ -2485,7 +3591,11 @@ export async function runPostTransformPhase(
             args.sessionId,
             `heuristics WILL RUN — reason=${reason}, context=${args.contextUsage.percentage.toFixed(1)}%, turn=${args.currentTurnId}`,
         );
-    } else if (args.schedulerDeferReason !== undefined && args.schedulerDeferReason !== null) {
+    } else if (
+        heuristicsLogChanged &&
+        args.schedulerDeferReason !== undefined &&
+        args.schedulerDeferReason !== null
+    ) {
         sessionLog(args.sessionId, `heuristics WILL NOT RUN — reason=${args.schedulerDeferReason}`);
     }
     // Only show "skipping" log for primary sessions — subagents bypass the
@@ -2503,6 +3613,7 @@ export async function runPostTransformPhase(
     }
     if (
         !shouldApplyPendingOps &&
+        pendingLogChanged &&
         args.schedulerDeferReason !== undefined &&
         args.schedulerDeferReason !== null
     ) {
@@ -2520,7 +3631,6 @@ export async function runPostTransformPhase(
     let explicitMaterializedSuccessfully = false;
     let deferredMaterializedSuccessfully = false;
     let pendingOpsDidMutate = false;
-    const protectedToolTags = protectedToolTagNumbers(args.tags, args.protectedTools);
     // First application is an edit; restoring the same frozen choice from raw
     // history is replay. Telemetry and signed-thinking invalidation consume the
     // same edit record so a strip cannot silently escape either accounting lane.
@@ -2530,6 +3640,7 @@ export async function runPostTransformPhase(
         firstApplicationEdits.beforeNewerThinking ||= beforeNewerThinking;
     };
     if (temporalFirstApplication) recordFirstApplicationWireEdit(true);
+    if (servedShapeRepair.needsRebuild) recordFirstApplicationWireEdit(true);
     const firstApplicationLocations = new Map<MessageLike, number>();
     const recordFirstApplicationAt = (message: MessageLike, partIndex: number): void => {
         recordFirstApplicationWireEdit(false);
@@ -2538,6 +3649,56 @@ export async function runPostTransformPhase(
             Math.min(firstApplicationLocations.get(message) ?? Infinity, partIndex),
         );
     };
+    // OpenCode 2 instruction rows are served even once the history summary
+    // covers them; the delivery trim below already keeps every one still in
+    // the array. The switch that extends this to the earlier trims is turned
+    // on by the first pass that may rewrite the whole prefix
+    // (canEditWholePrefix), so a session served before it never changes bytes
+    // on any other pass. Every pass after that serves the same rows, whichever
+    // pass moved the history boundary. Decided before the host-row reclaim,
+    // which applies instruction supersession to the covered rows this pass
+    // serves as well; the switch itself is persisted once the pass's
+    // signed-thinking omissions are durable (next to the reclaim's commit).
+    const coveredHostInstructions = args.coveredHostInstructions ?? [];
+    let coveredRetentionOn = false;
+    let retainCoveredInstructions = false;
+    if (
+        m0M1EnabledForFold &&
+        args.m0M1 &&
+        !compactionOff &&
+        args.opencode2 &&
+        (coveredHostInstructions.length > 0 || canEditWholePrefix) &&
+        hostInstructionRetentionEnabled()
+    ) {
+        try {
+            coveredRetentionOn = isHostInstructionRetentionOn(args.db, args.sessionId);
+        } catch (error) {
+            failPass("host-instruction-retention-read-failure", error);
+        }
+        retainCoveredInstructions = coveredRetentionOn || canEditWholePrefix;
+    }
+    // Instruction rows retire only where the whole prefix may be rewritten. A
+    // pass held for recent signed thinking may still rebuild once context
+    // usage reaches the force band (the forced-rebuild range just below the
+    // hold cap), but every byte in front of the held block must stay as it
+    // was, so such a pass only replays decisions already persisted.
+    const hostRowReclaim = args.reclaimHostRows?.(
+        args.sessionId,
+        args.messages,
+        !compactionOff && canEditWholePrefix,
+        retainCoveredInstructions ? coveredHostInstructions : [],
+    );
+    for (const message of hostRowReclaim?.edits ?? []) {
+        const index = args.messages.indexOf(message);
+        recordFirstApplicationWireEdit(
+            index < 0 ||
+                servesThinkingBlock(
+                    args.messages.slice(index + 1),
+                    args.resolvedProviderID,
+                    args.resolvedModelID,
+                ),
+        );
+    }
     let heuristicOrReasoningDidMutate = false;
     // Like heuristicOrReasoningDidMutate, but leaving out the oldest-prefix
     // reasoning removal, which on a prefix-bound model leaves every newer
@@ -2567,6 +3728,50 @@ export async function runPostTransformPhase(
         }
     }
     let autoReclaimDidMutateThisPass = false;
+    // The emergency planner below reads the provider's measure of the previous
+    // request, while queued drops landing first take content (and the
+    // reasoning beside it) out of the request this pass serves. Measure what
+    // those drops can remove before anything lands, so the planner can take
+    // exactly that mass off the reading instead of treating it as a fixed part
+    // of the request. Only the queued drops' own tags can leave in the drain,
+    // so only they are measured, and only on a pass where the planner can run
+    // and the drain has work. A pass whose emergency episode is latched has
+    // nothing to measure unless the drain applies something, and then the
+    // drain itself rearms the episode, so the latch is no reason to skip.
+    const emergencyPlannerMayRun =
+        shouldRunHeuristics &&
+        forceBandConfirmed &&
+        args.emergencyCeilingTokens !== undefined &&
+        args.emergencyCeilingTokens > 0;
+    // Tags the previous reading never measured (the newest step's output and
+    // text): they must not lower the planner's fixed floor.
+    const tagsNewerThanReading = emergencyPlannerMayRun
+        ? tagsSinceReading(args.messages, newTargets)
+        : undefined;
+    let servedBeforeRemovals: EmergencyServedSnapshot | undefined;
+    if (emergencyPlannerMayRun && shouldApplyPendingOps && pendingOps.length > 0) {
+        const queued = new Set(pendingOps.map((op) => op.tagId));
+        const owners = new Set<MessageLike>();
+        for (const tagNumber of queued) {
+            const target = newTargets.get(tagNumber);
+            if (!target?.dropReasoningParts?.length) continue;
+            for (const { message } of target.mutationParts ?? []) owners.add(message);
+            if (target.message) owners.add(target.message);
+        }
+        servedBeforeRemovals = snapshotEmergencyServedMass(
+            args.tags.filter(
+                (tag) => queued.has(tag.tagNumber) && !tagsNewerThanReading?.has(tag.tagNumber),
+            ),
+            newTargets,
+            sessionDecisionCalibration(args.db, args.sessionId),
+            messagesAfterReplayedThinkingStrips(
+                args,
+                owners,
+                compactionOff,
+                compactionOffFrozenThinking,
+            ),
+        );
+    }
     // Pending-op read, temporal decisions, the background permission observer
     // start and the reasoning-removal read.
     logTransformTiming(
@@ -2578,7 +3783,7 @@ export async function runPostTransformPhase(
     try {
         if (shouldApplyPendingOps) {
             const applyReason = isExplicitFlush
-                ? "explicit_flush"
+                ? `pending_materialization origin=${pendingOrigin}`
                 : deferredMaterialize
                   ? "deferred_materialization"
                   : foldBustsServedPrefixThisPass && args.schedulerDecision !== "execute"
@@ -2608,6 +3813,8 @@ export async function runPostTransformPhase(
                 [],
                 new Set(),
                 (reduction) => droppedTokenReductions.push(reduction),
+                undefined,
+                args.onPendingDropEligibility,
             );
             if (pendingOpsDidMutate) {
                 droppedCount += pendingOps.length;
@@ -2645,6 +3852,8 @@ export async function runPostTransformPhase(
             const emergencyRewriteAlreadyPriced =
                 pendingOpsDidMutate ||
                 foldBustsServedPrefixThisPass ||
+                firstRenderBust ||
+                hostCheckpointRide ||
                 args.historyRebuiltThisPass ||
                 args.compartmentInjectionRebuiltFromDb ||
                 args.rebuiltHistoryFromInitialPrepare;
@@ -2652,7 +3861,7 @@ export async function runPostTransformPhase(
             // emergency batch so all candidates accumulated during sustained
             // force pressure can ride it instead of waiting for another episode.
             if (
-                emergencyDropEligible &&
+                forceBandConfirmed &&
                 emergencyRewriteAlreadyPriced &&
                 getEmergencyInputSample(args.db, args.sessionId) > 0
             ) {
@@ -2661,13 +3870,15 @@ export async function runPostTransformPhase(
             // Force-originated tool and text rewrites share the durable episode.
             // A small pressure dip or a process restart cannot rearm just the text lane.
             // Independent work and the absolute emergency arm still admit all lanes.
-            let routineCleanupApplied =
-                (emergencyDropEligible
-                    ? args.contextUsage.percentage >= 95 ||
-                      getEmergencyInputSample(args.db, args.sessionId) === 0
-                    : !args.fullFeatureMode || !routinePressureAlreadyApplied) ||
-                materializationRequested ||
-                emergencyRewriteAlreadyPriced;
+            let routineCleanupApplied = routineCleanupRunsOnPass({
+                bands,
+                percentage: args.contextUsage.percentage,
+                emergencySample: () => getEmergencyInputSample(args.db, args.sessionId),
+                fullFeatureMode: args.fullFeatureMode,
+                routinePressureAlreadyApplied: routinePressureApplied,
+                materializationRequested,
+                rewriteAlreadyPriced: emergencyRewriteAlreadyPriced,
+            });
             // Pending ops run just before heuristics and can drop active tags.
             // Emergency floor math must see that post-op active set; otherwise
             // already-reclaimed tags stay in floorTags and the planner over-evicts.
@@ -2685,8 +3896,10 @@ export async function runPostTransformPhase(
                     // ceiling (cold start) or below-threshold usage → no
                     // emergency arg → routine pass does dedup/injection-strip
                     // only (Phase 2 removed need-blind routine tool drops).
+                    // A reading that only a local count put in the band runs
+                    // it only at 95% or more (see `forceBandConfirmed`).
                     emergency:
-                        emergencyDropEligible &&
+                        forceBandConfirmed &&
                         args.emergencyCeilingTokens !== undefined &&
                         args.emergencyCeilingTokens > 0
                             ? {
@@ -2694,6 +3907,11 @@ export async function runPostTransformPhase(
                                   ceilingTokens: args.emergencyCeilingTokens,
                                   usagePercentage: args.contextUsage.percentage,
                                   passAlreadyPriced: emergencyRewriteAlreadyPriced,
+                                  servedBeforePass: servedBeforeRemovals,
+                                  sinceReading: tagsNewerThanReading,
+                                  ...(args.refusedInputTokens === undefined
+                                      ? {}
+                                      : { refusedInputTokens: args.refusedInputTokens }),
                               }
                             : undefined,
                     routine: routineCleanupApplied,
@@ -2736,7 +3954,7 @@ export async function runPostTransformPhase(
                 routineCleanupApplied = true;
             }
             if (routineCleanupApplied && args.fullFeatureMode && executePressureEligible) {
-                routinePressureAppliedBySession.set(args.sessionId, true);
+                markRoutinePressureApplied(args.sessionId);
             }
             logTransformTiming(
                 args.sessionId,
@@ -2771,10 +3989,9 @@ export async function runPostTransformPhase(
             // providers keep their reasoning intact. Inline-thinking stripping
             // below stays provider-independent (it removes literal <thinking> tags
             // from text, never touches typed reasoning parts).
-            // Prefix-bound models never take this watermark lane: it skips an
-            // ineligible message instead of stopping there, so it could remove
-            // a block from the middle and invalidate every newer one. They take
-            // the oldest-prefix removal below instead.
+            // Prefix-bound models never partially remove reasoning: removing
+            // an older block invalidates kept newer signatures. A true prefix
+            // rewrite takes the all-thinking binding strip instead.
             const ageLaneAllowed = !prefixBoundModel;
             const bindingStrippedIds = new Set<string>();
             if (routineCleanupApplied && prefixBoundModel) {
@@ -2792,7 +4009,7 @@ export async function runPostTransformPhase(
                 sessionDecisionCalibration(args.db, args.sessionId).proseRatio,
             );
             const budgetCutoff =
-                routineCleanupApplied && reasoningEstimates
+                routineCleanupApplied && !activeThinkingPrefixHold && reasoningEstimates
                     ? Math.min(
                           safeReasoningCutoff,
                           opencodeReasoningBudgetCutoff({
@@ -2833,7 +4050,12 @@ export async function runPostTransformPhase(
             // models it stays off too (Pi caps both lanes with one cutoff).
             const strippedInline =
                 routineCleanupApplied && ageLaneAllowed
-                    ? stripInlineThinking(args.messages, args.messageTagNumbers, budgetCutoff)
+                    ? stripInlineThinking(
+                          args.messages,
+                          args.messageTagNumbers,
+                          budgetCutoff,
+                          !canUseEmptySentinels,
+                      )
                     : 0;
             // Fresh caveman compression above rebuilds text from its original source,
             // which brings back inline thinking that the replay at the start of this
@@ -2848,14 +4070,24 @@ export async function runPostTransformPhase(
                     args.messages,
                     args.messageTagNumbers,
                     persistedInlineWatermark,
+                    !canUseEmptySentinels,
                 );
             }
+            // Inline stripping records its source slot before emptying it. Persist
+            // new served-shape decisions only on a cache-busting pass; deferred
+            // passes replay those decisions without discovering new replacements.
+            servedShapeRepair.apply(isCacheBustingPass);
             // Every other provider removes whole reasoning parts instead. New ids
             // are chosen only here, on the same rebuilding pass as the lane above,
             // and persisted before final representation applies them; a failed
             // write applies nothing new and replays only the earlier set.
             let removedReasoningMessages = 0;
-            if (routineCleanupApplied && reasoningRemovalSelectable && reasoningRemovalReadable) {
+            if (
+                routineCleanupApplied &&
+                !prefixBoundModel &&
+                reasoningRemovalSelectable &&
+                reasoningRemovalReadable
+            ) {
                 // The binding-mismatch set holds assistants whose reasoning an
                 // earlier strip already took off the wire; the prefix walk
                 // passes over them instead of stopping there.
@@ -2938,9 +4170,8 @@ export async function runPostTransformPhase(
             droppedCount += clearedReasoning + strippedInline + removedReasoningMessages;
             // ── Drain pendingMaterializationSessions ──
             // Heuristics + materialization successfully ran on this pass.
-            // We've fulfilled every reason the set was added (user
-            // /ctx-flush, variant change, system-prompt hash change,
-            // historian publish), so clear the persistent signal. If
+            // Clear the reasons fulfilled by cleanup. A wrapup still needs
+            // to serve the new summary. If
             // compartmentRunning had blocked us above, this drain is
             // intentionally NOT reached — the flag survives so the next
             // safe pass picks up the work.
@@ -2951,7 +4182,7 @@ export async function runPostTransformPhase(
                 !freezeM0M1 &&
                 !pendingOps.some((op) => newTargets.get(op.tagId)?.thinkingDropProtected)
             ) {
-                args.pendingMaterializationSessions.delete(args.sessionId);
+                clearReclaimedMaterialization(args.pendingMaterializationSessions, args.sessionId);
             }
             if (args.currentTurnId) {
                 args.lastHeuristicsTurnId.set(args.sessionId, args.currentTurnId);
@@ -2959,11 +4190,13 @@ export async function runPostTransformPhase(
         }
         // A prepared request has not refreshed the provider cache. In particular,
         // an aborted request may never report usage. Keep the response clock until
-        // the provider answers; cachedM0MaterializedAt already consumes the idle
-        // fold, so an expired retry can replay it without folding a second time.
+        // the provider answers. An expired retry then replays the same bytes: an
+        // expired provider cache grants no fold of its own.
 
         // Consume only after the shared tool/text batch actually changed bytes.
-        if (emergencyDropEligible && (pendingOpsDidMutate || heuristicOrReasoningDidMutate)) {
+        // A local count below 95% ran no emergency batch (see
+        // `forceBandConfirmed`), so it leaves the episode unconsumed.
+        if (forceBandConfirmed && (pendingOpsDidMutate || heuristicOrReasoningDidMutate)) {
             setEmergencyDropSample(args.db, args.sessionId, args.contextUsage.inputTokens);
         }
         const toolReclaimApplicationOpportunity = isCacheBustingPass;
@@ -3006,6 +4239,7 @@ export async function runPostTransformPhase(
                     }
                 }
                 const editReclaim = buildEditSupersessionReclaim({
+                    watermark: args.sessionMeta.toolReclaimWatermark ?? 0,
                     db: args.db,
                     sessionId: args.sessionId,
                     targets: newTargets,
@@ -3037,7 +4271,7 @@ export async function runPostTransformPhase(
                 autoReclaimDidMutate = applyPendingOperations(
                     args.sessionId,
                     args.db,
-                    args.targets,
+                    newTargets,
                     args.protectedTagIds,
                     undefined,
                     [],
@@ -3057,14 +4291,43 @@ export async function runPostTransformPhase(
                 }
             }
         }
+        if (!args.fullFeatureMode && canEditWholePrefix && !compactionOff) {
+            const thinkingStrippedIds = new Set([...bindingThinking, ...removedReasoningIds]);
+            for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
+                if (id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX))
+                    thinkingStrippedIds.add(
+                        id.slice(THINKING_BINDING_RECOVERY_FROZEN_PREFIX.length),
+                    );
+            }
+            const conversions = prepareAgedToolSkeletonConversions(
+                args.db,
+                args.sessionId,
+                newTargets,
+                { thinkingStrippedIds },
+            );
+            args.db
+                .transaction(() => {
+                    if (!conversions.isCurrent(args.db))
+                        throw new Error("Subagent skeleton candidates changed before commit");
+                    conversions.persist(args.db);
+                })
+                .immediate();
+            convertedToolSkeletonsDidMutate =
+                renderConvertedToolSkeletons(newTargets, conversions.converted) ||
+                convertedToolSkeletonsDidMutate;
+        }
         const tBatchFinalize = performance.now();
         args.batch?.finalize();
-        // Advance whenever reclaim could have applied, even if no tags were
-        // selected. Plain execute-band residency does not advance the watermark;
-        // otherwise each newly eligible tag could drop separately instead of
-        // waiting for the next independently priced batch.
+        // Only outputs with three newer user turns or a quarter-window of newer
+        // content move the bookmark. Drops and edit compression above used the
+        // previous bookmark, so newly distant outputs survive this rebuild.
         if (toolReclaimApplicationOpportunity) {
-            const maxTagNumber = advanceToolReclaimWatermarkToCurrentMax(args.db, args.sessionId);
+            const maxTagNumber = advanceToolReclaimWatermarkByDistance(
+                args.db,
+                args.sessionId,
+                reclaimDistance,
+                args.usableWindow,
+            );
             args.sessionMeta.toolReclaimWatermark = Math.max(
                 args.sessionMeta.toolReclaimWatermark ?? 0,
                 maxTagNumber,
@@ -3135,7 +4398,7 @@ export async function runPostTransformPhase(
             const t8 = performance.now();
             const frozenStaleReduceIds = replaySnapshot.staleReduceStrippedIds;
             const staleReduceResult = dropStaleReduceCalls(args.messages, frozenStaleReduceIds, {
-                detect: isCacheBustingPass,
+                detect: canEditWholePrefix,
                 protectedCount: args.protectedCount,
                 protectedCallIds: new Set(
                     args.tags
@@ -3158,25 +4421,47 @@ export async function runPostTransformPhase(
         }
     }
 
-    // Processed-image strip — same REPLAY/DETECT freeze as stale ctx_reduce.
-    // The empty image sentinel is filtered off the Anthropic wire, so the first
-    // strip of a message removes its image blocks (a real byte change). Keying
-    // that first strip on the live watermark let a DEFER pass cross an older
-    // image message and remove its images mid-prefix, busting the cache.
-    // Freeze the id set on cache-busting passes; replay it every pass.
-    if (canUseEmptySentinels && !compactionOff && replaySnapshot) {
+    // Persist image ids and replacement text only when the cached prefix may
+    // change. Later cache-preserving passes restore only those saved decisions,
+    // including after a provider switch, instead of discovering new strips.
+    if (!compactionOff && replaySnapshot) {
         try {
             const tImg = performance.now();
+            // Applying queued reductions and emergency cleanup above can mark
+            // additional tags dropped after the input watermark was sampled.
+            // Refresh the maximum dropped tag only when the prefix may change;
+            // cache-preserving passes restore saved decisions without discovery.
+            const imageWatermark = canEditWholePrefix
+                ? Math.max(args.watermark, getMaxDroppedTagNumber(args.db, args.sessionId))
+                : args.watermark;
             const frozenImageIds = replaySnapshot.processedImageStrippedIds;
-            const imageResult = stripProcessedImages(args.messages, frozenImageIds, {
-                detect: isCacheBustingPass && args.watermark > 0,
-                watermark: args.watermark,
+            const frozenMarkers = replaySnapshot.processedImageMarkers;
+            const replacementText = canUseEmptySentinels ? "" : "[image stripped]";
+            stripProcessedImages(args.messages, frozenImageIds, {
+                detect: canEditWholePrefix && imageWatermark > 0,
+                watermark: imageWatermark,
                 messageTagNumbers: args.messageTagNumbers,
+                protectedCutoff: args.protectedCutoff,
+                contextPercentage: args.contextUsage.percentage,
+                replacementText,
+                frozenMarkers,
+                protectedMessageIds: new Set([
+                    ...args.tags
+                        .filter((tag) => protectedToolTags.has(tag.tagNumber))
+                        .map((tag) => tag.toolOwnerMessageId ?? tag.messageId),
+                ]),
+                persistNewIds: (ids, markers) => {
+                    if (!addProcessedImageStrippedIds(args.db, args.sessionId, ids, markers))
+                        return false;
+                    // Another plugin process sharing this session may have saved
+                    // a different marker before our compare-and-swap completed.
+                    const committed = getProcessedImageMarkers(args.db, args.sessionId);
+                    for (const id of ids)
+                        frozenMarkers.set(id, committed.get(id) ?? replacementText);
+                    return true;
+                },
                 onFirstApplication: recordFirstApplicationAt,
             });
-            if (isCacheBustingPass && imageResult.newlyStrippedIds.length > 0) {
-                addProcessedImageStrippedIds(args.db, args.sessionId, imageResult.newlyStrippedIds);
-            }
             logTransformTiming(args.sessionId, "stripProcessedImages", tImg);
         } catch (error) {
             failPass("image-strip-exception", error);
@@ -3186,6 +4471,14 @@ export async function runPostTransformPhase(
 
     // Same gate computed once at the top for the known-bust fold decision.
     const m0M1Enabled = m0M1EnabledForFold;
+    // The covered rows are older than everything left in the array. The pass
+    // that turns retention on puts them back in front of every signed block,
+    // which is a first application like any other edit there.
+    if (retainCoveredInstructions && coveredHostInstructions.length > 0) {
+        if (!coveredRetentionOn && coveredHostInstructions.some((m) => m.parts.length > 0))
+            recordFirstApplicationWireEdit(true);
+        args.messages.unshift(...coveredHostInstructions);
+    }
     if (m0M1Enabled && args.m0M1) {
         // Serve the persisted pair and its trim boundary as they are. Marking
         // the replay contention-exhausted keeps this pass from counting as
@@ -3194,6 +4487,9 @@ export async function runPostTransformPhase(
             preparedPrefix = prepareCachedM0M1Replay(args.db, args.sessionId);
         }
         const tInjectM0M1 = performance.now();
+        // The thinking strip a compaction-off render in this call saved in its
+        // own transaction.
+        let finalRenderStrip: ReturnType<typeof freezeReasoningOnBustingPass> | undefined;
         try {
             const messagesBeforeInjection = args.messages.slice();
             const result = injectM0M1({
@@ -3210,6 +4506,7 @@ export async function runPostTransformPhase(
                 historyBudgetPolicyIdentity: args.m0M1.historyBudgetPolicyIdentity,
                 temporalAwareness: args.m0M1.temporalAwareness,
                 isCacheBustingPass: isCacheBustingPass && !freezeM0M1,
+                skipPressureRefold: wrapupPending,
                 preparedPrefix,
                 prefixTrimSourceOrder: args.prefixTrimSourceOrder,
                 allowFreshContentionFallback: forceMaterialization || emergencyDropEligible,
@@ -3219,7 +4516,29 @@ export async function runPostTransformPhase(
                 // path: memory/docs/user-profile render, but historical
                 // compartment rows never reach <session-history>.
                 compactionOff,
+                // This call replays the saved pair when there is one. When it
+                // renders instead (no head is saved, for example after the
+                // preparation's render rolled back), compaction-off saves the
+                // thinking strip in the render's transaction, as the
+                // preparation does. The hook runs only when the call renders.
+                ...(compactionOff
+                    ? {
+                          onFoldPrepare: () => (db, rendered) => {
+                              finalRenderStrip = compactionOffRenderStrip(
+                                  db,
+                                  compareRenderedHead(rendered),
+                              );
+                          },
+                      }
+                    : {}),
             });
+            if (finalRenderStrip?.strip) {
+                sessionLog(
+                    args.sessionId,
+                    "compaction-off render changed the head: stripping signed thinking",
+                );
+                releaseThinkingForRewrite(false, true, finalRenderStrip);
+            }
             deliveredPrefix = result;
             if (result.prefixTrimStatus === "applied") {
                 // Preparation can summarize history without removing messages from
@@ -3268,6 +4587,17 @@ export async function runPostTransformPhase(
                 if (result.m0RematerializedThisPass) {
                     m0ComparisonDecision = result.decision;
                 }
+                stageServedHead(
+                    args.sessionId,
+                    {
+                        m0Text: args.sessionMeta.cachedM0Bytes?.toString("utf8"),
+                        m1Text: args.sessionMeta.cachedM1Bytes?.toString("utf8"),
+                        muralDataUrl: (args.sessionMeta as M0M1State).cachedM0MuralDataUrl ?? null,
+                    },
+                    args.sessionMeta.cachedM0Bytes == null
+                        ? -1
+                        : args.sessionMeta.cachedM0MaxCompartmentSeq,
+                );
                 sessionLog(
                     args.sessionId,
                     `transform: injected m[0]/m[1] (rematerialized=${result.m0RematerializedThisPass}, reason=${result.decision.reason ?? "cache_hit"})`,
@@ -3382,7 +4712,9 @@ export async function runPostTransformPhase(
         // and persist their IDs so future defer passes can replay.
         if (isCacheBustingPass) {
             const droppedResult = stripDroppedPlaceholderMessages(
-                args.messages,
+                args.messages.filter(
+                    (message) => !servedShapeRepair.messageIDs.has(message.info.id ?? ""),
+                ),
                 args.resolvedProviderID,
                 recordFirstApplicationAt,
             );
@@ -3455,20 +4787,6 @@ export async function runPostTransformPhase(
 
     const tNudgeBlock = performance.now();
 
-    // Sticky-injection replay (§2.4): every pass replays every persisted anchor
-    // so cached user-message bytes remain identical until that message leaves
-    // the visible window. Prune happens later, only on cache-busting passes.
-    if (args.fullFeatureMode && !compactionOff && replaySnapshot) {
-        for (const anchor of replaySnapshot.noteNudgeAnchors) {
-            appendReminderToUserMessageById(args.messages, anchor.messageId, anchor.text);
-        }
-        for (const decision of replaySnapshot.autoSearchHintDecisions) {
-            if (decision.decision === "hint") {
-                appendReminderToUserMessageById(args.messages, decision.messageId, decision.text);
-            }
-        }
-    }
-
     // Visibility check: scan the post-drop messages array for a non-stripped
     // ctx_note(action="read") tool call. This decides whether the suppression
     // path inside `peekNoteNudgeText` should fire — see the comment block
@@ -3479,26 +4797,80 @@ export async function runPostTransformPhase(
     const tMarker = performance.now();
     const explicitRebuildHappened =
         args.historyRefreshExplicitBeforePrepare && args.rebuiltHistoryFromInitialPrepare;
+    const wrapupServed =
+        wrapupPending &&
+        isCacheBustingPass &&
+        !freezeM0M1 &&
+        deliveredPrefix?.injected === true &&
+        !deliveredPrefix.materializationContentionRetryExhausted &&
+        !deliveredPrefix.wrapupPublicationUnconfirmed;
+    if (wrapupServed) {
+        clearPendingMaterializationOrigin(
+            args.pendingMaterializationSessions,
+            args.sessionId,
+            "user_wrapup",
+        );
+    }
     const materializationSatisfied =
         !deferredMaterializationWasPending ||
         explicitMaterializedSuccessfully ||
         deferredMaterializedSuccessfully;
+    // Wrapup authorizes one request rewrite. Serving the summary uses it even
+    // if the cut cannot be proven; retry the trim when another pass rebuilds.
+    const wrapupTrimProven =
+        wrapupServed &&
+        (deliveredPrefix?.prefixTrimStatus === "applied" ||
+            deliveredPrefix?.prefixTrimStatus === "boundary-precedes-window");
     const historyWasConsumedThisPass =
-        (!m0M1Enabled ||
+        wrapupTrimProven ||
+        ((!m0M1Enabled ||
             (deliveredPrefix?.injected === true &&
                 !deliveredPrefix.materializationContentionRetryExhausted)) &&
-        args.historyRebuiltThisPass &&
-        (args.canConsumeDeferredLate ||
-            args.phaseJustAwaitedPublication ||
-            explicitRebuildHappened) &&
-        materializationSatisfied;
+            args.historyRebuiltThisPass &&
+            (args.canConsumeDeferredLate ||
+                args.phaseJustAwaitedPublication ||
+                explicitRebuildHappened) &&
+            materializationSatisfied);
 
     // Drain the persisted marker before todo synthesis so the todo anchor sees
     // the same summary representation that this pass will emit.
     let suppressV12HistoryDrain = false;
     let persistedCompactionMarkerState = replaySnapshot?.compactionMarker ?? null;
-    if (historyWasConsumedThisPass && args.deferredHistoryWasPendingAtPassStart) {
-        const pending = replaySnapshot?.pendingCompactionMarker ?? null;
+    // Whether the marker drain changed which summary row this pass serves right
+    // after the history head. reconcileMarkerRepresentation builds that row from
+    // the persisted marker, so a move replaces it with a row under a new id: a
+    // prefix edit in its own right. A move can land on a pass that rebuilds
+    // nothing else (a pass forced by high context usage that finds nothing else
+    // to change, for one), so the edit is counted on its own rather than through
+    // the history refresh.
+    let markerDrainChangedServedRow = false;
+    // The drain never waits for summary discovery. Start it, without waiting, on
+    // every pass while a target is pending, so it has usually finished by the
+    // next pass with rewrite permission; Rust mode does the same.
+    if (
+        replaySnapshot?.pendingCompactionMarker &&
+        (args.compactionMarkerStrategy ?? defaultCompactionMarkerStrategy).applyDeferred ===
+            applyDeferredCompactionMarker
+    )
+        startCompactionMarkerCandidatePreparation(args.sessionId);
+    // A pending marker moves on the first pass that has rewrite permission for
+    // any reason and proves, from what it serves, that the history head covers
+    // the pending boundary and that its prefix trim went through it. Both proofs
+    // read persisted state (the injection boundary, and the trim boundary saved
+    // with the served m[0]/m[1] pair), so the pass need not rebuild history
+    // itself. A postponed move therefore waits for the next pass that rewrites
+    // anyway and never keeps the history refresh signal alive for its own sake:
+    // that signal makes every later execute pass count as a history rebuild.
+    // A pass that consumed history without permission still logs why the move
+    // waits. A head served from a contention fallback proves nothing.
+    const servedHeadIsCurrent =
+        !m0M1Enabled ||
+        (deliveredPrefix?.injected === true &&
+            !deliveredPrefix.materializationContentionRetryExhausted);
+    if (isCacheBustingPass || historyWasConsumedThisPass) {
+        const pending = servedHeadIsCurrent
+            ? (replaySnapshot?.pendingCompactionMarker ?? null)
+            : null;
         if (pending) {
             const pendingCovered = pendingMarkerCoveredByConsumedBoundary(
                 pending,
@@ -3545,11 +4917,35 @@ export async function runPostTransformPhase(
                     args.sessionId,
                     `compaction-marker drain: refusing ordinal ${pending.ordinal} because prefix trim through ${args.pendingCompartmentInjection?.compartmentEndMessageId ?? "<none>"} was not proven; preserving deferred history refresh signal`,
                 );
+            } else if (!isCacheBustingPass) {
+                // Moving the marker changes the summary row served right after
+                // the history head (reconcileMarkerRepresentation rebuilds it from
+                // the persisted marker), which is a change to the cached prefix
+                // like any other. This pass consumed history without rewrite
+                // permission, so it keeps its prefix and the move waits for the
+                // next pass that has permission. The history itself was served,
+                // so its refresh signal is released as on any consuming pass.
+                sessionLog(
+                    args.sessionId,
+                    `compaction-marker drain: pass has no rewrite permission; ordinal ${pending.ordinal} waits for a pass with rewrite permission`,
+                );
             } else {
                 const tMarkerDrain = performance.now();
-                const outcome = (
-                    args.compactionMarkerStrategy ?? defaultCompactionMarkerStrategy
-                ).applyDeferred(args.db, args.sessionId, pending, args.sessionDirectory);
+                const strategy = args.compactionMarkerStrategy ?? defaultCompactionMarkerStrategy;
+                // Discovery reads the whole session on a worker and can take tens of
+                // seconds on a large one. The pass never waits for it: without a
+                // prepared basis this starts discovery in the background and defers.
+                const candidatesReady =
+                    strategy.applyDeferred !== applyDeferredCompactionMarker ||
+                    startCompactionMarkerCandidatePreparation(args.sessionId) === "ready";
+                const outcome: MarkerUpdateOutcome = candidatesReady
+                    ? strategy.applyDeferred(
+                          args.db,
+                          args.sessionId,
+                          pending,
+                          args.sessionDirectory,
+                      )
+                    : { kind: "deferred", reason: "candidate-preparation" };
                 logTransformTiming(
                     args.sessionId,
                     "pp.markerDrain",
@@ -3557,6 +4953,16 @@ export async function runPostTransformPhase(
                     `outcome=${outcome.kind}`,
                 );
                 switch (outcome.kind) {
+                    case "deferred":
+                        // Summary discovery may still be running, observe a new summary
+                        // or fail to load its worker. Only marker replacement waits: serve
+                        // the rebuilt request now; the next pass with rewrite permission
+                        // finds the pending marker and retries.
+                        sessionLog(
+                            args.sessionId,
+                            "compaction-marker drain: candidate preparation deferred; pending marker kept for the next pass with rewrite permission",
+                        );
+                        break;
                     case "applied":
                     case "already-current":
                     case "stale-skip":
@@ -3566,6 +4972,13 @@ export async function runPostTransformPhase(
                             args.db,
                             args.sessionId,
                         );
+                        // An already-current or stale-skip outcome writes nothing,
+                        // but a concurrent writer may have moved the marker since
+                        // this pass read it; either way only a different summary
+                        // id changes the served row.
+                        markerDrainChangedServedRow =
+                            (persistedCompactionMarkerState?.summaryMessageId ?? null) !==
+                            (replaySnapshot?.compactionMarker?.summaryMessageId ?? null);
                         if (
                             clearPendingCompactionMarkerAfterSuccessfulDrain({
                                 db: args.db,
@@ -3578,6 +4991,22 @@ export async function runPostTransformPhase(
                         }
                         break;
                     case "retryable-failure":
+                        if (outcome.cut === "definitely-no-cut") {
+                            // The host store's marker rows are exactly as before, so the
+                            // host keeps loading the same messages and this pass's own
+                            // trim removes them again on every later pass. Serve the
+                            // rebuilt request and retry the move on the next pass with
+                            // rewrite permission, as for a deferral. Refusing would replay
+                            // an older request while this pass's m[1] refresh, drops and
+                            // trim are already saved, and the next pass serves those: two
+                            // rewrites of the cached prefix instead of one.
+                            sessionLog(
+                                args.sessionId,
+                                `compaction-marker drain: marker unchanged (reason=${isSqliteLockContentionError(outcome.error) ? "busy-writer" : "left-unchanged"}); serving rebuilt history and keeping the pending marker for the next pass with rewrite permission:`,
+                                outcome.error,
+                            );
+                            break;
+                        }
                         failPass("compaction-marker-drain-failure", outcome.error);
                         sessionLog(
                             args.sessionId,
@@ -3641,6 +5070,24 @@ export async function runPostTransformPhase(
         : false;
     let noteNudgeAppendedThisPass = false;
     const noteNudgeUserMessageId = findNoteNudgeUserMessageId(args.messages);
+    // A changed m[0]/m[1] history message proves the request is already rewriting
+    // bytes before the target user message. Reductions after that user message,
+    // or cleanup that was permitted but changed nothing, cannot pay for a nudge.
+    const lastServedForNote =
+        canEditWholePrefix && (m0RematerializedThisPass || historyWasConsumedThisPass)
+            ? args.readLastServedMessages?.()
+            : null;
+    const rewrittenHeadCoversNote =
+        !!lastServedForNote &&
+        args.messages
+            .slice(0, prependedMessageCount)
+            .some(
+                (message, index) =>
+                    isSyntheticHeadMessage(message) &&
+                    index < lastServedForNote.length &&
+                    servedMessageKey(message, args.resolvedProviderID) !==
+                        servedMessageKey(lastServedForNote[index], args.resolvedProviderID),
+            );
     const noteNudgeEligibility = args.fullFeatureMode
         ? observeNoteNudgeServe({
               db: args.db,
@@ -3650,7 +5097,7 @@ export async function runPostTransformPhase(
                   .map((m) => m.info.id as string),
               anchorMessageId: noteNudgeUserMessageId,
               isLiveTail: args.messages.at(-1)?.info.id === noteNudgeUserMessageId,
-              isCacheBustingPass,
+              prefixRewriteCoversAnchor: canEditWholePrefix && rewrittenHeadCoversNote,
           })
         : undefined;
     const deferredNoteText = args.fullFeatureMode
@@ -3683,6 +5130,19 @@ export async function runPostTransformPhase(
         }
     }
 
+    // Render notes before hints on first delivery AND replay. Replaying hints
+    // before a newly delivered note would reverse their order on the next pass.
+    if (args.fullFeatureMode && !compactionOff && replaySnapshot) {
+        for (const anchor of replaySnapshot.noteNudgeAnchors) {
+            appendReminderToUserMessageById(args.messages, anchor.messageId, anchor.text);
+        }
+        for (const decision of replaySnapshot.autoSearchHintDecisions) {
+            if (decision.decision === "hint") {
+                appendReminderToUserMessageById(args.messages, decision.messageId, decision.text);
+            }
+        }
+    }
+
     // Todo state synthesis is deliberately isolated so its live permission
     // refresh and cache-boundary behavior can be tested independently.
     // A busting pass that moves or clears the synthetic todo pair removes it
@@ -3698,7 +5158,7 @@ export async function runPostTransformPhase(
             messages: args.messages,
             fullFeatureMode: args.fullFeatureMode,
             compactionOff,
-            isCacheBustingPass,
+            isCacheBustingPass: canEditWholePrefix,
             sessionMeta: args.sessionMeta,
             todowriteAvailability: args.todowriteAvailability,
             client: args.client,
@@ -3730,7 +5190,10 @@ export async function runPostTransformPhase(
         if (args.pendingCompartmentInjection.compartmentEndMessageId === null) {
             const nextCount = (degradedCacheCountBySession.get(args.sessionId) ?? 0) + 1;
             degradedCacheCountBySession.set(args.sessionId, nextCount);
-            if (nextCount === DEGRADE_CACHE_WARNING_THRESHOLD) {
+            if (
+                nextCount === DEGRADE_CACHE_WARNING_THRESHOLD &&
+                !args.expectedAbsentCompartmentBoundary
+            ) {
                 sessionLog(
                     args.sessionId,
                     `WARNING: compartment injection cache has rebuilt with a degraded null boundary ${nextCount} consecutive times; investigate missing boundary messages`,
@@ -3807,9 +5270,26 @@ export async function runPostTransformPhase(
             autoSearchCompletedThisPass &&
             countAutoSearchHints(args.db, args.sessionId) !== autoSearchHintsBefore;
         logTransformTiming(args.sessionId, "pp.autoSearchHint", tAutoSearch);
+    } else if (
+        args.fullFeatureMode &&
+        args.autoSearch &&
+        !args.autoSearch.enabled &&
+        args.projectPath
+    ) {
+        await runAutoSearchHint({
+            sessionId: args.sessionId,
+            db: args.db,
+            messages: args.messages,
+            options: {
+                enabled: false,
+                scoreThreshold: args.autoSearch.scoreThreshold,
+                minPromptChars: args.autoSearch.minPromptChars,
+                projectPath: args.projectPath,
+            },
+        });
     }
 
-    if (args.fullFeatureMode && isCacheBustingPass) {
+    if (args.fullFeatureMode && canEditWholePrefix) {
         const visibleIds = new Set<string>();
         for (const message of args.messages) {
             if (typeof message.info?.id === "string") {
@@ -3817,34 +5297,45 @@ export async function runPostTransformPhase(
             }
         }
         const prunedAnchors = pruneNoteNudgeAnchors(args.db, args.sessionId, visibleIds);
-        const prunedDecisions = pruneAutoSearchHintDecisions(args.db, args.sessionId, visibleIds);
-        if (prunedAnchors > 0 || prunedDecisions > 0) {
+        flushAutoSearchHintDecisionRetirement(args.db, args.sessionId, visibleIds);
+        // A branch switch can hide user messages that will later be served again.
+        // Keep their saved search hints, including no-hint omissions. Only the actual
+        // prefix trim records IDs covered by a summary; this prefix-rebuild opportunity
+        // may flush them to storage, while cached-prefix replay must not write them.
+        // Today's visible IDs are not proof of deletion.
+        if (prunedAnchors > 0) {
             sessionLog(
                 args.sessionId,
-                `sticky-injection GC: pruned ${prunedAnchors} note-nudge anchor(s), ${prunedDecisions} auto-search decision(s)`,
+                `sticky-injection GC: pruned ${prunedAnchors} note-nudge anchor(s)`,
             );
         }
     }
 
     const materializeReason =
-        m0MaterializeReason ?? (explicitMaterializedSuccessfully ? "explicit_flush" : null);
+        m0MaterializeReason ?? (explicitMaterializedSuccessfully ? pendingOrigin : null);
     const materialized =
         m0RematerializedThisPass ||
         explicitMaterializedSuccessfully ||
         deferredMaterializedSuccessfully;
     let bustedThisPass =
+        unservedRewrite ||
+        flushedChangeRelease ||
+        foreignRaiseRelease ||
+        modelSwitchRelease ||
         firstApplicationEdits.any ||
         firstRenderBust ||
+        hostCheckpointRide ||
         pendingOpsDidMutate ||
         heuristicOrReasoningDidMutate ||
         autoReclaimDidMutateThisPass ||
         convertedToolSkeletonsDidMutate ||
         m0RematerializedThisPass ||
         (m0M1InjectedThisPass && historyWasConsumedThisPass) ||
-        historyWasConsumedThisPass;
+        historyWasConsumedThisPass ||
+        markerDrainChangedServedRow;
     // The proactive thinking strip rides the shared bust permission only, so a
     // defer pass never originates a strip.
-    const proactiveThinkingStripPermitted = isCacheBustingPass;
+    const proactiveThinkingStripPermitted = isCacheBustingPass && !activeThinkingPrefixHold;
 
     // Final representation strips run once, after all topology mutations; execute
     // and defer must serialize identical prefixes. Do not add message, tool-target,
@@ -3886,7 +5377,9 @@ export async function runPostTransformPhase(
     // Keep them separate from merged-part choices and anchored recovery ids.
     const frozenThinkingBindingMessageIds = new Set<string>();
     let thinkingBindingRecovery: ThinkingBindingRecoveryApplication | null = null;
-    if (!compactionOff) {
+    if (compactionOff) {
+        for (const id of compactionOffFrozenThinking) frozenThinkingBindingMessageIds.add(id);
+    } else {
         try {
             for (const id of mergedReasoningStrippedIds) {
                 if (id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX)) {
@@ -3899,7 +5392,13 @@ export async function runPostTransformPhase(
                 !activeThinkingTurn && args.thinkingBindingRecoveryEnabledForModel
                     ? (replaySnapshot?.thinkingBindingRecoveryTarget ?? null)
                     : null;
-            if (flagTarget) {
+            // The latest-turn thinking recovery shares the column; its state
+            // is not an armed binding flag and must not strip every block.
+            if (
+                flagTarget &&
+                !isLatestThinkingRecoveryTarget(flagTarget) &&
+                flagTarget !== args.appliedBindingRecoveryTarget
+            ) {
                 thinkingBindingRecovery = freezeAllReasoningForBindingRecovery({
                     db: args.db,
                     sessionId: args.sessionId,
@@ -3924,7 +5423,7 @@ export async function runPostTransformPhase(
                 }
             }
 
-            if (canUseEmptySentinels && isCacheBustingPass) {
+            if (canUseEmptySentinels && canEditWholePrefix) {
                 const candidates = findMergedReasoningStripDecisions(
                     args.messages,
                     args.resolvedProviderID,
@@ -4007,7 +5506,7 @@ export async function runPostTransformPhase(
         }
     };
 
-    if (isCacheBustingPass && trailingBlankDecisions.size > 0) {
+    if (canEditWholePrefix && trailingBlankDecisions.size > 0) {
         // A source snapshot can outlive the message's projection when a marker trims history.
         // Heal only IDs still present now so the first strip cannot land later on a defer serve.
         const visibleMessageIds = new Set(
@@ -4215,6 +5714,10 @@ export async function runPostTransformPhase(
         }
     }
     const prefixEditBesidesReasoningTrim =
+        unservedRewrite ||
+        flushedChangeRelease ||
+        foreignRaiseRelease ||
+        modelSwitchRelease ||
         firstRenderBust ||
         materializationRequested ||
         explicitMaterializedSuccessfully ||
@@ -4224,6 +5727,7 @@ export async function runPostTransformPhase(
         m0RematerializedThisPass ||
         (m0M1InjectedThisPass && historyWasConsumedThisPass) ||
         historyWasConsumedThisPass ||
+        markerDrainChangedServedRow ||
         pendingOpsDidMutate ||
         heuristicOrReasoningEditBesidesTrim ||
         emergency ||
@@ -4234,6 +5738,9 @@ export async function runPostTransformPhase(
         todoAnchorMovedThisPass ||
         autoSearchHintAppendedThisPass ||
         dropModeSwitchesThisPass ||
+        // Re-tagging a replayed tail is an edit in front of newer thinking.
+        recoveryTailNormalizedThisPass ||
+        releasedFrozenHeadChanged ||
         firstApplicationEdits.beforeNewerThinking;
     let proactiveThinkingStrip: ProactiveThinkingStrip | null = null;
     if (
@@ -4256,10 +5763,31 @@ export async function runPostTransformPhase(
                 mergedReasoningStrippedIds.add(thinkingBindingRecoveryFrozenId(messageId));
             }
             bustedThisPass = true;
+            // The open turn's thinking went with it: its pre-rejection originals
+            // must not be restored over the strip.
+            if (unheldSignedTurnBust) rewritingSignedPrefix = true;
         } else if (outcome.persistenceFailed) {
+            // The open turn's edits are already applied in front of its kept
+            // thinking; serving them without the strip would be rejected.
+            if (unheldSignedTurnBust)
+                throw new Error("Cannot persist signed thinking omission after a mid-turn edit");
             failPass("proactive-thinking-strip-persistence-failure");
         }
     }
+
+    // The pass's instruction-row decisions (the rows it retires and the switch
+    // that serves covered rows) are saved by transform.ts in one update right
+    // before it captures the request, after its last refusal site, so a pass
+    // refused anywhere before that leaves neither behind for a later pass to
+    // replay unserved. They stay after the thinking-strip writes above, which
+    // must be durable before any row edit they protect is saved.
+    const pendingHostInstructionDecisions =
+        hostRowReclaim || (retainCoveredInstructions && !coveredRetentionOn)
+            ? {
+                  reclaim: hostRowReclaim,
+                  retention: retainCoveredInstructions && !coveredRetentionOn,
+              }
+            : undefined;
 
     // Reasoning that a drop neutralized this pass. Canonical Anthropic keeps the
     // empty sentinel its adapter drops (its existing bytes). Elsewhere a drop
@@ -4316,15 +5844,33 @@ export async function runPostTransformPhase(
         reasoningStatusRatio,
     );
 
-    args.restoreLatestTurnOriginals?.();
+    if (!rewritingSignedPrefix) args.restoreLatestTurnOriginals?.();
     // Authorized restoration must not undo a peer's durable omissions.
-    if (args.restoreLatestTurnOriginals) {
+    if (!rewritingSignedPrefix && args.restoreLatestTurnOriginals) {
         refreshReasoningRemovalUnion();
         if (replayCommittedVisibleDrops()) {
             finalizeMessageRepresentation(args.messages, args.resolvedProviderID, finalizeOptions);
         }
         if (reasoningRemovalEnabled)
             removeReasoningParts(args.messages, removedReasoningIds, args.resolvedProviderID);
+    }
+    // Releasing frozen recovery and tagging its untagged tail are separate
+    // decisions. A conversation-only rebuild must serve its authorized edits
+    // now, but cannot spend that permission on tags before its first edit.
+    const releaseRecoveryThisPass = canEditWholePrefix;
+    if (releaseRecoveryThisPass) args.releaseRecoveryPrefix?.();
+    sessionLog(
+        args.sessionId,
+        `recovery projection: case=${canNormalizeRecoveredShape ? recoveredShapeRewriteProof : releaseRecoveryThisPass ? "conversation_only" : "defer"} released=${releaseRecoveryThisPass} normalized=${recoveryTailNormalizedThisPass}`,
+    );
+    if (canUseEmptySentinels && args.opencode1) {
+        projectStructuralSentinels({
+            db: args.db,
+            sessionId: args.sessionId,
+            messages: args.messages,
+            rebuilding: canNormalizeRecoveredShape && bustedThisPass,
+            deferUpgrade: structuralSentinelUpgradeFailed,
+        });
     }
     sessionLog(
         args.sessionId,
@@ -4369,6 +5915,7 @@ export async function runPostTransformPhase(
                     hygieneCalibration,
                 );
                 const baseline = refreshTailHygieneBaseline({
+                    opencode2: args.opencode2,
                     messages: args.messages,
                     tags,
                     protectedTagNumbers: args.protectedTagNumbers,
@@ -4396,7 +5943,10 @@ export async function runPostTransformPhase(
                     );
                 }
                 const tTailState = performance.now();
-                const structuralSignature = tailHygieneStructuralSignature(args.messages);
+                const structuralSignature = tailHygieneStructuralSignature(
+                    args.messages,
+                    args.opencode2,
+                );
                 const effective = effectiveTailHygiene(baseline);
                 const durableGrace =
                     baseline.evaluable && !baseline.generationInvalidated
@@ -4420,8 +5970,15 @@ export async function runPostTransformPhase(
                     ...baseline,
                     usableWindow: args.usableWindow,
                     realUserTurnCount: countRealUserMessages(args.messages),
+                    // A successful refresh replaces the stale counts invalidated by ctx_reduce.
+                    // Release that temporary hold even without a generation change; persisted
+                    // post-reduce grace still waits for sufficient regrowth before reminding.
                     reducedSinceRefresh:
-                        baseline.baselineGeneration !== previous?.baselineGeneration
+                        baseline.baselineGeneration !== previous?.baselineGeneration ||
+                        ((previous?.generationInvalidated === true ||
+                            previous?.evaluable === false) &&
+                            baseline.evaluable &&
+                            !baseline.generationInvalidated)
                             ? false
                             : (previous?.reducedSinceRefresh ?? false),
                     agentDropsAppliedThisPass: pendingOpsDidMutate,
@@ -4469,7 +6026,7 @@ export async function runPostTransformPhase(
     const tTailGuard = performance.now();
     if (assertedBaseline) {
         try {
-            const servedSignature = tailHygieneStructuralSignature(args.messages);
+            const servedSignature = tailHygieneStructuralSignature(args.messages, args.opencode2);
             if (
                 !sameTailHygieneStructuralSignature(
                     assertedBaseline.structuralSignature,
@@ -4491,6 +6048,7 @@ export async function runPostTransformPhase(
             );
         }
         assertTailHygieneContentUnchangedIfEnabled({
+            opencode2: args.opencode2,
             messages: args.messages,
             tags: assertedBaseline.tags,
             protectedTagNumbers: assertedBaseline.protectedTagNumbers,
@@ -4499,6 +6057,35 @@ export async function runPostTransformPhase(
     }
 
     logTransformTiming(args.sessionId, "pp.tailGuard", tTailGuard);
+    if (bustedThisPass) clearExecuteReclaimState(args.db, args.sessionId);
+    if (hostCheckpointRide && isCacheBustingPass) {
+        // The hook's head can cover newer compartments than the head the
+        // provider saw, exactly as an executed fold that advances coverage.
+        try {
+            rearmChannel2AfterCoverageAdvancingHardFold({
+                db: args.db,
+                sessionId: args.sessionId,
+                foldExecuted: true,
+                compactionOff,
+                previousCoverage: hostCheckpointProof?.previousCoverage ?? null,
+                currentCoverage:
+                    args.sessionMeta.cachedM0Bytes == null
+                        ? null
+                        : args.sessionMeta.cachedM0MaxCompartmentSeq,
+            });
+        } catch (error) {
+            sessionLog(args.sessionId, "channel2 host-checkpoint reset failed (ignored):", error);
+        }
+    }
+    // The pass completed. A `host_compaction` request is settled when its proof
+    // showed no change or an allowed pass rode it; a pass that could not take
+    // the ride keeps it for the next one. Compaction-off never takes it, so a
+    // pass there settles it rather than keep it pending for good.
+    completeHostCheckpointPass(
+        args.sessionId,
+        args.pendingMaterializationSessions,
+        hostCheckpointRequested && (!hostCheckpointRide || isCacheBustingPass || compactionOff),
+    );
     return {
         explicitMaterializedSuccessfully,
         deferredMaterializedSuccessfully,
@@ -4523,10 +6110,30 @@ export async function runPostTransformPhase(
         emergencyReclaimedTokens,
         droppedCount,
         emergency,
+        prefixMutationPermitted: isCacheBustingPass,
         bustedThisPass,
         prefixTrimStatus: deliveredPrefix?.prefixTrimStatus ?? null,
+        prefixTrimRefusal: deliveredPrefix?.prefixTrimRefusal ?? null,
         thinkingBindingRecovery,
         proactiveThinkingStrip,
+        thinkingReleasedForFit,
+        pendingHostInstructionDecisions,
+        restartHeadChanged,
+        // A pass that had rebuild permission has carried every saved change. A
+        // pass that only wrote a changed head carried that head, and records it
+        // when nothing older was owed.
+        // Another writer raised the counter while this pass ran: the pass settles
+        // only what it read at entry, even when it removed the kept thinking,
+        // because it may not carry the other change (a head written by another
+        // process after this pass read its own); the next pass rebuilds.
+        servedRewriteEpoch:
+            (compactionOff && !passHeadRaised) ||
+            unservedRewriteAtStart?.readable !== true ||
+            !(isCacheBustingPass || (passHeadRaised && !unservedRewriteAtStart.owed))
+                ? undefined
+                : passSawForeignRaise(args.sessionId)
+                  ? unservedRewriteAtStart.rewriteEpoch
+                  : passRewriteEpoch,
     };
 }
 
@@ -4540,7 +6147,11 @@ export function checkM0MutationDriftAndSignal(args: {
     const currentMaxMutationId = getMaxM0MutationId(args.db, args.sessionId) ?? 0;
     const cachedMaxMutationId = args.cachedM0MaxMutationId ?? 0;
     if (currentMaxMutationId !== cachedMaxMutationId) {
-        args.pendingMaterializationSessions.add(args.sessionId);
+        requestPendingMaterialization(
+            args.pendingMaterializationSessions,
+            args.sessionId,
+            "mutation_drift",
+        );
         args.historyRefreshSessions?.add(args.sessionId);
         sessionLog(
             args.sessionId,
@@ -4550,3 +6161,15 @@ export function checkM0MutationDriftAndSignal(args: {
     }
     return false;
 }
+
+import { startCompactionMarkerCandidatePreparation } from "../../features/magic-context/compaction-marker";
+import {
+    clearPendingMaterializationOrigin,
+    clearReclaimedMaterialization,
+    hasExplicitRefreshRequest,
+    hasLiveFlushedChange,
+    hasPendingMaterializationOrigin,
+    pendingMaterializationOrigin,
+    requestPendingMaterialization,
+} from "./pending-materialization";
+import { noteServedPassPermission } from "./served-check";

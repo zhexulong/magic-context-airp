@@ -49,12 +49,14 @@ import { createHash } from "node:crypto";
 import type { ContextDatabase } from "../features/magic-context/storage";
 import { saveSourceContent } from "../features/magic-context/storage-source";
 import {
+    setTagTokenCount,
     updateTagByteSize,
     updateTagInputByteSize,
     updateTagInputTokenCount,
     updateTagTokenCount,
 } from "../features/magic-context/storage-tags";
 import { makeToolCompositeKey, type Tagger } from "../features/magic-context/tagger";
+import type { TagEntry } from "../features/magic-context/types";
 import { droppedInputMarker } from "../hooks/magic-context/dropped-input-guard";
 import { applyEditMarkerToInput } from "../hooks/magic-context/edit-marker";
 import { estimateImageTokensFromDataUrl } from "../hooks/magic-context/image-token-estimate";
@@ -62,6 +64,7 @@ import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
 import {
     byteSize,
     prependTag,
+    stripPersistedAssistantText,
     stripTagPrefix,
     stripWellFormedLeadingTagPrefix,
 } from "../hooks/magic-context/tag-content-primitives";
@@ -74,6 +77,10 @@ import type { Transcript, TranscriptMessage, TranscriptPart } from "./transcript
 export { TEXT_TAG_IDENTITY_MARKER };
 
 export interface TagTranscriptOptions {
+    /** Independently validated text sources; does not authorize tool accounting reuse. */
+    reuseTextMessageIds?: ReadonlySet<string>;
+    /** Keep tag-only assistant slots inert when their original text must survive stripping. */
+    preserveTagOnlyAssistantText?: boolean;
     /**
      * When true, skip injecting `§N§` prefix into visible text. Tags
      * still get assigned in the DB so historian/drops can reference
@@ -119,6 +126,124 @@ export interface TagTranscriptOptions {
 
 export interface TagTranscriptResult {
     targets: Map<number, TagTarget>;
+}
+
+type PersistedDropTag = Pick<TagEntry, "tagNumber" | "messageId" | "type" | "toolOwnerMessageId">;
+
+/**
+ * Bind durable drops to a saved request without tagging it again. Recovery must
+ * not allocate identities, inject prefixes, or write accounting while the store
+ * is failing. Reuse the normal targets so persisted modes render identically.
+ */
+export function buildPersistedDropTargets(
+    transcript: Transcript,
+    tags: readonly PersistedDropTag[],
+    options: { allowReasoningPrefixRewrite?: boolean } = {},
+): Map<number, TagTarget> {
+    const targets = new Map<number, TagTarget>();
+    const tools = new Map(
+        tags
+            .filter((tag) => tag.type === "tool")
+            .map((tag) => [makeToolCompositeKey(tag.toolOwnerMessageId ?? "", tag.messageId), tag]),
+    );
+    const textTags = new Map(
+        tags.filter((tag) => tag.type !== "tool").map((tag) => [tag.messageId, tag]),
+    );
+    const byNumber = new Map(tags.map((tag) => [tag.tagNumber, tag]));
+    const aggregates = new Map<
+        string,
+        { tag?: PersistedDropTag; occurrences: ToolOccurrence[]; reasoning: boolean }
+    >();
+    const pending = new Map<string, string[]>();
+    const resolved = new Map<string, string>();
+    const ambiguousCalls = new Set<string>();
+    const end = new ConversationEndGuard(transcript.messages);
+    for (const message of transcript.messages) {
+        let ordinal = 0;
+        let resultRun: { callId: string; key: string } | undefined;
+        const parts = message.parts;
+        const reasoning =
+            message.requiresToolArcSkeleton ??
+            (message.info.role === "assistant" && parts.some((part) => part.kind === "thinking"));
+        for (const part of parts) {
+            if (part.kind !== "tool_result") resultRun = undefined;
+            if (part.kind === "text") {
+                const prefix = /^§(\d+)§\s/.exec(part.getText() ?? "");
+                const tag =
+                    (prefix ? byNumber.get(Number(prefix[1])) : undefined) ??
+                    textTags.get(`${message.info.id}:p${ordinal}`);
+                ordinal++;
+                if (tag && tag.type !== "tool")
+                    targets.set(tag.tagNumber, buildTextTarget(part, message, ""));
+            } else if ((part.kind === "tool_use" || part.kind === "tool_result") && part.id) {
+                const open = pending.get(part.id) ?? [];
+                if (open.length > 1) ambiguousCalls.add(part.id);
+                const key =
+                    (part.kind === "tool_result"
+                        ? resultRun?.callId === part.id
+                            ? resultRun.key
+                            : (open.at(-1) ?? resolved.get(part.id))
+                        : undefined) ?? makeToolCompositeKey(message.info.id ?? "", part.id);
+                if (part.kind === "tool_use") open.push(key);
+                else {
+                    const position = open.lastIndexOf(key);
+                    if (position >= 0) open.splice(position, 1);
+                    resultRun = { callId: part.id, key };
+                    resolved.set(part.id, key);
+                }
+                pending.set(part.id, open);
+                let aggregate = aggregates.get(key);
+                if (!aggregate) {
+                    aggregate = {
+                        tag: tools.get(key),
+                        occurrences: [],
+                        reasoning: false,
+                    };
+                    aggregates.set(key, aggregate);
+                }
+                aggregate.occurrences.push({ message, part, kind: part.kind });
+                aggregate.reasoning ||= reasoning;
+            }
+        }
+    }
+    const arcsByCall = new Map<string, number>();
+    for (const { occurrences } of aggregates.values()) {
+        const callId = occurrences[0]?.part.id ?? "";
+        arcsByCall.set(callId, (arcsByCall.get(callId) ?? 0) + 1);
+    }
+    for (const aggregate of aggregates.values()) {
+        const { occurrences, reasoning } = aggregate;
+        const callId = occurrences[0]?.part.id ?? "";
+        if (ambiguousCalls.has(callId)) continue;
+        const tag =
+            aggregate.tag ??
+            (arcsByCall.get(callId) === 1
+                ? tools.get(makeToolCompositeKey("", callId))
+                : undefined);
+        if (tag)
+            targets.set(
+                tag.tagNumber,
+                buildAggregateTarget(tag.tagNumber, occurrences, reasoning, end),
+            );
+    }
+    if (!options.allowReasoningPrefixRewrite) {
+        // This target builder cannot persist removal of thinking. By default,
+        // withhold edits before reasoning rather than invalidate its signature.
+        // The Pi recovery handler opts in only to test edits on a saved copy;
+        // it must compare final request prefixes and refuse unsafe changes.
+        let lastThinking = -1;
+        transcript.messages.forEach((message, index) => {
+            if (message.parts.some((part) => part.kind === "thinking")) lastThinking = index;
+        });
+        const protectedIds = new Set(
+            transcript.messages.slice(0, lastThinking + 1).map((message) => message.info.id),
+        );
+        for (const [number, target] of targets) {
+            if (target.mutationParts?.some(({ message }) => protectedIds.has(message.info.id)))
+                targets.delete(number);
+        }
+    }
+    return targets;
 }
 
 /**
@@ -172,6 +297,12 @@ interface ToolOccurrence {
     originalInput?: Record<string, unknown>;
 }
 
+interface ResultTextBlock {
+    part: TranscriptPart;
+    text: string;
+    tokenCacheKey: string;
+}
+
 interface TagTranscriptTiming {
     identity: number;
     prefix: number;
@@ -186,8 +317,18 @@ interface ToolAggregate {
     occurrences: ToolOccurrence[];
     /** Largest byteSize seen across occurrences — used as the tag size. */
     maxByteSize: number;
-    /** Token count paired with maxByteSize (the same output occurrence). */
+    /**
+     * Token count paired with maxByteSize (the same output occurrence). A result
+     * that carries images instead counts its largest text block plus every image
+     * at the host's per-image cost (see applyImageResultAccounting).
+     */
     maxTokenCount: number;
+    /** Per-image token cost of the image blocks in this pass's result occurrences. */
+    resultImageTokens: number;
+    /** This pass's result text blocks, before the tag prefix, for applyImageResultAccounting. */
+    resultTexts: ResultTextBlock[];
+    /** Set when applyGrownToolResultAccounting wrote this pass (its write keeps the larger count). */
+    tokenCountGrewThisPass?: boolean;
     /** Tool name from the first occurrence we see one on. */
     toolName: string | null;
     /** Input byte size from the invocation occurrence (for storage projection). */
@@ -299,8 +440,12 @@ export function tagTranscript(
                     db,
                     targets,
                     skipPrefixInjection,
+                    preserveTagOnlyAssistantText: options.preserveTagOnlyAssistantText,
                     entryFingerprint: options.entryFingerprintByMessageId?.get(messageId) ?? null,
-                    reuseIdentity: reuseIdentity || contentDerivedTextIds !== undefined,
+                    reuseIdentity:
+                        reuseIdentity ||
+                        options.reuseTextMessageIds?.has(messageId) === true ||
+                        contentDerivedTextIds !== undefined,
                     timing,
                     textIdentitySourceCache: options.textIdentitySourceCache,
                     textTokenCache: options.textTokenCache,
@@ -391,6 +536,11 @@ export function tagTranscript(
                             timing,
                             options.toolTokenCache,
                             tokenCacheKey,
+                            {
+                                byteSize: existing.maxByteSize,
+                                tokenCount: existing.maxTokenCount,
+                                inputTokenCount: existing.inputTokenCount,
+                            },
                         );
                         text = accounting.text;
                         if (part.kind === "tool_result") {
@@ -439,6 +589,9 @@ export function tagTranscript(
                         if (timing) timing.identity += performance.now() - identityStart;
                     }
                     existing.identityReusable &&= reuseIdentity;
+                    if (part.kind === "tool_result") {
+                        noteResultBlock(existing, part, text, tokenCacheKey);
+                    }
                     applyToolPrefixAndTarget({
                         skipPrefixInjection,
                         part,
@@ -479,6 +632,8 @@ export function tagTranscript(
                         // genuinely larger folded result can still bump accounting.
                         maxByteSize: reusableAccounting.byteSize,
                         maxTokenCount: reusableAccounting.tokenCount ?? 0,
+                        resultImageTokens: 0,
+                        resultTexts: [],
                         toolName: null,
                         inputByteSize: reusableAccounting.inputByteSize,
                         inputTokenCount: reusableAccounting.inputTokenCount,
@@ -506,6 +661,7 @@ export function tagTranscript(
                         timing,
                         options.toolTokenCache,
                         tokenCacheKey,
+                        tagger.getToolTagAccounting(sessionId, callId, messageId),
                     );
                     text = accounting.text;
                     const outputByteSize = part.kind === "tool_result" ? accounting.byteSize : 0;
@@ -540,6 +696,8 @@ export function tagTranscript(
                         occurrences: [{ message, part, kind: part.kind }],
                         maxByteSize: persistedAccounting?.byteSize ?? outputByteSize,
                         maxTokenCount: persistedAccounting?.tokenCount ?? outputTokenCount,
+                        resultImageTokens: 0,
+                        resultTexts: [],
                         toolName: accounting.toolName,
                         inputByteSize:
                             persistedAccounting?.inputByteSize ??
@@ -569,6 +727,8 @@ export function tagTranscript(
                 toolAggregates.set(aggregateKey, aggregate);
                 if (part.kind === "tool_use") {
                     openToolAggregateKeysByCallId.set(callId, [...pendingKeys, aggregateKey]);
+                } else {
+                    noteResultBlock(aggregate, part, text, tokenCacheKey);
                 }
                 applyToolPrefixAndTarget({
                     skipPrefixInjection,
@@ -587,6 +747,17 @@ export function tagTranscript(
             }
             // thinking, image, file, structural, unknown → skip.
         }
+    }
+
+    for (const aggregate of toolAggregates.values()) {
+        applyImageResultAccounting({
+            db,
+            sessionId,
+            tagger,
+            aggregate,
+            timing,
+            tokenCache: options.toolTokenCache,
+        });
     }
 
     if (timing && options.onTiming) {
@@ -653,9 +824,72 @@ function applyGrownToolResultAccounting(args: GrownToolResultAccountingArgs): vo
     }
     args.aggregate.maxByteSize = args.byteSize;
     args.aggregate.maxTokenCount = tokenCount;
+    args.aggregate.tokenCountGrewThisPass = true;
     updateTagByteSize(args.db, args.sessionId, args.aggregate.tagId, args.byteSize);
     updateTagTokenCount(args.db, args.sessionId, args.aggregate.tagId, tokenCount);
     syncToolAggregateAccounting(args.tagger, args.sessionId, args.aggregate);
+}
+
+/** Record one result block of this pass; `text` must be read before the tag prefix is added. */
+function noteResultBlock(
+    aggregate: ToolAggregate,
+    part: TranscriptPart,
+    text: string,
+    tokenCacheKey: string,
+): void {
+    const imageTokens = part.imageTokens?.() ?? 0;
+    if (imageTokens > 0) aggregate.resultImageTokens += imageTokens;
+    else if (text.length > 0) aggregate.resultTexts.push({ part, text, tokenCacheKey });
+}
+
+/**
+ * A tool result that carries images (Pi's `read` of a picture, an image
+ * generator) is sized as its largest text block plus each image at what the
+ * request carries for it: the host's per-image token cost while the image is
+ * sent, or the cost of the text placeholder sent in its place (the
+ * processed-image strip's marker, or the host's note for a model without image
+ * input; see the Pi transcript's `imageTokens`). Byte-growth accounting alone
+ * would leave it at the count of its largest block, an image whose bytes are
+ * base64, so the protected tail, the drop planners and status would see a few
+ * dozen tokens for an output the provider bills as an image. Runs once per
+ * pass after the walk, so block order does not matter. The stored count follows
+ * the request both ways: it rises when a row stored before images were counted
+ * is seen again, and falls once an image leaves the request, so a queued drop
+ * of an already-stripped result is not valued at the images it no longer
+ * removes. Replaying the same request writes nothing. Results without images
+ * are left untouched.
+ */
+function applyImageResultAccounting(args: {
+    db: ContextDatabase;
+    sessionId: string;
+    tagger: Tagger;
+    aggregate: ToolAggregate & { tagId: number };
+    timing: TagTranscriptTiming | undefined;
+    tokenCache?: Map<string, { text: string; tokenCount: number }>;
+}): void {
+    const { aggregate } = args;
+    if (aggregate.resultImageTokens === 0) return;
+    const tokenStart = args.timing ? performance.now() : 0;
+    let textTokens = 0;
+    for (const block of aggregate.resultTexts) {
+        textTokens = Math.max(
+            textTokens,
+            getCachedToolPartTokenCount(
+                block.part,
+                block.text,
+                args.tokenCache,
+                block.tokenCacheKey,
+            ),
+        );
+    }
+    if (args.timing) args.timing.tokenCounting += performance.now() - tokenStart;
+    const tokenCount = textTokens + aggregate.resultImageTokens;
+    // A growth write this pass keeps the larger of the stored and new counts, so
+    // the in-memory count may not be what the row holds; write the exact count.
+    if (tokenCount === aggregate.maxTokenCount && !aggregate.tokenCountGrewThisPass) return;
+    aggregate.maxTokenCount = tokenCount;
+    setTagTokenCount(args.db, args.sessionId, aggregate.tagId, tokenCount);
+    syncToolAggregateAccounting(args.tagger, args.sessionId, aggregate);
 }
 
 function readAggregateToolAccounting(
@@ -663,12 +897,23 @@ function readAggregateToolAccounting(
     timing: TagTranscriptTiming | undefined,
     tokenCache?: Map<string, { text: string; tokenCount: number }>,
     tokenCacheKey?: string,
+    persisted?: { byteSize: number; tokenCount: number | null; inputTokenCount: number | null },
 ): AggregateToolAccounting {
     const text = part.getText() ?? "";
     const byteSize = getToolPartByteSize(part, text);
-    const metadata = part.getToolMetadata();
+    // Persisted tool-result accounting tracks the largest byte size seen. Skip
+    // output tokenization when that size has not grown and a count is stored;
+    // known input counts also need no tokenization. Growth and missing counts still
+    // use the counting path, even if the owning message ID was not eligible for
+    // tag reuse through options.reuseMessageIds.
+    const metadata = part.getToolMetadata({
+        skipInputTokenCount: persisted?.inputTokenCount != null,
+    });
     let tokenCount = 0;
-    if (part.kind === "tool_result") {
+    if (
+        part.kind === "tool_result" &&
+        (!persisted || persisted.tokenCount === null || byteSize > persisted.byteSize)
+    ) {
         const tokenStart = timing ? performance.now() : 0;
         tokenCount = getCachedToolPartTokenCount(part, text, tokenCache, tokenCacheKey);
         if (timing) timing.tokenCounting += performance.now() - tokenStart;
@@ -718,12 +963,17 @@ class ConversationEndGuard {
         }
     }
 
-    wouldStrand(occurrences: readonly ToolOccurrence[]): boolean {
+    wouldStrand(
+        occurrences: readonly ToolOccurrence[],
+        plannedRemovals?: ReadonlySet<unknown>,
+    ): boolean {
         const end = this.end;
         if (!end || !occurrences.some((occ) => occ.message === end)) return false;
         const leaving = new Set(occurrences.map((occ) => partKey(occ.part)));
         const survives = (part: TranscriptPart) =>
-            !leaving.has(partKey(part)) && !this.removed.has(partKey(part));
+            !leaving.has(partKey(part)) &&
+            !this.removed.has(partKey(part)) &&
+            !plannedRemovals?.has(partKey(part));
         return end.info.role === "assistant"
             ? !end.parts.some((part) => part.kind === "tool_result" && survives(part))
             : !end.parts.some((part) => partHasContent(part) && survives(part));
@@ -810,9 +1060,13 @@ function getToolPartByteSize(part: TranscriptPart, text: string): number {
  * Real-tokenizer mirror of {@link getToolPartByteSize}: token count of a tool
  * part's output text (falling back to the raw payload for non-text results,
  * matching the byte path so token_count stays consistent with byte_size).
+ * An image block is the exception: it counts at the host's per-image cost, since
+ * the provider bills the image, not the length of its base64 encoding.
  */
 function getToolPartTokenCount(part: TranscriptPart, text: string): number {
     if (text.length > 0 || part.kind !== "tool_result") return estimateTokens(text);
+    const imageTokens = part.imageTokens?.() ?? 0;
+    if (imageTokens > 0) return imageTokens;
     const raw = part.rawByteSize?.();
     if (typeof raw === "number" && raw > 0) {
         const record = isRecord(part) ? part : undefined;
@@ -874,6 +1128,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 interface TagTextPartArgs {
+    preserveTagOnlyAssistantText?: boolean;
     sessionId: string;
     message: { info: { id?: string; role: string } };
     messageId: string;
@@ -892,16 +1147,37 @@ interface TagTextPartArgs {
     textTokenCache?: Map<string, { text: string; tokenCount: number }>;
 }
 
+/**
+ * Whether tagTranscript leaves this text part untagged. Pi and Oh My Pi can
+ * expose provider framing as assistant text blocks (Gemini, for one, streams an
+ * empty text block after a function call). Treat a previously prefixed blank as
+ * blank too, so Magic Context never turns inert framing into a tag-bearing part
+ * that later strip logic could mistake for content. With
+ * `preserveTagOnlyAssistantText`, an assistant text that is nothing but tag
+ * notation stays untagged as well.
+ *
+ * Such a part still takes up a text ordinal but never gets a stored `:pN` row.
+ * Any check that compares stored rows with the current text parts must skip
+ * exactly these parts, so it calls this same function.
+ */
+export function isUntaggedAssistantText(
+    role: string,
+    text: string,
+    preserveTagOnlyAssistantText: boolean | undefined,
+): boolean {
+    return (
+        role === "assistant" &&
+        (stripWellFormedLeadingTagPrefix(text).trim().length === 0 ||
+            (preserveTagOnlyAssistantText === true &&
+                text.includes("§") &&
+                stripPersistedAssistantText(text).length === 0))
+    );
+}
+
 function tagTextPart(args: TagTextPartArgs): void {
     const identityStart = args.timing ? performance.now() : 0;
     const text = args.part.getText() ?? "";
-    // Pi and OMP can expose provider framing as assistant text blocks. Treat a
-    // previously prefixed blank as blank too, so MC never turns inert framing
-    // into a tag-bearing part that later strip logic could mistake for content.
-    if (
-        args.message.info.role === "assistant" &&
-        stripWellFormedLeadingTagPrefix(text).trim().length === 0
-    ) {
+    if (isUntaggedAssistantText(args.message.info.role, text, args.preserveTagOnlyAssistantText)) {
         if (args.timing) args.timing.identity += performance.now() - identityStart;
         return;
     }
@@ -1106,7 +1382,8 @@ function buildAggregateTarget(
     const role = occurrences[0]?.message.info.role ?? "user";
     const messageId = occurrences[0]?.message.info.id;
 
-    const truncate = (): "truncated" | "absent" => {
+    const truncate = (): "truncated" | "absent" | "incomplete" => {
+        if (!complete()) return "incomplete";
         // Keep the tool call and its result, but replace the call arguments with
         // a non-executable marker and the result content with the dropped marker.
         // Legacy render, replayed only for `drop_mode = 'truncated'` tags until a
@@ -1146,11 +1423,27 @@ function buildAggregateTarget(
         return any ? "truncated" : "absent";
     };
 
+    // Whether the host keeps this kept call's real arguments. Asks every call
+    // occurrence, so the host learns about each call it must send that way.
+    const keepsRealArgumentsWhenKept = (force?: boolean): boolean => {
+        let keeps = false;
+        for (const occ of occurrences) {
+            if (occ.kind === "tool_use" && occ.part.keepsRealArgumentsWhenKept?.(force) === true)
+                keeps = true;
+        }
+        return keeps;
+    };
+
     // Adapters without structural removal (or arcs that must keep their pair
     // beside native reasoning) cannot remove the call; drop() would keep it.
+    // Asked without recording a removal where the host can: a planner keeps
+    // the call when this says so, and a recorded removal would be replayed
+    // into the kept call's native history item.
     const cannotRemove = (): boolean => {
         if (requiresToolArcSkeleton) return true;
-        const authorization = occurrences.map((occ) => occ.part.canRemove?.());
+        const authorization = occurrences.map((occ) =>
+            occ.part.wouldRemove ? occ.part.wouldRemove() : occ.part.canRemove?.(),
+        );
         return !occurrences.every(
             (occ, index) => occ.part.remove && authorization[index] !== false,
         );
@@ -1164,7 +1457,11 @@ function buildAggregateTarget(
         measureReclaim(skeleton) {
             let beforeTools = 0;
             let afterTools = 0;
-            const authorization = occurrences.map((occ) => occ.part.canRemove?.());
+            // Measuring must not record a removal for a call the caller may
+            // leave in place; ask without recording where the host can.
+            const authorization = occurrences.map((occ) =>
+                occ.part.wouldRemove ? occ.part.wouldRemove() : occ.part.canRemove?.(),
+            );
             const removable =
                 !requiresToolArcSkeleton &&
                 occurrences.every(
@@ -1215,7 +1512,7 @@ function buildAggregateTarget(
             }
             return occurrences[0]?.part.getText() ?? null;
         },
-        drop(): "removed" | "truncated" | "absent" | "incomplete" {
+        drop(keepRealArguments?: boolean): "removed" | "truncated" | "absent" | "incomplete" {
             if (!complete()) return "incomplete";
             if (!requiresToolArcSkeleton) {
                 const authorization = occurrences.map((occ) => occ.part.canRemove?.());
@@ -1233,18 +1530,35 @@ function buildAggregateTarget(
                     // "truncated" tells callers to persist that mode
                     // (`skeleton_real`), so later passes serve the same bytes.
                     // (The sentinel fallback below keeps call and result in place,
-                    // so it needs no exception.)
-                    if (conversationEnd?.wouldStrand(occurrences)) return skeletonReal();
+                    // so it needs no exception.) The host is asked about the call
+                    // too, so a host that keeps real arguments for it sends the
+                    // same arguments in every copy of the call.
+                    if (conversationEnd?.wouldStrand(occurrences)) {
+                        keepsRealArgumentsWhenKept();
+                        return skeletonReal();
+                    }
                     let removed = false;
                     for (const occ of occurrences) removed = occ.part.remove?.() || removed;
                     if (removed) conversationEnd?.noteRemoved(occurrences);
                     return removed ? "removed" : "absent";
                 }
             }
-            // Adapters without structural removal retain paired sentinels. This
-            // writes a marker into the call's arguments, so only replays of
-            // existing `full` tags reach it: new drops check cannotRemove() and
-            // use skeletonReal(), and a HARD fold converts the existing ones.
+            // The call stays in place on this pass. When the host keeps its real
+            // arguments (on Pi: a removal of this pair was recorded on a pass
+            // whose model allowed it), this renders the bytes of a
+            // `skeleton_real` row: real arguments, `[dropped §N§]` result. The
+            // row stays `full`, so a later pass that can remove the call does.
+            if (keepsRealArgumentsWhenKept(keepRealArguments) || keepRealArguments)
+                return skeletonReal();
+            // Otherwise the call keeps its place with a `{"dropped": …}` marker
+            // in its arguments. That is the form such a row has had since it was
+            // dropped, and replaying it keeps the cached prompt's bytes: a `full`
+            // row that was never removed, which `/ctx-flush` leaves when it marks
+            // queued drops `full` without asking whether the call can be removed,
+            // and a `ctx_reduce` drop whose call was absent when it applied. A
+            // new drop planned by planNewToolDrop keeps a call it cannot remove
+            // as `skeleton_real` instead, and a HARD fold converts such a row to
+            // `skeleton_real` when its call cannot be removed.
             const sentinel = `[dropped \u00a7${tagId}\u00a7]`;
             let any = false;
             for (const occ of occurrences) {
@@ -1262,8 +1576,11 @@ function buildAggregateTarget(
             }
             return null;
         },
-        wouldStrandConversationEnd(): boolean {
-            return conversationEnd?.wouldStrand(occurrences) ?? false;
+        wouldStrandConversationEnd(plannedRemovals): boolean {
+            return conversationEnd?.wouldStrand(occurrences, plannedRemovals) ?? false;
+        },
+        notePlannedRemoval(plannedRemovals): void {
+            for (const occ of occurrences) plannedRemovals.add(partKey(occ.part));
         },
         editMarker(): "truncated" | "absent" {
             // Edit-marker: preserve the tool_use input's filePath + a region
@@ -1287,7 +1604,28 @@ function buildAggregateTarget(
             }
             return any ? "truncated" : "absent";
         },
-        // Open invocations still belong to the current turn; only complete arcs reclaim.
+        // Admission for a new drop of this arc: false while the host already
+        // knows it cannot decide the arc's removal (a removal answer of
+        // "defer"). Asked without recording anything where the host can, since
+        // the drop may keep the call in place; on Pi the answer does not
+        // foresee whether a later write of the record succeeds (prepareRemoval
+        // finds that out).
+        prepareDrop: () =>
+            !occurrences.some(
+                (occ) =>
+                    (occ.part.wouldRemove ? occ.part.wouldRemove() : occ.part.canRemove?.()) ===
+                    "defer",
+            ),
+        // Prepare this arc's removal: on Pi this records the removal decision,
+        // and refuses (false) when that record cannot be written. Call it only
+        // for an arc that will be removed: the record is replayed into the
+        // call's native history item on every later pass.
+        prepareRemoval: () => !occurrences.some((occ) => occ.part.canRemove?.() === "defer"),
+        prepareReplayDrop: () => {
+            if (complete() && !requiresToolArcSkeleton) {
+                for (const occ of occurrences) occ.part.canRemove?.();
+            }
+        },
         canDrop: () => complete() && !occurrences.some((occ) => occ.part.hasUserAnswer?.()),
         requiresToolArcSkeleton,
         // Non-mutating read of the invocation input (the tool_use occurrence

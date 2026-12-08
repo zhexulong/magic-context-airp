@@ -93,6 +93,15 @@ function rowLabels(sectionTitle: string, overrides: Partial<StatusViewSource> = 
 }
 
 describe("status view model", () => {
+    test("shows the previous-project memory warning with its pasteable command", () => {
+        const text =
+            "2 memories stayed under this session's previous project. Nothing was moved.\nReview the merge first:\nnpx @cortexkit/magic-context@latest doctor merge-identities --from dir:old --to git:new\nIt shows what would move. Add --apply to move them.";
+        expect(view({ projectBindingWarning: text }).warnings).toContainEqual({
+            text,
+            tone: "warning",
+        });
+        expect(view().warnings).toEqual([]);
+    });
     test("shows dropped hidden-run variants as warnings", () => {
         expect(
             view({ hiddenVariantWarnings: ["variant 'medium' not offered by example/model"] })
@@ -403,6 +412,21 @@ describe("status view model", () => {
      * (issue 496).
      */
     describe("blocked background maintenance", () => {
+        test("shows live hidden-model quota skips beside background failures", () => {
+            const value =
+                "google/primary until 2026-10-10T04:46:40.000Z: provider said to retry later";
+            for (const compactionEnabled of [true, false]) {
+                const rows = view({
+                    hiddenModelSkips: [value],
+                    compactionEnabled,
+                }).sections.flatMap((section) => section.rows);
+                expect(rows.find((row) => row.label === "Hidden model quota")).toMatchObject({
+                    value,
+                    tone: "warning",
+                });
+            }
+        });
+
         test("shows a scheduled task's primary quota deadline in the status dialog", () => {
             const error =
                 "primary quota exhausted until 2026-10-08T03:40:04.275Z; account=private@example.com";

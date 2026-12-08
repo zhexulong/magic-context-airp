@@ -1,11 +1,18 @@
+import { createHash } from "node:crypto";
+
 import { estimateTokens } from "../../../hooks/magic-context/read-session-formatting";
 import { log } from "../../../shared/logger";
 import { sanitizeDiagnosticText } from "../../../shared/redaction";
-import { CHUNK_WINDOW_SAFETY_RATIO } from "../compartment-chunk-embedding";
+import {
+    CHUNK_WINDOW_SAFETY_RATIO,
+    DEFAULT_COMPARTMENT_CHUNK_MAX_INPUT_TOKENS,
+} from "../compartment-chunk-embedding";
 import type { EmbeddingFailure, EmbeddingFailureClass } from "./embedding-failure";
 import { getEmbeddingProviderIdentity } from "./embedding-identity";
 import { embeddingModelsMatch, resolveEmbeddingTextPrefixes } from "./embedding-model-match";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./embedding-provider";
+import { EmbeddingQueryTimeoutError } from "./embedding-query-deadline";
+import { INVALID_EMBEDDING_INDEX_MESSAGE, responseSlots } from "./embedding-response-slots";
 import { blockedEmbeddingEndpointReason } from "./embedding-ssrf";
 
 interface OpenAICompatibleEmbeddingProviderOptions {
@@ -22,6 +29,8 @@ interface OpenAICompatibleEmbeddingProviderOptions {
     documentPrefix?: string;
     /** Optional `truncate` body field (e.g. NVIDIA NIM 'NONE'/'START'/'END'). */
     truncate?: string;
+    /** Optional `dimensions` body field (Matryoshka output width). Omitted when unset. */
+    dimensions?: number;
     /** Maximum safe input tokens for chunk embeddings. */
     maxInputTokens?: number;
 }
@@ -37,36 +46,6 @@ interface EmbeddingResponseBody {
      *  they ACTUALLY ran, which can differ from the request when the requested
      *  model isn't loaded and the server substitutes a loaded one. */
     model?: string;
-}
-
-/**
- * Map each response item to the input it embeds. The OpenAI contract tags
- * every item with `index`, and a proxy may return items out of order, so the
- * tag wins over array position; storing a vector against the wrong text would
- * silently corrupt the index. Items without any `index` keep array order.
- * Returns null when the tags are partial, duplicated or out of range.
- */
-function responseSlots(items: readonly { index?: unknown }[], inputCount: number): number[] | null {
-    if (items.every((item) => item?.index === undefined)) {
-        return items.map((_, position) => position);
-    }
-    const slots: number[] = [];
-    const seen = new Set<number>();
-    for (const item of items) {
-        const index = item?.index;
-        if (
-            typeof index !== "number" ||
-            !Number.isInteger(index) ||
-            index < 0 ||
-            index >= inputCount ||
-            seen.has(index)
-        ) {
-            return null;
-        }
-        seen.add(index);
-        slots.push(index);
-    }
-    return slots;
 }
 
 function capEmbeddingInput(
@@ -129,9 +108,115 @@ export { embeddingModelsMatch } from "./embedding-model-match";
  *   - On success, we fully close and reset failure counters.
  */
 const FAILURE_THRESHOLD = 3;
-const FAILURE_WINDOW_MS = 60_000;
 const OPEN_DURATION_MS = 5 * 60_000;
 const FETCH_TIMEOUT_MS = 30_000;
+// Leave a full timeout of scheduling slack around three serial request starts.
+const FAILURE_WINDOW_MS = FAILURE_THRESHOLD * FETCH_TIMEOUT_MS;
+
+/**
+ * HTTP 429 handling. A rate limit means the endpoint is healthy but asking us
+ * to slow down, so it is back-pressure, not a failure: it never feeds the
+ * circuit breaker above. Instead the endpoint enters a cooldown:
+ *   - The cooldown length comes from `Retry-After` (delta-seconds or an HTTP
+ *     date), capped at RETRY_AFTER_CAP_MS. Without a usable header it is an
+ *     exponential backoff from RATE_LIMIT_BACKOFF_BASE_MS, doubled per
+ *     consecutive 429 and capped at RATE_LIMIT_BACKOFF_CAP_MS, plus up to
+ *     RATE_LIMIT_BACKOFF_JITTER of extra delay so separate processes spread out.
+ *   - Passage (stored-content) embeds come from background drains and backfills,
+ *     so they wait out each cooldown without sending anything and then resend
+ *     the same batch. They yield after eight 429 responses or caller abort,
+ *     leaving unfinished rows for a later sweep without tripping the breaker.
+ *   - Query embeds serve ctx_search and auto-search, which must stay fast: they
+ *     never wait. During a cooldown they return no vector at once, so that one
+ *     search runs lexical-only.
+ * The cooldown is shared by every provider instance that talks to the same
+ * endpoint with the same API key, because a quota belongs to the account, not
+ * to one project's provider instance.
+ */
+const RETRY_AFTER_CAP_MS = 60_000;
+const RATE_LIMIT_BACKOFF_BASE_MS = 1_000;
+const RATE_LIMIT_BACKOFF_CAP_MS = 30_000;
+const RATE_LIMIT_BACKOFF_JITTER = 0.25;
+
+interface RateLimitState {
+    /** Epoch ms before which no request may be sent to this endpoint. */
+    until: number;
+    /** 429s received since the last successful response; drives the backoff. */
+    consecutive: number;
+}
+
+const rateLimitStates = new Map<string, RateLimitState>();
+
+function rateLimitStateKey(endpoint: string, apiKey: string): string {
+    // Hash the key so the secret itself is never used as map state.
+    const keyHash = apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 16) : "";
+    return `${endpoint}\u0000${keyHash}`;
+}
+
+/**
+ * Delay requested by a `Retry-After` header, in ms, capped at
+ * RETRY_AFTER_CAP_MS. Returns null when the header is absent, unparseable, or
+ * asks for no delay at all, so the caller falls back to exponential backoff
+ * instead of retrying immediately.
+ */
+export function parseRetryAfterMs(value: string | null, nowMs: number): number | null {
+    const trimmed = value?.trim() ?? "";
+    if (!trimmed) return null;
+    let delayMs: number;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        delayMs = Number(trimmed) * 1_000;
+    } else {
+        const at = Date.parse(trimmed);
+        if (!Number.isFinite(at)) return null;
+        delayMs = at - nowMs;
+    }
+    if (!(delayMs > 0)) return null;
+    return Math.min(Math.ceil(delayMs), RETRY_AFTER_CAP_MS);
+}
+
+/**
+ * Backoff for a 429 without a usable `Retry-After`. `consecutive` counts the
+ * 429s already seen in this streak (0 for the first). The result lies in
+ * [nominal, nominal * (1 + jitter)] with nominal = 1 s * 2^consecutive, and
+ * never exceeds RATE_LIMIT_BACKOFF_CAP_MS.
+ */
+export function rateLimitBackoffMs(
+    consecutive: number,
+    random: () => number = Math.random,
+): number {
+    const exponent = Math.min(Math.max(0, Math.floor(consecutive)), 30);
+    const nominal = Math.min(RATE_LIMIT_BACKOFF_CAP_MS, RATE_LIMIT_BACKOFF_BASE_MS * 2 ** exponent);
+    const jitter = Math.min(1, Math.max(0, random())) * RATE_LIMIT_BACKOFF_JITTER;
+    return Math.min(RATE_LIMIT_BACKOFF_CAP_MS, Math.round(nominal * (1 + jitter)));
+}
+
+/** Resolves true after `ms`, or false as soon as `signal` aborts. */
+function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve(false);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(true);
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
+}
+
+/** Marker returned by a single request attempt that hit HTTP 429. */
+const RATE_LIMITED = Symbol("rate-limited");
+
+/**
+ * Unset max_input_tokens falls back to the 512-token chunk default, which was
+ * sized for the bundled local model (Xenova/all-MiniLM-L6-v2 accepts at most
+ * 512 tokens). Remote models usually accept far more, and the default cannot
+ * change silently because max_input_tokens is part of every stored chunk
+ * identity. So warn once per endpoint and model instead.
+ */
+const maxInputTokensWarnings = new Set<string>();
 
 type CircuitState = "closed" | "open" | "half_open";
 
@@ -147,6 +232,8 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
     private readonly queryPrefix: string;
     private readonly documentPrefix: string;
     private readonly truncate: string;
+    /** Requested output width; `undefined` leaves the endpoint default in place. */
+    private readonly dimensions: number | undefined;
     private initialized = false;
 
     // Circuit breaker state (per provider instance — resets when config
@@ -164,6 +251,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
      *  circuits as if the circuit were still OPEN. */
     private halfOpenProbeInFlight = false;
     private queryTruncationLogged = false;
+    private readonly rateLimitKey: string;
 
     constructor(options: OpenAICompatibleEmbeddingProviderOptions) {
         this.endpoint = normalizeEndpoint(options.endpoint);
@@ -179,10 +267,27 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
         this.queryPrefix = prefixes.queryPrefix;
         this.documentPrefix = prefixes.documentPrefix;
         this.truncate = options.truncate?.trim() ?? "";
-        this.maxInputTokens =
-            typeof options.maxInputTokens === "number" && Number.isFinite(options.maxInputTokens)
-                ? Math.max(1, Math.floor(options.maxInputTokens))
-                : 512;
+        this.dimensions =
+            typeof options.dimensions === "number" &&
+            Number.isInteger(options.dimensions) &&
+            options.dimensions > 0
+                ? options.dimensions
+                : undefined;
+        this.rateLimitKey = rateLimitStateKey(this.endpoint, this.apiKey);
+        const maxInputTokensSet =
+            typeof options.maxInputTokens === "number" && Number.isFinite(options.maxInputTokens);
+        this.maxInputTokens = maxInputTokensSet
+            ? Math.max(1, Math.floor(options.maxInputTokens as number))
+            : DEFAULT_COMPARTMENT_CHUNK_MAX_INPUT_TOKENS;
+        if (!maxInputTokensSet && this.endpoint && this.model) {
+            const warningKey = `${this.endpoint}\u0000${this.model}`;
+            if (!maxInputTokensWarnings.has(warningKey)) {
+                maxInputTokensWarnings.add(warningKey);
+                log(
+                    `[magic-context] embedding.max_input_tokens is not set for openai-compatible model "${sanitizeDiagnosticText(this.model)}"; chunk embeddings use the ${DEFAULT_COMPARTMENT_CHUNK_MAX_INPUT_TOKENS}-token default, which is sized for the bundled local model and splits history into small pieces. Set embedding.max_input_tokens to the model's input limit (changing it re-embeds stored chunks once).`,
+                );
+            }
+        }
         this.modelId = getEmbeddingProviderIdentity({
             provider: "openai-compatible",
             endpoint: this.endpoint,
@@ -200,6 +305,10 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
             // over-long input embeds). A missing field here makes the provider
             // write under a different model_id than reads/GC resolve.
             ...(this.truncate ? { truncate: this.truncate } : {}),
+            // dimensions selects the vector subspace and MUST mirror
+            // getEmbeddingProviderIdentity, or writes land under a model_id that
+            // reads/GC never resolve.
+            ...(this.dimensions ? { dimensions: this.dimensions } : {}),
         });
     }
 
@@ -288,6 +397,39 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
             return Array.from({ length: texts.length }, () => null);
         }
 
+        // Queries never wait and a 429 never reaches the circuit breaker.
+        // Passage batches yield after eight rate-limited responses so a provider
+        // outage cannot monopolize a background maintenance sweep indefinitely.
+        const isQuery = purpose === "query";
+        let rateLimitedResponses = 0;
+        for (;;) {
+            if (Date.now() < this.rateLimit.until) {
+                if (isQuery) return Array.from({ length: texts.length }, () => null);
+                if (!(await this.waitForRateLimitCooldown(signal))) {
+                    return Array.from({ length: texts.length }, () => null);
+                }
+            }
+            const outcome = await this.requestOnce(texts, requestTexts, signal, purpose);
+            if (outcome !== RATE_LIMITED) return outcome;
+            if (isQuery) return Array.from({ length: texts.length }, () => null);
+            if (++rateLimitedResponses >= 8)
+                return Array.from({ length: texts.length }, () => null);
+        }
+    }
+
+    /**
+     * Send one embeddings request through the circuit breaker. `texts` are the
+     * caller's inputs (one result slot each) and `requestTexts` the prefixed,
+     * capped strings actually sent. Returns the vectors (null where unusable),
+     * or RATE_LIMITED when the endpoint answered HTTP 429; the cooldown is
+     * already recorded and the breaker is untouched.
+     */
+    private async requestOnce(
+        texts: string[],
+        requestTexts: string[],
+        signal: AbortSignal | undefined,
+        purpose: EmbeddingPurpose | undefined,
+    ): Promise<(Float32Array | null)[] | typeof RATE_LIMITED> {
         // Circuit check — and, if transitioning to half-open, claim the probe slot.
         // Both the claim AND the AbortController setup run inside try/finally so
         // that the half-open probe slot is guaranteed to be released even if any
@@ -299,6 +441,8 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
         let internalController: AbortController | undefined;
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         let onOuterAbort: (() => void) | undefined;
+        let rateLimitedResponse = false;
+        const requestStartedAt = Date.now();
 
         try {
             const claim = this.claimProbeOrShortCircuit();
@@ -312,7 +456,26 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
             // dangling for the full 30s FETCH_TIMEOUT_MS.
             internalController = new AbortController();
             timeoutHandle = setTimeout(() => internalController?.abort(), FETCH_TIMEOUT_MS);
-            onOuterAbort = () => internalController?.abort();
+            onOuterAbort = () => {
+                if (signal?.reason instanceof EmbeddingQueryTimeoutError && !rateLimitedResponse) {
+                    // Search can return keyword results before fetch rejects, so
+                    // count its endpoint timeout synchronously with the abort.
+                    const timeoutMs = signal.reason.timeoutMs;
+                    log(
+                        `[magic-context] openai-compatible embedding request timed out after ${timeoutMs}ms`,
+                    );
+                    this.recordFailure(
+                        requestStartedAt,
+                        isProbe,
+                        this.failure(
+                            "transport_error",
+                            `request timed out after ${timeoutMs}ms`,
+                            true,
+                        ),
+                    );
+                }
+                internalController?.abort();
+            };
             if (signal) {
                 signal.addEventListener("abort", onOuterAbort, { once: true });
             }
@@ -333,6 +496,9 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                     // unaffected.
                     ...(inputTypeForRequest ? { input_type: inputTypeForRequest } : {}),
                     ...(this.truncate ? { truncate: this.truncate } : {}),
+                    // Standard OpenAI field (text-embedding-3-*, Matryoshka models
+                    // such as Qwen3-Embedding). Omitted when unset.
+                    ...(this.dimensions ? { dimensions: this.dimensions } : {}),
                 }),
                 // SSRF: refuse to FOLLOW redirects. The pre-flight SSRF check only
                 // validates the configured endpoint; default redirect-follow would
@@ -343,17 +509,29 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 signal: internalController.signal,
             });
 
+            if (response.status === 429) {
+                rateLimitedResponse = true;
+                // Drain the body so the connection can be reused. Its content
+                // is not needed: every 429 is handled the same way.
+                await response.text().catch(() => "");
+                this.noteRateLimit(response.headers.get("retry-after"));
+                return RATE_LIMITED;
+            }
+
             if (!response.ok) {
                 const excerpt = await response.text().catch(() => "");
+                // The query deadline already counted an aborted body read; a
+                // caller cancellation must not become an HTTP failure either.
+                if (signal?.aborted) return Array.from({ length: texts.length }, () => null);
                 const failure = this.failure(
                     "http_error",
                     `HTTP ${response.status} from endpoint${this.bodyExcerpt(excerpt)}`,
-                    response.status >= 500 || response.status === 408 || response.status === 429,
+                    response.status >= 500 || response.status === 408,
                 );
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
                 return Array.from({ length: texts.length }, () => null);
             }
 
@@ -367,7 +545,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
                 return Array.from({ length: texts.length }, () => null);
             }
             let body: EmbeddingResponseBody;
@@ -382,7 +560,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
                 return Array.from({ length: texts.length }, () => null);
             }
             // Model-substitution guard. A local server (LMStudio/Ollama) can
@@ -402,6 +580,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                     this.modelMismatchLogged = true;
                 }
                 this.recordFailure(
+                    requestStartedAt,
                     isProbe,
                     this.failure(
                         "substitution_rejected",
@@ -422,7 +601,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
                 return Array.from({ length: texts.length }, () => null);
             }
             if (body.data.length === 0) {
@@ -430,7 +609,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
                 return Array.from({ length: texts.length }, () => null);
             }
 
@@ -438,13 +617,13 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
             if (!slots) {
                 const failure = this.failure(
                     "invalid_envelope",
-                    "response data[].index values were missing, duplicated or out of range",
+                    INVALID_EMBEDDING_INDEX_MESSAGE,
                     false,
                 );
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
                 return Array.from({ length: texts.length }, () => null);
             }
             const results: (Float32Array | null)[] = Array.from(
@@ -459,6 +638,29 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 }
             });
 
+            // Returned-width enforcement. When a width was requested, a vector
+            // of any other length is from a different vector space (a gateway
+            // that ignores `dimensions` returns the model default). Storing it
+            // would mix widths under one model_id, and cosineSimilarity returns
+            // 0 for mismatched lengths — recall silently collapses instead of
+            // failing. Reject the whole batch as a non-retryable config error.
+            if (this.dimensions !== undefined) {
+                const requested = this.dimensions;
+                const returned = results.find((r) => r !== null && r.length !== requested)?.length;
+                if (returned !== undefined) {
+                    const failure = this.failure(
+                        "invalid_envelope",
+                        `requested dimensions=${requested} but endpoint returned ${returned}-dim vectors; the endpoint may not support the dimensions parameter for this model`,
+                        false,
+                    );
+                    log(
+                        `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
+                    );
+                    this.recordFailure(requestStartedAt, isProbe, failure);
+                    return Array.from({ length: texts.length }, () => null);
+                }
+            }
+
             // A response with no usable vectors is still a failure — the
             // endpoint is up but not actually embedding.
             if (results.every((r) => r === null)) {
@@ -470,7 +672,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
             } else {
                 this.recordSuccess();
             }
@@ -485,9 +687,10 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 // Distinguish outer-caller abort (not our problem — don't penalize
                 // the endpoint) from our internal timeout (endpoint is slow).
                 if (signal?.aborted) {
-                    // Caller gave up. Don't count this against the endpoint.
-                    // Half-open probe slot is released without state change so
-                    // the next real call can probe again.
+                    // Caller cancellation is uncounted; a search budget expiry
+                    // was already counted by onOuterAbort.
+                    // On caller cancellation the half-open probe slot is released
+                    // without state change, so the next real call can probe again.
                 } else {
                     log(
                         `[magic-context] openai-compatible embedding request timed out after ${FETCH_TIMEOUT_MS}ms`,
@@ -497,7 +700,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                         `request timed out after ${FETCH_TIMEOUT_MS}ms`,
                         true,
                     );
-                    this.recordFailure(isProbe, failure);
+                    this.recordFailure(requestStartedAt, isProbe, failure);
                 }
             } else {
                 const detail = error instanceof Error ? error.message : String(error);
@@ -509,7 +712,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
                 log(
                     `[magic-context] openai-compatible embedding request failed: ${failure.reason}`,
                 );
-                this.recordFailure(isProbe, failure);
+                this.recordFailure(requestStartedAt, isProbe, failure);
             }
             return Array.from({ length: texts.length }, () => null);
         } finally {
@@ -531,6 +734,46 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
 
     isLoaded(): boolean {
         return this.initialized;
+    }
+
+    /** Cooldown shared with every provider on the same endpoint and API key. */
+    private get rateLimit(): RateLimitState {
+        let state = rateLimitStates.get(this.rateLimitKey);
+        if (!state) {
+            state = { until: 0, consecutive: 0 };
+            rateLimitStates.set(this.rateLimitKey, state);
+        }
+        return state;
+    }
+
+    /** Sleep until the shared cooldown ends; false if the caller aborts first. */
+    private async waitForRateLimitCooldown(signal?: AbortSignal): Promise<boolean> {
+        // Loop because a concurrent 429 can extend the cooldown while we sleep.
+        for (;;) {
+            const remaining = this.rateLimit.until - Date.now();
+            if (remaining <= 0) return true;
+            if (!(await sleepUnlessAborted(remaining, signal))) return false;
+        }
+    }
+
+    /** Start or extend the shared cooldown after an HTTP 429. */
+    private noteRateLimit(retryAfter: string | null): void {
+        const state = this.rateLimit;
+        const now = Date.now();
+        const headerDelayMs = parseRetryAfterMs(retryAfter, now);
+        const delayMs = headerDelayMs ?? rateLimitBackoffMs(state.consecutive);
+        state.consecutive += 1;
+        const alreadyCoolingDown = now < state.until;
+        state.until = Math.max(state.until, now + delayMs);
+        const seconds = Math.ceil(delayMs / 1_000);
+        // A rate limit is not a failed embedding; leave the last real failure
+        // untouched. One line per cooldown: a 429 that only extends a running cooldown
+        // (concurrent requests sent before it began) stays quiet.
+        if (!alreadyCoolingDown) {
+            log(
+                `[magic-context] openai-compatible embedding rate limited (HTTP 429): pausing requests for ${seconds}s (${headerDelayMs !== null ? "Retry-After" : "backoff"}); background embedding resumes after the pause and searches run lexical-only until then`,
+            );
+        }
     }
 
     /**
@@ -579,7 +822,11 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
         return excerpt ? `: ${excerpt}` : "";
     }
 
-    private recordFailure(isProbe: boolean, failure?: EmbeddingFailure): void {
+    private recordFailure(
+        requestStartedAt: number,
+        isProbe: boolean,
+        failure?: EmbeddingFailure,
+    ): void {
         if (failure) this.lastFailureReason = failure;
         if (isProbe) {
             // Canonical half-open: single probe failure re-opens the circuit.
@@ -595,9 +842,11 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
         }
 
         const now = Date.now();
-        const cutoff = now - FAILURE_WINDOW_MS;
-        this.failureTimes = this.failureTimes.filter((t) => t > cutoff);
-        this.failureTimes.push(now);
+        // Compare request starts, not completions: slow failures must accumulate
+        // even when each request spends its full timeout waiting for the endpoint.
+        const cutoff = requestStartedAt - FAILURE_WINDOW_MS;
+        this.failureTimes = this.failureTimes.filter((t) => t >= cutoff);
+        this.failureTimes.push(requestStartedAt);
 
         if (this.failureTimes.length >= FAILURE_THRESHOLD) {
             this.circuitOpenUntil = now + OPEN_DURATION_MS;
@@ -621,6 +870,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
         this.circuitOpenUntil = 0;
         this.openLogged = false;
         this.lastFailureReason = null;
+        this.rateLimit.consecutive = 0;
     }
 
     getLastFailureReason(): EmbeddingFailure | null {
@@ -639,6 +889,9 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
     _getFailureCount(): number {
         return this.failureTimes.length;
     }
+    _getRateLimitedUntil(): number {
+        return this.rateLimit.until;
+    }
     _resetCircuit(): void {
         this.failureTimes = [];
         this.circuitOpenUntil = 0;
@@ -646,4 +899,10 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
         this.halfOpenProbeInFlight = false;
         this.lastFailureReason = null;
     }
+}
+
+/** Test-only: forget shared rate-limit cooldowns and one-shot startup warnings. */
+export function _resetOpenAICompatibleEmbeddingStateForTests(): void {
+    rateLimitStates.clear();
+    maxInputTokensWarnings.clear();
 }

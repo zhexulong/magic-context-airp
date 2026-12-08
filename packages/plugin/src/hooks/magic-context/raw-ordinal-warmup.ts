@@ -25,7 +25,10 @@ import type {
 import { registerExitAbort } from "../../shared/exit-abort-registry";
 import type { HarnessId } from "../../shared/harness";
 import { log } from "../../shared/logger";
+import { type createReusableWorkerScope, reuseWorker } from "../../shared/reusable-worker";
 import { type Database, getSqliteDatabasePath, releaseIndexOwner } from "../../shared/sqlite";
+import { createWorkerShutdown, type WorkerShutdown } from "../../shared/worker-shutdown";
+import type { HistorianRead } from "./raw-historian-read";
 import {
     countRawSessionMessageOrdinalsFromDb,
     getRawSessionSummaryEpoch,
@@ -37,6 +40,7 @@ import {
 } from "./read-session-raw";
 
 export interface RawOrdinalWarmupInput {
+    v2ArchiveReader?: boolean;
     path: string;
     sessionId: string;
     tagRatio?: number;
@@ -46,8 +50,26 @@ export interface RawOrdinalWarmupInput {
     previous?: RawSessionSummaryScan;
     harness?: HarnessId;
     indexCancellation?: SharedArrayBuffer;
+    /** Shared cancellation checked after imports, before the worker opens its SQLite connection. */
+    openCancellation?: SharedArrayBuffer;
     indexCoordination?: SharedArrayBuffer;
     indexOwner?: number;
+    /** Ordinals whose message ids the worker reads exactly (see raw-exact-ordinal-read.ts). */
+    exactOrdinalIds?: number[];
+    v2HistorianRead?: HistorianRead;
+    ftsRowidBackfill?: boolean;
+    /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
+    /** Archive rendering uses explicit store paths; workers never discover a host store. */
+    searchArchive?: {
+        start: number;
+        end: number;
+        tokenBudget: number;
+        archiveOnly: boolean;
+        rawPath: string | null;
+        rawIds?: Array<[string, number]>;
+        liveTailAfter?: number;
+    };
 }
 
 export type RawOrdinalWarmupReply =
@@ -56,7 +78,11 @@ export type RawOrdinalWarmupReply =
     | { kind: "tag-summary"; summary: TagOwnerSummary }
     | { kind: "tag-delta"; delta: TagOwnerDelta }
     | { kind: "indexed"; inserted: boolean; measurements?: IndexWorkerMeasurements }
-    | { kind: "error"; error: string };
+    | { kind: "exact-ordinal-ids"; ids: Array<[number, string | null]> }
+    | { kind: "v2-historian"; payload: string }
+    | { kind: "search-archive"; text: string | null }
+    | { kind: "fts-rowid-backfill"; checkpointFullfsync?: number }
+    | { kind: "error"; error: string; code?: string; errcode?: number };
 
 /**
  * "warm": this connection has valid rank checkpoints. "failed": the
@@ -75,16 +101,26 @@ export type RawOrdinalWarmupFailureReason =
 
 export interface RawOrdinalWarmupOptions {
     entry?: URL;
+    signal?: AbortSignal;
     /** @deprecated File stores always scan off-thread; retained for old callers. */
     inThreadMaxRows?: number;
     acceptMs?: number;
     resultMs?: number;
+    scope?: ReturnType<typeof createReusableWorkerScope>;
 }
 
 /** Thread start only: the worker reports before loading any module. */
 const ACCEPT_TIMEOUT_MS = 2_000;
 /** A cold scan of a session of hundreds of thousands of messages on a large store. */
 const RESULT_TIMEOUT_MS = 10 * 60_000;
+/**
+ * How long a stopped warm-up may take to close its connections and exit before
+ * it is terminated. The worker reads the close request between awaits: an index
+ * chunk waits at most its 250 ms busy timeout and then writes a
+ * short batch. A single summary scan cannot be interrupted; one still running
+ * after this is terminated, as every stopped warm-up was before.
+ */
+const WARMUP_CLOSE_DEADLINE_MS = 2_000;
 const FAILURE_BACKOFF_MS = 5 * 60_000;
 
 const inFlight = new Map<string, SharedScan>();
@@ -136,23 +172,24 @@ export function runSessionWarmupWorker(
 ): Promise<WorkerResult> {
     ensureExitHook();
     return new Promise((resolve) => {
+        const openCancellation = new Int32Array(
+            new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+        );
         let worker: Worker | undefined;
+        let shutdown: WorkerShutdown | undefined;
         let deadline: ReturnType<typeof setTimeout> | undefined;
         let settled = false;
-        const finish = (
-            result:
-                | { scan: RawSessionSummaryScan }
-                | { summary: TagOwnerSummary }
-                | { delta: TagOwnerDelta }
-                | { inserted: boolean; measurements?: IndexWorkerMeasurements }
-                | { failure: RawOrdinalWarmupFailureReason; detail: string },
-        ) => {
+        const finish = (result: WorkerResult) => {
             if (settled) return;
             settled = true;
+            // Worker termination is asynchronous; publish cancellation before requesting it.
+            Atomics.store(openCancellation, 0, 1);
             clearTimeout(deadline);
+            options.signal?.removeEventListener("abort", abort);
             if (worker) {
+                worker.off("online", startDeadline);
                 activeWorkers.delete(worker);
-                const stopped = worker.terminate();
+                const stopped = shutdown?.close() ?? worker.terminate();
                 worker.unref();
                 void stopped.finally(() => {
                     releaseIndexOwner(input);
@@ -171,8 +208,30 @@ export function runSessionWarmupWorker(
             );
             deadline.unref?.();
         };
+        const startDeadline = () => {
+            if (!settled) arm("not-accepted", options.acceptMs ?? ACCEPT_TIMEOUT_MS);
+        };
+        const abort = () => finish({ failure: "stopped", detail: "stopped" });
+        if (options.signal?.aborted) {
+            abort();
+            return;
+        }
+        options.signal?.addEventListener("abort", abort, { once: true });
         try {
-            worker = new Worker(options.entry ?? defaultEntry(), { workerData: input });
+            worker = inRootAsyncContext(() =>
+                options.entry
+                    ? new Worker(options.entry, {
+                          workerData: { ...input, openCancellation: openCancellation.buffer },
+                      })
+                    : (options.scope?.reuse ?? reuseWorker)(defaultEntry(), {
+                          workerData: {
+                              ...input,
+                              job: rawWorkerJobKind(input),
+                              openCancellation: openCancellation.buffer,
+                          },
+                      }),
+            );
+            shutdown = createWorkerShutdown(worker, "raw-ordinal-warmup", WARMUP_CLOSE_DEADLINE_MS);
         } catch (error) {
             finish({ failure: "start-failed", detail: String(error) });
             return;
@@ -180,7 +239,10 @@ export function runSessionWarmupWorker(
         // Never keep the host process alive for a warm-up.
         worker.unref();
         activeWorkers.set(worker, (failure) => finish({ failure, detail: "stopped" }));
-        arm("not-accepted", options.acceptMs ?? ACCEPT_TIMEOUT_MS);
+        // Pool wait time is not thread startup. Arm the startup watchdog only
+        // when this job is dispatched to its thread, not while it is queued.
+        if (options.entry) startDeadline();
+        else worker.once("online", startDeadline);
         worker.on("message", (reply: RawOrdinalWarmupReply) => {
             if (reply.kind === "accepted") arm("no-result", options.resultMs ?? RESULT_TIMEOUT_MS);
             else if (reply.kind === "scan") finish({ scan: reply.scan });
@@ -188,11 +250,32 @@ export function runSessionWarmupWorker(
             else if (reply.kind === "tag-delta") finish({ delta: reply.delta });
             else if (reply.kind === "indexed")
                 finish({ inserted: reply.inserted, measurements: reply.measurements });
-            else finish({ failure: "worker-error", detail: reply.error });
+            else if (reply.kind === "exact-ordinal-ids") finish({ exactOrdinalIds: reply.ids });
+            else if (reply.kind === "v2-historian") finish({ v2Historian: reply.payload });
+            else if (reply.kind === "search-archive") finish({ searchArchive: reply.text });
+            else if (reply.kind === "fts-rowid-backfill")
+                finish({ ftsRowidBackfill: true, checkpointFullfsync: reply.checkpointFullfsync });
+            else
+                finish({
+                    failure: "worker-error",
+                    detail: reply.error,
+                    code: reply.code,
+                    errcode: reply.errcode,
+                });
         });
         worker.on("error", (error) => finish({ failure: "worker-error", detail: String(error) }));
         worker.on("exit", (code) => finish({ failure: "exited", detail: `exit code ${code}` }));
     });
+}
+
+function rawWorkerJobKind(input: RawOrdinalWarmupInput): string {
+    if (input.v2HistorianRead) return "v2-historian";
+    if (input.ftsRowidBackfill) return "fts-rowid-backfill";
+    if (input.searchArchive) return "search-archive";
+    if (input.exactOrdinalIds) return "exact-ordinal-ids";
+    if (input.indexMessage) return "index-message";
+    if (input.tagRatio !== undefined) return input.tagState ? "tag-delta" : "tag-summary";
+    return "ordinal-scan";
 }
 
 /**
@@ -288,7 +371,11 @@ type WorkerResult =
     | { summary: TagOwnerSummary }
     | { delta: TagOwnerDelta }
     | { inserted: boolean; measurements?: IndexWorkerMeasurements }
-    | { failure: RawOrdinalWarmupFailureReason; detail: string };
+    | { exactOrdinalIds: Array<[number, string | null]> }
+    | { v2Historian: string }
+    | { searchArchive: string | null }
+    | { ftsRowidBackfill: true; checkpointFullfsync?: number }
+    | { failure: RawOrdinalWarmupFailureReason; detail: string; code?: string; errcode?: number };
 
 /** One worker scan of a store and session, shared by every connection that asks meanwhile. */
 interface SharedScan {
@@ -311,3 +398,5 @@ function recordFailure(
         `[magic-context] WARN canonical ordinal warm-up failed for ${sessionId} (${failure}: ${detail}); counts remain bounded and callers must defer or retry`,
     );
 }
+
+import { inRootAsyncContext } from "../../shared/sqlite";

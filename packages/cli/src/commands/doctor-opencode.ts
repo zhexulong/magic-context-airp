@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadPluginConfig } from "@magic-context/core/config";
 import { isCompactionEnabled } from "@magic-context/core/config/agent-disable";
@@ -30,7 +30,6 @@ import {
     formatShadowBackfillStall,
     listShadowBackfillStalls,
 } from "@magic-context/core/features/magic-context/shadow-backfill-state";
-import { getLiveMigrationBlockingProcesses } from "@magic-context/core/features/magic-context/storage-db";
 import {
     AUTO_UPDATE_CHECK_STATE_FILENAME,
     isUpdaterPinnedSpec,
@@ -41,8 +40,13 @@ import { fixConflicts } from "@magic-context/core/shared/conflict-fixer";
 import {
     getMagicContextStorageDir,
     getMagicContextStorageResolution,
+    isMagicContextStorageOutsideEngram,
 } from "@magic-context/core/shared/data-path";
 import { parseJsoncRecovering } from "@magic-context/core/shared/jsonc-parser";
+import {
+    resolveNpmRegistryUrl,
+    resolveUserNpmrcPath,
+} from "@magic-context/core/shared/npm-registry";
 import {
     formatOpenCodeDbDoctorLine,
     type OpenCodeDbPathResolution,
@@ -52,6 +56,7 @@ import {
 } from "@magic-context/core/shared/opencode-db-path";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { ensureTuiPluginEntry } from "@magic-context/core/shared/tui-config";
+import { scanCheckpointInstructionEstimates } from "@magic-context/core/v2/checkpoint-instruction-status";
 import { parse, stringify } from "comment-json";
 import {
     isDevPathPluginEntry,
@@ -67,7 +72,11 @@ import {
     UnsupportedSchemaVersionError,
 } from "../lib/database-access";
 import { formatDatabaseRepairGuidance } from "../lib/database-repair-guidance";
-import { collectDiagnostics, type DiagnosticReport } from "../lib/diagnostics-opencode";
+import {
+    type CollectDiagnosticsOptions,
+    collectDiagnostics,
+    type DiagnosticReport,
+} from "../lib/diagnostics-opencode";
 import {
     checkLocalEmbeddingRuntime,
     formatLocalEmbeddingRuntimeDoctorWarning,
@@ -76,6 +85,7 @@ import {
     isLocalEmbeddingRuntimeBroken,
 } from "../lib/embedding-runtime";
 import { formatGithubIssueFallback, submitGithubIssue } from "../lib/github-issue";
+import { checkHostSqliteRuntimes, type HostSqliteLogSource } from "../lib/host-sqlite-runtime";
 import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-opencode";
 import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
@@ -88,7 +98,7 @@ import {
 } from "../lib/opencode-helpers";
 import {
     describeUnusedOpenCodePluginCache,
-    getOpenCodePluginCacheRoots,
+    getOpenCodeLoadedPluginInstallRoots,
     OPENCODE_PLUGIN_ENTRY_WITH_VERSION as PLUGIN_ENTRY_WITH_VERSION,
     OPENCODE_PLUGIN_NAME as PLUGIN_NAME,
 } from "../lib/opencode-plugin-cache";
@@ -101,7 +111,9 @@ import {
     sanitizeDiagnosticText,
     sanitizePathString,
 } from "../lib/redaction";
+import { rerankConfigSummary } from "../lib/rerank-summary";
 import {
+    checkLiveStorageVersionFence,
     checkStorageVersionFence,
     formatStorageVersions,
     readStorageVersions,
@@ -124,6 +136,7 @@ import {
     listDanglingCompartmentBoundaries,
 } from "./doctor-compartment-boundaries";
 import { reportUnresolvedHarnessRelabel } from "./doctor-harness-relabel";
+import { checkOpenCodeBackgroundCompaction } from "./doctor-opencode-background-compaction";
 import {
     clearPluginCache,
     type OpenCodePluginConfigUse,
@@ -140,6 +153,7 @@ import {
     checkOpenCodeV2PluginCache,
     compareSemverPrecedence,
     configuredOpenCodeV2DistTag,
+    type OpenCodeV2CacheResult,
     openCodeHostDatabaseFiles,
     reportOpenCodeV2PluginCache,
 } from "./doctor-opencode2-cache";
@@ -184,7 +198,8 @@ export function findUndeclaredConfiguredVariants(
     catalog: ReturnType<typeof parseOpenCodeModelCatalog>,
 ): Array<{ agent: string; model: string; variant: string }> {
     return configured.filter((entry) => {
-        const [providerID, id] = entry.model.split("/", 2);
+        const [providerID, ...modelParts] = entry.model.split("/");
+        const id = modelParts.join("/");
         const model = catalog.find((item) => item.providerID === providerID && item.id === id);
         return model !== undefined && !Object.hasOwn(model.variants, entry.variant);
     });
@@ -201,7 +216,8 @@ export function findUnknownConfiguredModels(
     catalog: ReturnType<typeof parseOpenCodeModelCatalog>,
 ): Array<{ agent: string; model: string; fallback: boolean; unknown: "provider" | "model" }> {
     return configured.flatMap((entry): Array<typeof entry & { unknown: "provider" | "model" }> => {
-        const [providerID, id] = entry.model.split("/", 2);
+        const [providerID, ...modelParts] = entry.model.split("/");
+        const id = modelParts.join("/");
         if (!catalog.some((item) => item.providerID === providerID)) {
             return [{ ...entry, unknown: "provider" as const }];
         }
@@ -494,7 +510,7 @@ async function fetchNpmLatest(
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const res = await fetch(
-                `${resolveNpmRegistryUrl()}/${pkg}/${encodeURIComponent(distTag)}`,
+                `${resolveNpmRegistryUrl(process.env, { packageName: pkg })}/${pkg}/${encodeURIComponent(distTag)}`,
                 {
                     signal: controller.signal,
                     headers: { Accept: "application/json" },
@@ -511,15 +527,7 @@ async function fetchNpmLatest(
     }
 }
 
-/**
- * Registry doctor asks for the latest version. OpenCode installs plugins through
- * npm's own config loader, which honours `npm_config_registry`; reading the
- * same variable keeps doctor's "latest" equal to what the host would install.
- */
-export function resolveNpmRegistryUrl(env: NodeJS.ProcessEnv = process.env): string {
-    const configured = (env.npm_config_registry ?? env.NPM_CONFIG_REGISTRY)?.trim();
-    return (configured || "https://registry.npmjs.org").replace(/\/+$/, "");
-}
+export { resolveNpmRegistryUrl };
 
 /** Self-version with src/dist layout fallback. */
 function getSelfVersion(): string {
@@ -549,10 +557,7 @@ export function describeAutoUpdateStall(
 }
 
 export function getUserNpmrcPath(): string {
-    const custom = process.env.NPM_CONFIG_USERCONFIG?.trim();
-    if (custom) return custom;
-    const home = process.env.HOME?.trim();
-    return join(home || homedir(), ".npmrc");
+    return resolveUserNpmrcPath();
 }
 
 export function collectNpmReleaseAgeWarnings(): string[] {
@@ -609,14 +614,114 @@ function openBrowser(url: string): void {
     }
 }
 
+export interface IssuePluginFreshness {
+    /** Newest published plugin version per dist-tag that was fetched (`latest`, `beta`, ...). */
+    npmVersions: Record<string, string>;
+    /** OpenCode 2's stale-install check, run without `--fix` so nothing is removed. */
+    openCode2?: OpenCodeV2CacheResult;
+}
+
+export interface IssuePluginFreshnessDeps {
+    fetchNpmLatest?: (pkg: string, distTag?: string) => Promise<string | null>;
+}
+
+/**
+ * The outdated-install check plain doctor runs, without removing anything:
+ * fetch the newest published version of the tag the configured entry follows
+ * and compare OpenCode 2's cached install with it. OpenCode 1 has no such
+ * check in plain doctor (it clears an outdated copy instead), so only the
+ * fetched versions are returned for it, for the issue body. Skipped, like the
+ * plain doctor's cache steps, when the config does not register Magic Context.
+ */
+export async function checkPluginFreshnessForIssue(
+    deps: IssuePluginFreshnessDeps = {},
+): Promise<IssuePluginFreshness> {
+    const fetchLatest = deps.fetchNpmLatest ?? fetchNpmLatest;
+    const paths = detectConfigPaths();
+    if (paths.opencodeConfigFormat === "none") return { npmVersions: {} };
+    let config: Record<string, unknown> | undefined;
+    try {
+        config = parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<string, unknown>;
+    } catch {
+        // An unreadable config cannot show the plugin is absent; check as plain doctor does.
+    }
+    const configDir = dirname(paths.opencodeConfig);
+    if (config && !isOpenCodePluginRegistered(config, configDir)) return { npmVersions: {} };
+
+    const npmVersions: Record<string, string> = {};
+    const latest = await fetchLatest(PLUGIN_NAME);
+    if (latest) npmVersions.latest = latest;
+    const distTag = configuredOpenCodeV2DistTag(config);
+    if (distTag) {
+        const tagged = await fetchLatest(PLUGIN_NAME, distTag);
+        if (tagged) npmVersions[distTag] = tagged;
+    }
+    const openCode2 = checkOpenCodeV2PluginCache({
+        latestVersion: npmVersions[distTag ?? "latest"] ?? null,
+        distTag,
+        hostFiles: [],
+        referencedSpecs: config
+            ? readOpenCodePluginConfigUse(config, configDir).referencedSpecs.opencode2
+            : undefined,
+    });
+    return { npmVersions, openCode2 };
+}
+
+export interface IssueFlowDeps {
+    collectDiagnostics: (options?: CollectDiagnosticsOptions) => Promise<DiagnosticReport>;
+    /** Defaults to the real check; tests pass a fake npm lookup through it. */
+    checkPluginFreshness?: () => Promise<IssuePluginFreshness>;
+    /** The system the update advice is for; defaults to the one doctor runs on. */
+    platform?: NodeJS.Platform;
+    /** Whether a person can answer prompts; defaults to stdin being a terminal. */
+    isInteractive?: () => boolean;
+}
+
+/**
+ * Warn before filing an issue from an outdated OpenCode 2 install, with the
+ * same text plain doctor prints. Returns false when the user chose to stop and
+ * update first; a non-interactive run only warns.
+ */
+async function warnOutdatedBeforeIssue(
+    freshness: IssuePluginFreshness,
+    options: { platform: NodeJS.Platform; interactive: boolean },
+): Promise<boolean> {
+    if (freshness.openCode2?.action !== "stale") return true;
+    reportOpenCodeV2PluginCache(
+        freshness.openCode2,
+        {
+            pass: (message) => log.success(message),
+            warn: (message) => log.warn(message),
+            info: (message) => log.info(message),
+        },
+        { reportMissing: false, platform: options.platform },
+    );
+    if (!options.interactive) return true;
+    const proceed = await confirm(
+        "Continue filing the issue? No stops here so you can update first.",
+        false,
+    );
+    if (!proceed) {
+        outro(
+            "Issue not filed. Update the plugin, then run `magic-context doctor --issue` again if the problem remains.",
+        );
+    }
+    return proceed;
+}
+
 export async function runIssueFlow(
     options: { reportPath?: string } = {},
-    deps: { collectDiagnostics: () => Promise<DiagnosticReport> } = { collectDiagnostics },
+    deps: IssueFlowDeps = { collectDiagnostics },
 ): Promise<number> {
+    const platform = deps.platform ?? process.platform;
+    const checkFreshness = deps.checkPluginFreshness ?? checkPluginFreshnessForIssue;
+
     if (options.reportPath) {
         // Scripted runs (CI, bug templates) need a report without prompts.
+        const freshness = await checkFreshness();
+        await warnOutdatedBeforeIssue(freshness, { platform, interactive: false });
         try {
-            const report = await deps.collectDiagnostics();
+            const report = await deps.collectDiagnostics({ npmVersions: freshness.npmVersions });
             const bundled = await bundleIssueReport(
                 report,
                 "Generated non-interactively by `doctor --issue --report`.",
@@ -638,6 +743,10 @@ export async function runIssueFlow(
 
     intro("Magic Context Issue Report");
 
+    const interactive = (deps.isInteractive ?? (() => process.stdin.isTTY === true))();
+    const freshness = await checkFreshness();
+    if (!(await warnOutdatedBeforeIssue(freshness, { platform, interactive }))) return 0;
+
     const title = await text("Issue title", {
         placeholder: "Short summary of the problem",
         validate: (value) => (value.trim() ? undefined : "Title is required"),
@@ -651,7 +760,7 @@ export async function runIssueFlow(
     s.start("Collecting diagnostics");
 
     try {
-        const report = await deps.collectDiagnostics();
+        const report = await deps.collectDiagnostics({ npmVersions: freshness.npmVersions });
         s.stop("Diagnostics collected");
 
         // Ask the user which session this issue relates to. Only show the
@@ -749,13 +858,18 @@ export async function runIssueFlow(
 // bundle when the native addon is absent. Verify both lanes so a loadable
 // onnxruntime-web package cannot hide a missing persistence-capable bundle.
 // Shared by the explicit-`local` branch and the no-config/default-provider path.
-function checkLocalEmbeddingRuntimeForDoctor(runtimePreference: LocalEmbeddingRuntime = "auto"): {
+// `installRoots` are the alternative locations of the one plugin copy the host
+// loads (`getOpenCodeLoadedPluginInstallRoots`).
+function checkLocalEmbeddingRuntimeForDoctor(
+    installRoots: string[],
+    runtimePreference: LocalEmbeddingRuntime = "auto",
+): {
     issues: number;
     localRuntimeBroken?: boolean;
     unverified?: boolean;
 } {
     const runtime = checkLocalEmbeddingRuntime(
-        getOpenCodePluginCacheRoots(),
+        installRoots,
         process.platform,
         process.arch,
         runtimePreference,
@@ -784,18 +898,19 @@ function checkLocalEmbeddingRuntimeForDoctor(runtimePreference: LocalEmbeddingRu
 
 async function checkEmbeddingConfig(
     magicContextConfigPath: string,
+    installRoots: string[],
 ): Promise<{ issues: number; localRuntimeBroken?: boolean; unverified?: boolean }> {
     if (!existsSync(magicContextConfigPath)) {
         // No config → local provider defaults apply. Still verify the local
         // runtime: local is the DEFAULT, so "no config" means local embeddings,
         // and a broken onnxruntime-node would silently fail (#128/#6).
-        return checkLocalEmbeddingRuntimeForDoctor();
+        return checkLocalEmbeddingRuntimeForDoctor(installRoots);
     }
 
     let rawText: string;
     try {
         const raw = loadRawConfigFile({ configPath: magicContextConfigPath, tier: "user" });
-        if (!raw) return checkLocalEmbeddingRuntimeForDoctor();
+        if (!raw) return checkLocalEmbeddingRuntimeForDoctor(installRoots);
         rawText = raw.text;
     } catch {
         log.warn("Could not read magic-context.jsonc for embedding check");
@@ -833,7 +948,7 @@ async function checkEmbeddingConfig(
             embedding?.local_runtime === "native" || embedding?.local_runtime === "wasm"
                 ? embedding.local_runtime
                 : "auto";
-        return checkLocalEmbeddingRuntimeForDoctor(runtimePreference);
+        return checkLocalEmbeddingRuntimeForDoctor(installRoots, runtimePreference);
     }
 
     if (provider === "synapse") {
@@ -887,6 +1002,9 @@ async function checkEmbeddingConfig(
         typeof embedding?.input_type === "string" ? embedding.input_type.trim() : undefined;
     const truncateMode =
         typeof embedding?.truncate === "string" ? embedding.truncate.trim() : undefined;
+    // Probe the SAME vector space the runtime embeds into: a configured width
+    // that the probe omits would certify the endpoint default instead.
+    const dimensions = typeof embedding?.dimensions === "number" ? embedding.dimensions : undefined;
 
     let localIssues = 0;
 
@@ -942,6 +1060,7 @@ async function checkEmbeddingConfig(
             apiKey: apiKey,
             ...(inputType ? { inputType } : {}),
             ...(truncateMode ? { truncate: truncateMode } : {}),
+            ...(dimensions !== undefined ? { dimensions } : {}),
             timeoutMs: 10_000,
         });
     } catch (error) {
@@ -960,6 +1079,17 @@ async function checkEmbeddingConfig(
                 `Embedding endpoint OK (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
             );
             return { issues: localIssues };
+        case "invalid_envelope":
+            log.error(outcome.message);
+            return { issues: localIssues + 1 };
+        case "dimensions_mismatch":
+            log.error(
+                `Embedding endpoint ignored dimensions=${outcome.requested} and returned ${outcome.returned}-dim vectors (${outcome.status})`,
+            );
+            log.info(
+                "  The endpoint or model does not support the dimensions parameter. Remove embedding.dimensions, or use a Matryoshka-capable model/endpoint. Mismatched vectors are rejected at runtime.",
+            );
+            return { issues: localIssues + 1 };
         case "auth_failed":
             log.error(
                 `Embedding endpoint rejected credentials (${outcome.status}) — check api_key / env var`,
@@ -1100,6 +1230,13 @@ export async function runDoctor(
         issues++;
     };
 
+    const storageDir = getMagicContextStorageDir();
+    if (isMagicContextStorageOutsideEngram(storageDir)) {
+        warn(
+            `Magic Context storage is at ${storageDir}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
+        );
+    }
+
     const authorityDbPath = join(getMagicContextStorageDir(), "context.db");
     let authorityDb: ReturnType<typeof openExistingContextDatabase> = null;
     try {
@@ -1209,6 +1346,36 @@ export async function runDoctor(
             "OpenCode session database not yet created (will be created on first OpenCode session)",
         );
     } else fail(openCodeDbCheck.message);
+
+    if (openCodeDbCheck.ok && storeGeneration === "v2") {
+        let hostDb: Database | undefined;
+        try {
+            hostDb = new Database(openCodeDbResolution.path, {
+                readonly: true,
+                fileMustExist: true,
+            });
+            const { sessions, skipped } = scanCheckpointInstructionEstimates(hostDb);
+            if (sessions.length > 0) {
+                log.info("OpenCode 2 sessions with instruction updates since the last checkpoint:");
+                for (const { id, title, rows, tokens } of sessions) {
+                    log.info(
+                        `  ${JSON.stringify(title || id)}: ${rows.toLocaleString()} update ${rows === 1 ? "row" : "rows"}, about ${tokens.toLocaleString()} tokens`,
+                    );
+                }
+                log.info(
+                    "  Run /compact in the listed session to remove its old instruction updates.",
+                );
+            }
+            if (skipped > 0)
+                log.info(
+                    `  Instruction-update estimate skipped ${skipped.toLocaleString()} unreadable ${skipped === 1 ? "session" : "sessions"}.`,
+                );
+        } catch {
+            // The ordinary store checks report accessibility; this estimate is optional.
+        } finally {
+            hostDb?.close();
+        }
+    }
 
     if (openCodeDbCheck.ok) {
         let markerDb: Database | null = null;
@@ -1396,6 +1563,7 @@ export async function runDoctor(
         // load and report them without bailing on the doctor run.
         try {
             const result = loadPluginConfig(process.cwd());
+            log.info(rerankConfigSummary(result.rerank));
             autoUpdateEnabled = result.auto_update !== false;
             checkConfiguredVariantCatalog(result, hostGeneration, warn);
             const warnings = result.configWarnings ?? [];
@@ -1413,6 +1581,7 @@ export async function runDoctor(
         }
     } else {
         warn(`No magic-context.jsonc found — using defaults`);
+        log.info(rerankConfigSummary());
         log.info("  Run 'setup' to create one with model recommendations");
     }
 
@@ -1760,7 +1929,7 @@ export async function runDoctor(
         // diagnostic, so doctor never assumes either mode.
         const cwd = process.cwd();
         const compactionEnabled = resolveCompactionEnabledForDoctor();
-        const conflictResult = detectConflicts(cwd, { compactionEnabled });
+        const conflictResult = detectConflicts(cwd, { compactionEnabled, hostGeneration });
 
         // Doctor has no OpenCode server handle, so it uses the file-based
         // compaction check (the same one the plugin falls back to when its
@@ -1768,6 +1937,21 @@ export async function runDoctor(
         // running server's resolved config may differ from what the file reader sees.
         log.info(
             "Compaction check: file-based; the running server's resolved config may differ — `opencode debug config` is authoritative",
+        );
+
+        // Check before the conflict fixes below can turn off auto-compaction and hide the finding.
+        checkOpenCodeBackgroundCompaction(
+            cwd,
+            activeInstallation.version,
+            { compactionEnabled, fix: options.fix },
+            {
+                warn,
+                info: (message) => log.info(message),
+                wrote: (message) => {
+                    pass(message);
+                    fixed++;
+                },
+            },
         );
 
         if (conflictResult.hasConflict) {
@@ -1909,8 +2093,34 @@ export async function runDoctor(
 
     // 7b. Validate embedding configuration — runs a real probe against the
     // configured endpoint so users catch misconfigured URL / missing env var /
-    // wrong provider issues before relying on semantic memory search.
-    const embeddingCheck = await checkEmbeddingConfig(paths.magicContextConfig);
+    // wrong provider issues before relying on semantic memory search. The local
+    // runtime is looked for where the active host installs plugins: OpenCode 2
+    // installs into its own `npm/` cache, not OpenCode 1's `packages/`.
+    let embeddingHostConfig: Record<string, unknown> | null = null;
+    try {
+        if (paths.opencodeConfigFormat !== "none")
+            embeddingHostConfig = parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<
+                string,
+                unknown
+            >;
+    } catch {
+        // Unreadable config: the host loads the `latest` slot.
+    }
+    // Only the copy the host loads can break local embeddings, so only that
+    // copy is checked; a healthy copy elsewhere must not hide a broken one.
+    const embeddingInstalls = getOpenCodeLoadedPluginInstallRoots(
+        hostGeneration,
+        embeddingHostConfig,
+    );
+    const unusedInstalls = embeddingInstalls.others.filter((root) => existsSync(root));
+    if (unusedInstalls.length > 0)
+        log.info(
+            `Local embedding runtime: checked only the copy ${hostGeneration === "v2" ? "OpenCode 2" : "OpenCode 1"} loads; other installed copies (not loaded, not checked): ${unusedInstalls.join(", ")}`,
+        );
+    const embeddingCheck = await checkEmbeddingConfig(
+        paths.magicContextConfig,
+        embeddingInstalls.loaded,
+    );
     issues += embeddingCheck.issues;
     if (embeddingCheck.issues > 0) failCount += embeddingCheck.issues;
     else if (embeddingCheck.unverified) warnCount++;
@@ -1966,11 +2176,11 @@ export async function runDoctor(
                     }
                 }
 
-                const fenceCheck = checkStorageVersionFence(storageVersions, {
-                    blockingProcesses: getLiveMigrationBlockingProcesses(
-                        getMagicContextStorageDir(),
-                    ),
-                });
+                const fenceCheck = checkLiveStorageVersionFence(
+                    db,
+                    storageVersions,
+                    getMagicContextStorageDir(),
+                );
                 if (fenceCheck.alarm) fail(fenceCheck.message);
                 else log.info(fenceCheck.message);
                 try {
@@ -2060,6 +2270,7 @@ export async function runDoctor(
             hostFiles: openCodeHostDatabaseFiles([openCodeDbResolution.path]),
             referencedSpecs: pluginConfigUse?.referencedSpecs.opencode1,
         });
+        for (const warning of cacheResult.skippedWarnings ?? []) warn(warning);
         if (cacheResult.action === "unused") {
             log.info(
                 describeUnusedOpenCodePluginCache({
@@ -2109,7 +2320,7 @@ export async function runDoctor(
                 log.info(`  Manually delete: ${cacheResult.path}`);
             }
             issues++;
-        } else if (hostGeneration !== "v2") {
+        } else if (cacheResult.action === "not_found" && hostGeneration !== "v2") {
             // OpenCode 2 never uses the 1.x `packages/` tree; its own cache is
             // reported by the next step, so an empty 1.x tree says nothing there.
             pass("Plugin cache clean (no cached version found)");
@@ -2198,12 +2409,33 @@ export async function runDoctor(
     // The OpenCode 2 plugin writes its own log (under the `opencode2` temp subtree),
     // so a machine running both hosts needs both files read.
     if (magicContextInstalled) {
+        const hosts = new Map<
+            HostSqliteLogSource["harness"],
+            HostSqliteLogSource & { files: ReturnType<typeof inspectMagicContextLogs> }
+        >();
+        for (const installation of installationReports) {
+            const harness =
+                openCodeHostGenerationFromVersion(installation.version) === "v2"
+                    ? "opencode2"
+                    : "opencode";
+            if (!hosts.has(harness)) {
+                hosts.set(harness, {
+                    harness,
+                    binaryPath: installation.path,
+                    files: inspectMagicContextLogs(harness),
+                });
+            }
+        }
+        for (const result of checkHostSqliteRuntimes([...hosts.values()])) {
+            if (result.status === "warn") warn(result.message);
+            else log.info(result.message);
+        }
         const logHarnesses: Array<"opencode" | "opencode2"> = [
             ...(hostGeneration === "v1" ? ["opencode" as const] : []),
             ...(hostGeneration === "v2" || storeGeneration === "v2" ? ["opencode2" as const] : []),
         ];
         const logFiles = logHarnesses
-            .flatMap((harness) => inspectMagicContextLogs(harness))
+            .flatMap((harness) => hosts.get(harness)?.files ?? [])
             .filter(
                 (file, index, all) => all.findIndex((other) => other.path === file.path) === index,
             );
@@ -2219,17 +2451,40 @@ export async function runDoctor(
         }
     }
 
-    // Historian dumps live per-project under `<dir>/.cortexkit/magic-context/historian/`.
-    // We surface them grouped by project so users can see which session's dumps are
-    // where. Falls back to the legacy tmp-dir layout when collectDiagnostics returns
-    // empty buckets (Node-only runs, no OpenCode DB, no historian has run yet under
-    // the new path).
+    // Historian dumps: current plugins write one temp subdirectory per session;
+    // plugins up to 0.49.57 wrote them into project directories, and plugins
+    // before 0.18 directly into the temp historian dir. All three are listed so
+    // users with old dumps still find them.
     const diagnostics = await collectDiagnostics();
+    const sessionDumps = diagnostics.historianDumps.sessionDumps;
+    if (sessionDumps.count > 0) {
+        warn(
+            `Historian debug dumps: ${sessionDumps.count} file(s) across ${sessionDumps.sessionCount} session(s) in ${sessionDumps.dir}`,
+        );
+        for (const session of sessionDumps.sessions) {
+            log.info(`  [${session.sessionId}] ${session.count} file(s)`);
+            for (const dump of session.recent.slice(0, 3)) {
+                const age = dump.ageMinutes;
+                const ageStr = age < 60 ? `${age}m ago` : `${Math.round(age / 60)}h ago`;
+                log.info(`    ${dump.name} (${ageStr})`);
+            }
+            if (session.count > 3) {
+                log.info(`    ... and ${session.count - 3} more`);
+            }
+        }
+        if (sessionDumps.sessionCount > sessionDumps.sessions.length) {
+            log.info(
+                `  ... and ${sessionDumps.sessionCount - sessionDumps.sessions.length} more session(s)`,
+            );
+        }
+    }
     const dumpBuckets = diagnostics.historianDumps.byProject;
     if (dumpBuckets.length > 0) {
         const totalCount = dumpBuckets.reduce((sum, b) => sum + b.count, 0);
         const sessionCount = dumpBuckets.length;
-        warn(`Historian debug dumps: ${totalCount} file(s) across ${sessionCount} project(s)`);
+        warn(
+            `Historian debug dumps from older plugins in project directories: ${totalCount} file(s) across ${sessionCount} project(s)`,
+        );
         for (const bucket of dumpBuckets) {
             log.info(`  [${bucket.directory}] ${bucket.count} file(s)`);
             for (const dump of bucket.recent.slice(0, 3)) {
@@ -2242,8 +2497,8 @@ export async function runDoctor(
             }
         }
     }
-    // Legacy tmp-dir dumps from pre-Phase 3 plugin versions — still listed if
-    // present so users can find old artifacts without spelunking the tmp dir.
+    // Flat dumps from plugins before 0.18 — still listed if present so users
+    // can find old artifacts without spelunking the tmp dir.
     const legacy = diagnostics.historianDumps.legacyDumps;
     if (legacy.count > 0) {
         log.info(`Legacy historian dumps (pre-v0.18.x): ${legacy.count} file(s) in ${legacy.dir}`);

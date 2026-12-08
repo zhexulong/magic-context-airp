@@ -2,8 +2,14 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+    clearUnpublishedAutoSearchNoHints,
+    getUnpublishedAutoSearchNoHint,
+    rememberUnpublishedAutoSearchNoHint,
+} from "../../shared/auto-search-lifecycle";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { stableStringify } from "../../shared/stable-json";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { acquireCompartmentLease, isCompartmentLeaseHeld } from "./compartment-lease";
 import {
@@ -14,6 +20,7 @@ import {
 } from "./compartment-storage";
 import { runMigrations } from "./migrations";
 import {
+    type AutoSearchHintDecision,
     addNote,
     appendAutoSearchHintDecision,
     appendNoteNudgeAnchor,
@@ -22,6 +29,7 @@ import {
     clearSession,
     closeDatabase,
     dismissNote,
+    flushAutoSearchHintDecisionRetirement,
     getAutoSearchHintDecisions,
     getNoteNudgeAnchors,
     getOrCreateSessionMeta,
@@ -88,6 +96,16 @@ function makeMemoryDatabase(): Database {
     initializeDatabase(db);
     runMigrations(db);
     return db;
+}
+
+function seedAutoSearchHintDecisions(
+    db: Database,
+    sessionId: string,
+    entries: readonly AutoSearchHintDecision[],
+): void {
+    db.prepare(
+        "INSERT INTO session_meta (session_id, auto_search_hint_decisions) VALUES (?, ?)",
+    ).run(sessionId, stableStringify(entries));
 }
 
 describe("magic-context storage", () => {
@@ -329,9 +347,15 @@ describe("magic-context storage", () => {
             kind: "appended",
             decision: { messageId: "m2", decision: "no-hint", reason: "below-threshold" },
         });
-        expect(pruneAutoSearchHintDecisions(db, sessionId, new Set(["m1"]))).toBe(1);
-        expect(getAutoSearchHintDecisions(db, sessionId)).toEqual([first]);
+        expect(getAutoSearchHintDecisions(db, sessionId)).toEqual([
+            first,
+            { messageId: "m2", decision: "no-hint", reason: "below-threshold" },
+        ]);
         expect(removeAutoSearchHintDecisionByMessageId(db, sessionId, "m1")).toBe(true);
+        expect(getAutoSearchHintDecisions(db, sessionId)).toEqual([
+            { messageId: "m2", decision: "no-hint", reason: "below-threshold" },
+        ]);
+        expect(removeAutoSearchHintDecisionByMessageId(db, sessionId, "m2")).toBe(true);
         expect(getAutoSearchHintDecisions(db, sessionId)).toEqual([]);
         closeQuietly(db);
     });
@@ -347,6 +371,158 @@ describe("magic-context storage", () => {
         expect(getNoteNudgeAnchors(db, "ses-bad-json")).toEqual([]);
         expect(getAutoSearchHintDecisions(db, "ses-bad-json")).toEqual([]);
         closeQuietly(db);
+    });
+
+    it("prunes only proven retired auto-search ids and preserves hidden live decisions", () => {
+        const db = makeMemoryDatabase();
+        const sessionId = "ses-auto-retired";
+        const entries = ["compacted", "live", "hidden-branch"].map((messageId) => ({
+            messageId,
+            decision: "no-hint" as const,
+            reason: "error" as const,
+        }));
+        try {
+            for (const entry of entries) appendAutoSearchHintDecision(db, sessionId, entry);
+            expect(pruneAutoSearchHintDecisions(db, sessionId, new Set())).toBe(0);
+            expect(pruneAutoSearchHintDecisions(db, sessionId, new Set(["compacted"]))).toBe(1);
+            expect(getAutoSearchHintDecisions(db, sessionId)).toEqual(entries.slice(1));
+            expect(pruneAutoSearchHintDecisions(db, sessionId, new Set(["compacted"]))).toBe(0);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("session clear retires auto-search decisions without clearing another session", () => {
+        const db = makeMemoryDatabase();
+        const decision = { messageId: "served", decision: "hint" as const, text: "cached hint" };
+        try {
+            appendAutoSearchHintDecision(db, "cleared", decision);
+            appendAutoSearchHintDecision(db, "retained", decision);
+            rememberUnpublishedAutoSearchNoHint("cleared", "unpublished", "error");
+            rememberUnpublishedAutoSearchNoHint("retained", "unpublished", "error");
+            clearSession(db, "cleared");
+            expect(getUnpublishedAutoSearchNoHint("cleared", "unpublished")).toBeUndefined();
+            expect(getUnpublishedAutoSearchNoHint("retained", "unpublished")).toBe("error");
+            expect(getAutoSearchHintDecisions(db, "cleared")).toEqual([]);
+            expect(getAutoSearchHintDecisions(db, "retained")).toEqual([decision]);
+        } finally {
+            clearUnpublishedAutoSearchNoHints("cleared");
+            clearUnpublishedAutoSearchNoHints("retained");
+            closeQuietly(db);
+        }
+    });
+
+    it("direct compact seeding and padded appends replay the same hint decisions", () => {
+        const db = makeMemoryDatabase();
+        try {
+            const entries: AutoSearchHintDecision[] = [
+                { messageId: "hint", decision: "hint", text: "cached hint" },
+                { messageId: "omission", decision: "no-hint", reason: "empty" },
+            ];
+            seedAutoSearchHintDecisions(db, "seeded", entries);
+            for (const entry of entries)
+                expect(appendAutoSearchHintDecision(db, "appended", entry).ok).toBe(true);
+            const readStored = db.prepare(
+                "SELECT auto_search_hint_decisions FROM session_meta WHERE session_id = ?",
+            );
+            const seeded = readStored.get("seeded") as { auto_search_hint_decisions: string };
+            const appended = readStored.get("appended") as { auto_search_hint_decisions: string };
+            expect(Buffer.byteLength(appended.auto_search_hint_decisions)).toBe(8 * 1024);
+            expect(appended.auto_search_hint_decisions.trimEnd()).toBe(
+                seeded.auto_search_hint_decisions,
+            );
+            expect(getAutoSearchHintDecisions(db, "appended")).toEqual(
+                getAutoSearchHintDecisions(db, "seeded"),
+            );
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("pads non-ASCII hint decisions by UTF-8 bytes", () => {
+        const db = makeMemoryDatabase();
+        try {
+            const hint = { messageId: "u1", decision: "hint" as const, text: "résumé 節 🍎" };
+            const step = 8 * 1024;
+            const baseBytes = Buffer.byteLength(stableStringify([hint]));
+            hint.text += "x".repeat(step - baseBytes);
+            expect(appendAutoSearchHintDecision(db, "utf8-hint", hint).ok).toBe(true);
+            const row = db
+                .prepare(
+                    "SELECT auto_search_hint_decisions AS value FROM session_meta WHERE session_id = ?",
+                )
+                .get("utf8-hint") as { value: string };
+            expect(Buffer.byteLength(row.value)).toBe(step);
+            expect(row.value).toBe(stableStringify([hint]));
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("stores note nudge anchors as compact JSON", () => {
+        const db = makeMemoryDatabase();
+        try {
+            expect(appendNoteNudgeAnchor(db, "compact-anchor", "u1", "Read the note.")).toBe(true);
+            const row = db
+                .prepare(
+                    "SELECT note_nudge_anchors AS value FROM session_meta WHERE session_id = ?",
+                )
+                .get("compact-anchor") as { value: string };
+            expect(row.value).toBe(stableStringify([{ messageId: "u1", text: "Read the note." }]));
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("busting cleanup caps only hidden omissions and preserves visible decisions", () => {
+        const db = makeMemoryDatabase();
+        const sessionId = "ses-hidden-omission-cap";
+        try {
+            const visibleHint = {
+                messageId: "visible-hint",
+                decision: "hint" as const,
+                text: "cached hint",
+            };
+            const visibleOmission = {
+                messageId: "visible-omission",
+                decision: "no-hint" as const,
+                reason: "error" as const,
+            };
+            const hiddenHint = {
+                messageId: "hidden-hint",
+                decision: "hint" as const,
+                text: "restorable hint",
+            };
+            // Each append rewrites the entire list. Seed it once to exercise retirement.
+            const hiddenOmissions = Array.from(
+                { length: 2500 },
+                (_, index): AutoSearchHintDecision => ({
+                    messageId: `hidden-${index}`,
+                    decision: "no-hint",
+                    reason: index % 2 ? "timeout" : "empty",
+                }),
+            );
+            seedAutoSearchHintDecisions(db, sessionId, [
+                visibleHint,
+                visibleOmission,
+                hiddenHint,
+                ...hiddenOmissions,
+            ]);
+            expect(
+                flushAutoSearchHintDecisionRetirement(
+                    db,
+                    sessionId,
+                    new Set(["visible-hint", "visible-omission"]),
+                ),
+            ).toBe(503);
+            const kept = getAutoSearchHintDecisions(db, sessionId);
+            expect(kept).toHaveLength(2000);
+            expect(kept.slice(0, 3)).toEqual([visibleHint, visibleOmission, hiddenHint]);
+            expect(kept[3]?.messageId).toBe("hidden-503");
+            expect(kept.at(-1)?.messageId).toBe("hidden-2499");
+        } finally {
+            closeQuietly(db);
+        }
     });
 
     it("stores smart notes in the unified notes table and filters by status", () => {

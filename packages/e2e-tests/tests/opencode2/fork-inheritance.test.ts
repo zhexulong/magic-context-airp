@@ -6,7 +6,7 @@ import { OpenCode } from "@opencode/client";
 import { estimateTokens } from "../../../plugin/src/hooks/magic-context/read-session-formatting";
 import { Database } from "../../../plugin/src/shared/sqlite";
 import type { MockProvider } from "../../src/mock-provider/server";
-import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { isolation, spawnOpencode2, waitForOpenCode2HistorianIdle, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 
 // Issue 608. OpenCode 2 forks a session by copying its rows into a new session
 // id (session_v2.fork_session_id / fork_boundary) and re-minting every copied
@@ -65,6 +65,7 @@ function hostDbPath(host: { env: NodeJS.ProcessEnv }): string {
 function readRows<T>(path: string, sql: string, ...params: unknown[]): T[] {
 	const db = new Database(path, { readonly: true, fileMustExist: true });
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		return db.prepare(sql).all(...params) as T[];
 	} finally {
 		db.close();
@@ -138,17 +139,26 @@ function capture(name: string, value: unknown): void {
 	writeFileSync(join(dir, name), typeof value === "string" ? value : JSON.stringify(value, null, 2));
 }
 
-/** The text of the first input item, which carries the rendered history head. */
+function renderedHistory(body: Record<string, unknown>): string {
+	const input = (body.input ?? body.messages) as Array<{
+		role?: string;
+		content?: string | Array<{ text?: string }>;
+	}> | undefined;
+	return (input ?? [])
+		.filter(({ role }) => role === "user")
+		.flatMap(({ content }) => typeof content === "string" ? [content] : (content ?? []).map(({ text }) => text ?? ""))
+		.flatMap((text) => [...text.matchAll(/<(session-history(?:-since)?)>[\s\S]*?<\/\1>/g)].map(([history]) => history))
+		.join("\n");
+}
+
+/** The first rendered history slot, not a reference to it in the system instructions. */
 function historyHead(body: Record<string, unknown>): string {
-	const input = (body.input ?? body.messages) as unknown[] | undefined;
-	const text = JSON.stringify(input?.slice(0, 2) ?? []);
-	const start = text.indexOf("<session-history>");
-	return start < 0 ? "" : text.slice(start, start + 600);
+	return renderedHistory(body).match(/<session-history>[\s\S]*?<\/session-history>/)?.[0].slice(0, 600) ?? "";
 }
 
 /** The rendered history block titles (`## 1-4 · History 1-4`), in order. */
 function compartmentTitles(body: Record<string, unknown>): string[] {
-	return [...JSON.stringify(body.input ?? body.messages).matchAll(/## \d+-\d+ · History \d+-\d+/g)].map(
+	return [...renderedHistory(body).matchAll(/## \d+-\d+ · (?:\d{4}-\d{2}-\d{2} · )?History \d+-\d+/g)].map(
 		(match) => match[0],
 	);
 }
@@ -305,16 +315,6 @@ async function toolTurnAndDrop(scenario: Scenario, sessionId: string): Promise<n
 	return toolTag.tag_number;
 }
 
-async function settleCompartments(scenario: Scenario, sessionId: string): Promise<void> {
-	let count = -1;
-	for (;;) {
-		const next = stateCounts(scenario.host, sessionId).compartments;
-		if (next === count) return;
-		count = next;
-		await Bun.sleep(1_500);
-	}
-}
-
 function servedFor(scenario: Scenario, marker: string, from: number) {
 	return scenario.mock
 		.requests()
@@ -333,14 +333,15 @@ test("a fork of a compacted session inherits its history and is served managed",
 			await turn(scenario.client, parent, `Turn ${index}: ${TURN_TEXT}`);
 		await scenario.client.session.command({ sessionID: parent, name: "ctx-wrapup", text: "2" });
 		await waitFor(() => stateCounts(scenario.host, parent).compartments, (n) => n >= 1, "first wrapup");
+		await waitForOpenCode2HistorianIdle(scenario.host, parent);
 		for (let index = 12; index < 24; index++)
 			await turn(scenario.client, parent, `Turn ${index}: ${TURN_TEXT}`);
 		const before = stateCounts(scenario.host, parent).compartments;
 		await scenario.client.session.command({ sessionID: parent, name: "ctx-wrapup", text: "2" });
 		await waitFor(() => stateCounts(scenario.host, parent).compartments, (n) => n > before, "second wrapup");
-		await settleCompartments(scenario, parent);
+		await waitForOpenCode2HistorianIdle(scenario.host, parent);
 		const droppedTag = await toolTurnAndDrop(scenario, parent);
-		await settleCompartments(scenario, parent);
+		await waitForOpenCode2HistorianIdle(scenario.host, parent);
 
 		// The parent's steady state, served under the window.
 		scenario.setEnforced(true);
@@ -461,10 +462,10 @@ test("a session with no Magic Context state and an over-window history never rea
 		plain.oversized.length = 0;
 		const start = scenario.mock.requests().length;
 		const marker = "first turn Magic Context sees in this long session";
-		await turn(scenario.client, sessionId, marker).catch((error: unknown) => {
-			console.log(`[fork-inheritance] fresh turn ended with ${String(error)}`);
-		});
-		await Bun.sleep(1_000);
+		// The host waits for the execution to finish even if Magic Context refuses
+		// its model call. Every attempt also passes the mock provider's size check,
+		// which records any request over the window in `oversized`.
+		await turn(scenario.client, sessionId, marker);
 		const served = servedFor(scenario, marker, start);
 		const sizes = served.map((request) => requestTokens(request.body));
 		const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
@@ -489,8 +490,8 @@ test("a session with no Magic Context state and an over-window history never rea
 		for (let attempt = 0; attempt < 15; attempt++) {
 			const retryStart = scenario.mock.requests().length;
 			const retryMarker = `retry ${attempt} after the over-window refusal`;
-			await turn(scenario.client, sessionId, retryMarker).catch(() => undefined);
-			await Bun.sleep(500);
+			await waitForOpenCode2HistorianIdle(host, sessionId);
+			await turn(scenario.client, sessionId, retryMarker);
 			const retried = servedFor(scenario, retryMarker, retryStart).map((request) =>
 				requestTokens(request.body),
 			);

@@ -62,8 +62,12 @@ export interface SidebarSnapshot {
     cacheTtl: string;
     /** Persistent runtime failure shown directly in the sidebar when non-null. */
     lastTransformError: string | null;
+    /** Display-only warning remembered by the running plugin after a project change. */
+    projectBindingWarning?: string;
     /** Durable history-compression failure count used to select the stable summary warning. */
     historianFailureCount?: number;
+    /** The current saved history of this OpenCode 2 fork needs a rebuild. */
+    forkHistoryGap?: boolean;
     lastDreamerRunAt: number | null;
     projectIdentity: string | null;
     compartmentTokens: number;
@@ -149,6 +153,7 @@ export interface SidebarSnapshot {
     /** Dreamer tasks whose last scheduled run failed. Empty when all of them are
      *  healthy; absent on a database with no scheduler table yet. */
     dreamerFailures?: DreamTaskFailureState[];
+    hiddenModelSkips?: string[];
     dreamerSkipped?: string[];
     recompProgress?: {
         /** "recomp" → "Recomp" labels; "upgrade" → "Upgrade" labels. */
@@ -188,7 +193,13 @@ export interface RunnerStatus {
     observed: "last_completion" | "resolved_for_route";
 }
 
+export interface CheckpointInstructionEstimate {
+    rows: number;
+    tokens: number;
+}
+
 export interface StatusDetail extends SidebarSnapshot {
+    checkpointInstructions?: CheckpointInstructionEstimate;
     /**
      * Version of the Magic Context package the answering server runs. The TUI
      * compares it with its own so the status dialog can say when the two differ
@@ -380,6 +391,7 @@ export interface DebugSessionHolderCount {
     wireMessages: number;
     wireContentSnapshots: number;
     wireEstimatedBytes: number;
+    generateReplayBytes: number;
 }
 
 export interface DebugMemoryHolders {
@@ -400,6 +412,12 @@ export interface DebugMemoryHolders {
     };
     compartmentMirrors: {
         entries: number;
+    };
+    /** OpenCode 2 only: kept copies of each session's last served request, which side
+     * questions replay. Zero on other hosts. */
+    generateReplay: {
+        sessionCount: number;
+        estimatedBytes: number;
     };
     messageIndexQueue: {
         queueLength: number;

@@ -1,5 +1,6 @@
 import { HISTORIAN_RECOMP_AGENT } from "../../agents/historian";
 import { embedAndStoreCompartmentChunks } from "../../features/magic-context/compartment-embedding";
+import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment-lease";
 import type {
     Compartment,
     CompartmentInput,
@@ -21,12 +22,14 @@ import {
 } from "../../features/magic-context/storage-meta";
 import { normalizeSDKResponse } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
+import { harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
 import { updateCompactionMarkerAfterPublication } from "./compaction-marker-manager";
 import { buildCompartmentAgentPrompt } from "./compartment-prompt";
 import { runValidatedHistorianPass } from "./compartment-runner-historian";
 import { promoteRecompStagingWithM0Mutation } from "./compartment-runner-recomp";
+import { compartmentToInput } from "./compartment-runner-recomp-carry";
 import type { CandidateCompartment, CompartmentRunnerDeps } from "./compartment-runner-types";
 import {
     getReducedRecompTokenBudget,
@@ -34,8 +37,28 @@ import {
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { describeHistorianPromptTrim, fitRecompHistorianPrompt } from "./historian-prompt-fit";
+import {
+    beginHistorianInputAttempt,
+    clearUnverifiedKeptStaging,
+    createHistorianInputCheck,
+    discardStaleRecompInput,
+    firstMismatchedHistorianInputWindow,
+    forgetStagedHistorianInput,
+    loadStagedHistorianInput,
+    RECOMP_INPUT_LEASE_LOST,
+    rememberStagedHistorianInput,
+    retainStagedHistorianPass,
+    stagedPassAtMismatch,
+    stagedPassAtWindowMismatch,
+    verifyStagedPromptPrefix,
+    withKeptStagingRestartNotice,
+} from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
-import { readSessionChunk } from "./read-session-chunk";
+import {
+    RAW_SESSION_TAG_KEY_PAGE_SIZE,
+    readSessionChunk,
+    visitRawSessionMessagesAsync,
+} from "./read-session-chunk";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface PartialRecompRange {
@@ -110,32 +133,21 @@ export function snapRangeToCompartments(
     };
 }
 
-function compartmentToInput(c: Compartment, newSequence: number): CompartmentInput {
-    return {
-        sequence: newSequence,
-        startMessage: c.startMessage,
-        endMessage: c.endMessage,
-        startMessageId: c.startMessageId,
-        endMessageId: c.endMessageId,
-        startBlockIndex: c.startBlockIndex,
-        endBlockIndex: c.endBlockIndex,
-        title: c.title,
-        content: c.content,
-        // v2: preserve paraphrase tiers + scoring on prior/tail compartments that
-        // a partial recomp keeps UNCHANGED. Dropping these would re-write them as
-        // flat (NULL-tier, legacy=0) rows and break decay rendering.
-        p1: c.p1,
-        p2: c.p2,
-        p3: c.p3,
-        p4: c.p4,
-        importance: c.importance,
-        episodeType: c.episodeType,
-    };
-}
-
 export async function executePartialRecompInternal(
     deps: CompartmentRunnerDeps,
     range: PartialRecompRange,
+): Promise<string> {
+    let restarted = false;
+    const reply = await runPartialRecomp(deps, range, () => {
+        restarted = true;
+    });
+    return restarted ? withKeptStagingRestartNotice(reply) : reply;
+}
+
+async function runPartialRecomp(
+    deps: CompartmentRunnerDeps,
+    range: PartialRecompRange,
+    onRestart: () => void,
 ): Promise<string> {
     const {
         client,
@@ -153,6 +165,7 @@ export async function executePartialRecompInternal(
     }
     const leaseHolderId = holderId;
     updateSessionMeta(db, sessionId, { compartmentInProgress: true });
+    let wroteStaging = false;
 
     try {
         // ── Snap to compartment boundaries ─────────────────────────────────
@@ -164,8 +177,19 @@ export async function executePartialRecompInternal(
         const { snapStart, snapEnd, priorCompartments, tailCompartments } = snapResult;
 
         // ── Resume detection: check existing staging range ─────────────────
-        const storedRange = getRecompPartialRange(db, sessionId);
-        const existingStaging = getRecompStaging(db, sessionId);
+        const readPublicationInput = deps.readRecompPublicationInput;
+        let storedRange = getRecompPartialRange(db, sessionId);
+        let existingStaging = getRecompStaging(db, sessionId);
+        const keptInput = existingStaging?.keptByCut
+            ? loadStagedHistorianInput(db, sessionId, !!readPublicationInput)
+            : undefined;
+        if (keptInput && !keptInput.keptByCut) {
+            if (!clearUnverifiedKeptStaging(db, sessionId, leaseHolderId))
+                return RECOMP_INPUT_LEASE_LOST;
+            existingStaging = null;
+            storedRange = null;
+            onRestart();
+        }
 
         if (
             existingStaging &&
@@ -177,17 +201,14 @@ export async function executePartialRecompInternal(
                 "",
                 `An unfinished partial recomp is already staged for range ${storedRange.start}-${storedRange.end}, which does not match the requested range ${snapStart}-${snapEnd}.`,
                 "",
-                "Resume that range by running `/ctx-recomp` with the same original arguments,",
-                "or cancel it by running `/ctx-flush` before starting a new partial recomp.",
+                "Finish that range by running `/ctx-recomp` with the same original arguments, or run `/ctx-recomp` without arguments to start a full rebuild.",
             ].join("\n");
         }
         if (existingStaging && !storedRange) {
             return [
                 "## Magic Recomp — Failed",
                 "",
-                "An unfinished full recomp is already staged for this session.",
-                "Resume it by running `/ctx-recomp` without arguments,",
-                "or cancel it before starting a partial recomp.",
+                `A full rebuild is paused at message ${existingStaging.lastEndMessage}. Run \`/ctx-recomp\` without arguments to continue it. A partial recomp can start when it completes or is discarded.`,
             ].join("\n");
         }
 
@@ -249,11 +270,16 @@ export async function executePartialRecompInternal(
             // Save initial staging (prior only, pass_number 0) so a crash right after
             // this point still leaves discoverable staging with the correct range.
             saveRecompStagingPass(db, sessionId, 0, candidateCompartments, stagedFacts);
+            wroteStaging = true;
             setRecompPartialRange(db, sessionId, { start: snapStart, end: snapEnd });
         }
 
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
+        const stagedInput =
+            (existingStaging && keptInput) ||
+            loadStagedHistorianInput(db, sessionId, !!readPublicationInput);
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         await sendStatusNotification(
             client,
@@ -320,12 +346,39 @@ export async function executePartialRecompInternal(
 
             // Save a final staging pass containing prior + new + tail. Promote
             // replaces the real tables atomically with this set.
-            saveRecompStagingPass(db, sessionId, passCount + 1, merged, stagedFacts);
-            const promoted = promoteRecompStagingWithM0Mutation(db, sessionId, leaseHolderId);
+            saveRecompStagingPass(
+                db,
+                sessionId,
+                passCount + 1,
+                merged,
+                stagedFacts,
+                stagedInput.keptByCut ? passCount : undefined,
+            );
+            if (stagedInput.digests.size > 0)
+                rememberStagedHistorianInput(db, sessionId, stagedInput);
+            wroteStaging = true;
+            // The rewrite assigns new row IDs even if promotion fails. Keep the
+            // rendered input bound to those rows so a same-process retry checks it.
+            if (stagedInput.windows) rememberStagedHistorianInput(db, sessionId, stagedInput);
+            // Read the flags from the live flanks, including on resume: the staging
+            // tables describe the replacement summaries, not their live row metadata.
+            const carriedRows = new Map([
+                ...priorCompartments.map((c, idx) => [idx, c] as const),
+                ...tailCompartments.map(
+                    (c, idx) => [candidateCompartments.length + idx, c] as const,
+                ),
+            ]);
+            const promoted = promoteRecompStagingWithM0Mutation(
+                db,
+                sessionId,
+                leaseHolderId,
+                carriedRows,
+            );
             if (!promoted) {
                 log("[magic-context] partial recomp promote returned null");
                 return null;
             }
+            forgetStagedHistorianInput(db, sessionId);
 
             // Clear partial-range marker — staging is now empty.
             setRecompPartialRange(db, sessionId, null);
@@ -417,7 +470,12 @@ export async function executePartialRecompInternal(
                 promptFit.chunkTokens,
                 offset,
                 snapEnd + 1, // exclusive upper bound — readSessionChunk stops before this ordinal
-                { expandTools: deps.historianExpandTools },
+                {
+                    expandTools: deps.historianExpandTools,
+                    captureInputDigests: stagedInput.windows
+                        ? "rendered"
+                        : harnessOwnsOpenCodeStore(),
+                },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 return `## Magic Recomp — Failed\n\nRecomp stopped because raw history ${offset}-${snapEnd} could not be turned into a valid historian chunk. Partial recomp preserved original state (staging kept for retry).`;
@@ -526,7 +584,23 @@ export async function executePartialRecompInternal(
             currentTokenBudget = historianChunkTokens;
             passAttempt = 1;
 
-            saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, stagedFacts);
+            saveRecompStagingPass(
+                db,
+                sessionId,
+                passCount,
+                candidateCompartments,
+                stagedFacts,
+                stagedInput.keptByCut ? passCount : undefined,
+            );
+            wroteStaging = true;
+            retainStagedHistorianPass(
+                stagedInput,
+                passCount,
+                chunk,
+                validatedPass.compartments,
+                deps.historianExpandTools,
+            );
+            rememberStagedHistorianInput(db, sessionId, stagedInput);
 
             const nextOffset =
                 (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
@@ -538,6 +612,43 @@ export async function executePartialRecompInternal(
         }
 
         // ── Final promote ──────────────────────────────────────────────────
+        let failingIndex: number | undefined;
+        if (stagedInput.windows && readPublicationInput) {
+            const failingWindow = await firstMismatchedHistorianInputWindow(
+                readPublicationInput,
+                stagedInput.windows,
+            );
+            if (failingWindow >= 0)
+                failingIndex = stagedPassAtWindowMismatch(stagedInput, failingWindow);
+        } else if (stagedInput.digests.size > 0) {
+            const inputCheck = createHistorianInputCheck(stagedInput.digests);
+            await visitRawSessionMessagesAsync(sessionId, snapStart, snapEnd, inputCheck.observe, {
+                pageSize: RAW_SESSION_TAG_KEY_PAGE_SIZE,
+                yieldBetweenPages: true,
+            });
+            const mismatch = inputCheck.firstMismatch();
+            if (mismatch !== undefined) failingIndex = stagedPassAtMismatch(stagedInput, mismatch);
+        }
+        if (failingIndex !== undefined || stagedInput.keptByCut) {
+            const cut = await verifyStagedPromptPrefix(
+                sessionId,
+                stagedInput,
+                failingIndex,
+                readPublicationInput,
+            );
+            if (cut !== undefined)
+                return discardStaleRecompInput(
+                    db,
+                    sessionId,
+                    leaseHolderId,
+                    countInputMismatch,
+                    stagedInput,
+                    cut,
+                );
+        }
+        if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) {
+            return RECOMP_INPUT_LEASE_LOST;
+        }
         const finalResult = promoteFinal();
         if (!finalResult) {
             return `## Magic Recomp — Failed\n\nPartial recomp completed historian passes but the final compartment set failed validation. Original state preserved (staging kept for inspection).`;
@@ -559,16 +670,13 @@ export async function executePartialRecompInternal(
         return `## Magic Recomp — Failed\n\n${renderUserFacingFailure("recomp_unavailable")}`;
     } finally {
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
-        // Best-effort cleanup: if staging is somehow left over without a matching
-        // range marker, clear it. Normal success already cleared via promoteFinal.
-        const leftoverStaging = getRecompStaging(db, sessionId);
-        const leftoverRange = getRecompPartialRange(db, sessionId);
-        if (leftoverStaging && leftoverRange) {
-            // Intentional: staging intentionally kept on failure paths above so the
-            // user can re-run with the same args and resume. Do NOT clear here.
-        } else if (leftoverStaging && !leftoverRange) {
-            // Unexpected: staging without range marker in a partial-recomp context.
-            // Clear to avoid a future full recomp resuming into partial state.
+        // An unmarked prefix may belong to a paused full rebuild. Only clean up
+        // unmarked staging this range run actually wrote.
+        if (
+            wroteStaging &&
+            getRecompStaging(db, sessionId) &&
+            !getRecompPartialRange(db, sessionId)
+        ) {
             log(
                 `[magic-context] partial recomp cleanup: clearing orphaned staging without range marker for session ${sessionId}`,
             );

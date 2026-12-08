@@ -1,8 +1,10 @@
 /// <reference types="bun-types" />
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadPluginConfigDetailed } from "../../../plugin/src/config";
@@ -21,6 +23,13 @@ function readyProviderConfig(): Response {
             },
         ],
     });
+}
+
+function mockReadinessFetch(respond: (path: string) => Response | Promise<Response>) {
+    return spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (request: Parameters<typeof fetch>[0]) => respond(new URL(String(request)).pathname),
+        { preconnect: globalThis.fetch.preconnect },
+    ));
 }
 
 function newPluginLogPath(): string {
@@ -79,6 +88,78 @@ describe("opencode configuration", () => {
 });
 
 describe("opencode readiness", () => {
+    it("reports a listening port and counts session timeouts when it never answers", async () => {
+        const sockets = new Set<Socket>();
+        const listener = createServer((socket) => sockets.add(socket));
+        try {
+            await new Promise<void>((ready, reject) => {
+                listener.once("error", reject);
+                listener.listen(0, "127.0.0.1", ready);
+            });
+            const address = listener.address();
+            if (!address || typeof address === "string") throw new Error("fixture has no TCP address");
+            await expect(
+                waitForReady(`http://127.0.0.1:${address.port}`, "/isolated/workdir", 20),
+            ).rejects.toThrow(/failedStage=session[\s\S]*readinessErrors=\{"timed out":1\}[\s\S]*portProbe=accepts connections/);
+        } finally {
+            for (const socket of sockets) socket.destroy();
+            listener.close();
+        }
+    });
+
+    it("abandons readiness when the child exits while a session request is in flight", async () => {
+        const child = spawn(process.execPath, ["-e", `
+            console.log("announced listener");
+            await Bun.stdin.text();
+            console.error("startup crashed");
+            process.exit(23);
+        `]);
+        const closed = new Promise<void>((done) => child.once("close", () => done()));
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+        child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+
+        const sockets = new Set<Socket>();
+        const listener = createServer((socket) => sockets.add(socket));
+        const paths: string[] = [];
+        const probedAgain = Promise.withResolvers<never>();
+        // Keep the session probe in flight through the actual child exit. A
+        // successful session reply must not send readiness on to the next stage.
+        const fetchProbe = mockReadinessFetch(async (path) => {
+            paths.push(path);
+            if (paths.length > 1) probedAgain.reject(new Error(`Probed after child exit: ${path}`));
+            child.stdin.end();
+            await closed;
+            if (path === "/session") return Response.json([]);
+            if (path === "/experimental/tool/ids") return Response.json(["ctx_search"]);
+            return readyProviderConfig();
+        });
+        try {
+            await new Promise<void>((ready, reject) => {
+                listener.once("error", reject);
+                listener.listen(0, "127.0.0.1", ready);
+            });
+            const address = listener.address();
+            if (!address || typeof address === "string") throw new Error("fixture has no TCP address");
+            const readiness = waitForReady(
+                `http://127.0.0.1:${address.port}`, "/isolated/workdir", 60_000,
+                { host: { child, stdout: () => stdout, stderr: () => stderr } },
+            );
+            await expect(Promise.race([readiness, probedAgain.promise])).rejects.toThrow(new RegExp(
+                `opencode serve exited before becoming ready[\\s\\S]*failedStage=session[\\s\\S]*pid=${child.pid} exitCode=23 signalCode=null` +
+                "[\\s\\S]*portProbe=accepts connections[\\s\\S]*stdout tail:\\nannounced listener[\\s\\S]*stderr tail:\\nstartup crashed",
+            ));
+            expect(paths).toEqual(["/session"]);
+        } finally {
+            fetchProbe.mockRestore();
+            child.stdin.end();
+            for (const socket of sockets) socket.destroy();
+            listener.close();
+            await closed;
+        }
+    }, 60_000);
+
     it("waits for the session API after the documentation endpoint responds", async () => {
         let sessionAttempts = 0;
         let toolAttempts = 0;
@@ -184,47 +265,53 @@ describe("opencode readiness", () => {
         let toolAttempts = 0;
         let providerAttempts = 0;
         const pluginLogPath = newPluginLogPath();
-        server = Bun.serve({
-            port: 0,
-            fetch(request) {
-                const requestUrl = new URL(request.url);
-                if (requestUrl.pathname === "/session") return Response.json([]);
-                if (requestUrl.pathname === "/experimental/tool/ids") {
-                    toolAttempts += 1;
-                    return Response.json([]);
-                }
-                if (requestUrl.pathname === "/config/providers") {
-                    providerAttempts += 1;
-                    return readyProviderConfig();
-                }
-                return new Response(null, { status: 404 });
-            },
+        const fetchProbe = mockReadinessFetch((path) => {
+            if (path === "/session") return Response.json([]);
+            if (path === "/experimental/tool/ids") {
+                toolAttempts += 1;
+                return Response.json([]);
+            }
+            if (path === "/config/providers") {
+                providerAttempts += 1;
+                return readyProviderConfig();
+            }
+            return new Response(null, { status: 404 });
         });
 
-        let ready = false;
+        const rejectedEmptyLog = Promise.withResolvers<"retry">();
+        const releaseRetry = Promise.withResolvers<void>();
+        // A scheduled retry witnesses that the log probe already ran and refused
+        // the missing verdict. Hold just that retry until the verdict is written.
+        const retry = spyOn(Bun, "sleep").mockImplementation(() => {
+            rejectedEmptyLog.resolve("retry");
+            return releaseRetry.promise;
+        });
         const readiness = waitForReady(
-            `http://127.0.0.1:${server.port}`,
+            "http://127.0.0.1:12345",
             "/isolated/workdir",
-            2_000,
+            60_000,
             {
                 expectedMagicContextState: "conflict-disabled",
                 pluginLogPath,
             },
-        ).then(() => {
-            ready = true;
-        });
-        await Bun.sleep(50);
-        expect(ready).toBe(false);
-
-        writeFileSync(
-            pluginLogPath,
-            "[2026-08-17T00:00:00.000Z] [magic-context] disabled due to conflicts: OpenCode auto-compaction is enabled\n",
         );
-        await readiness;
-
-        expect(toolAttempts).toBe(0);
-        expect(providerAttempts).toBe(1);
-    });
+        try {
+            expect(await Promise.race([rejectedEmptyLog.promise, readiness])).toBe("retry");
+            expect(providerAttempts).toBe(0);
+            writeFileSync(
+                pluginLogPath,
+                "[2026-08-17T00:00:00.000Z] [magic-context] disabled due to conflicts: OpenCode auto-compaction is enabled\n",
+            );
+            releaseRetry.resolve();
+            await readiness;
+            expect(toolAttempts).toBe(0);
+            expect(providerAttempts).toBe(1);
+        } finally {
+            fetchProbe.mockRestore();
+            retry.mockRestore();
+            releaseRetry.resolve();
+        }
+    }, 60_000);
 
     it("ignores conflict-disable verdicts written before the current boot", async () => {
         const pluginLogPath = newPluginLogPath();

@@ -1,4 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
+import { DREAMER_AGENT } from "../../agents/dreamer";
 import type { MagicContextPluginConfig } from "../../config";
 import { isCompactionEnabled, isDreamerRunnable } from "../../config/agent-disable";
 import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
@@ -10,7 +11,8 @@ import type { RustToolBackends } from "../../plugin/rust-tool-backends";
 import { subagentToolRefusal } from "../../plugin/subagent-tool-policy";
 import { type Database, withAsyncPrivilegedWriter } from "../../shared/sqlite";
 import { createCtxExpandTools } from "../../tools/ctx-expand";
-import { createCtxMemoryListTools, createCtxMemoryTools } from "../../tools/ctx-memory";
+import { createCtxMemoryTools, createDreamerMemoryTools } from "../../tools/ctx-memory";
+import { CTX_MEMORY_CURATE_TOOL_NAME } from "../../tools/ctx-memory/constants";
 import { createCtxNoteTools } from "../../tools/ctx-note";
 import { createCtxReduceTools } from "../../tools/ctx-reduce";
 import { createCtxSearchTools } from "../../tools/ctx-search";
@@ -31,6 +33,7 @@ export async function registerTools(
     config: MagicContextPluginConfig,
     rustToolBackends?: RustToolBackends,
     isInternalChild?: (sessionId: string) => boolean,
+    ensureProjectRegistered = ensureProjectRegisteredFromOpenCodeDirectory,
 ) {
     const compaction = isCompactionEnabled(config);
     setCtxReduceRegisteredGlobally(compaction);
@@ -38,7 +41,7 @@ export async function registerTools(
         db,
         resolveProjectPath: (directory: string) =>
             resolveProjectIdentityForSession(directory, config.allow_home_project),
-        ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
+        ensureProjectRegistered,
     };
     const definitions = {
         ...(compaction
@@ -54,14 +57,22 @@ export async function registerTools(
                   ...(rustToolBackends ? { rustToolBackends } : {}),
               })
             : {}),
-        ...createCtxExpandTools({ db, expandTools: config.historian?.expand_tools }),
+        ...createCtxExpandTools({
+            db,
+            expandTools: config.historian?.expand_tools,
+            transformMode: config.transform_mode,
+        }),
         ...createCtxNoteTools({
             ...project,
             dreamerEnabled: isDreamerRunnable(config),
             smartNotesEnabled: config.smart_notes.enabled,
             ...(rustToolBackends ? { rustToolBackends } : {}),
         }),
-        ...createCtxSearchTools(project),
+        ...createCtxSearchTools({
+            ...project,
+            rerankConnectionFile: config.subc?.connection_file,
+            rerankConfig: config.rerank,
+        }),
         ...(config.memory.enabled
             ? {
                   ...createCtxMemoryTools({
@@ -72,7 +83,7 @@ export async function registerTools(
                       memoryDomain: config.memory.domain,
                       ...(rustToolBackends ? { rustToolBackends } : {}),
                   }),
-                  ...createCtxMemoryListTools({
+                  ...createDreamerMemoryTools({
                       ...project,
                       memoryDomain: config.memory.domain,
                       ...(rustToolBackends ? { rustToolBackends } : {}),
@@ -94,7 +105,12 @@ export async function registerTools(
                     const refusal = subagentToolRefusal(db, name, call.sessionID, isInternalChild);
                     if (refusal) return { content: refusal };
                     // Admit write tools asynchronously before their synchronous storage helpers run.
-                    if (name === "ctx_memory" || name === "ctx_note" || name === "ctx_reduce")
+                    if (
+                        name === "ctx_memory" ||
+                        name === "ctx_note" ||
+                        name === "ctx_reduce" ||
+                        (name === CTX_MEMORY_CURATE_TOOL_NAME && call.agent === DREAMER_AGENT)
+                    )
                         await withAsyncPrivilegedWriter(db, () => undefined);
                     // Parse like OpenCode 1 does: keep unknown keys and fall back to
                     // the raw input on a type error. Each tool validates its own

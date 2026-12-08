@@ -1,17 +1,16 @@
 import {
+	logRejectedModelLimit,
+	MAX_SANE_LIMIT,
 	type OutputReserveConfig,
 	resolveOutputReserve,
 } from "@magic-context/core/shared/models-dev-cache";
 import {
 	applyProvenInputFloor,
 	deriveWindowGeometry,
-	getWindowOverlay,
-	resolveWindowOverlayFacts,
 	type WindowGeometryResult,
 } from "@magic-context/core/shared/window-geometry";
 
 const MIN_SANE_LIMIT = 16_000;
-const MAX_SANE_LIMIT = 10_000_000;
 
 export interface PiModelLimit {
 	provider?: string;
@@ -50,18 +49,43 @@ export function resolvePiWindowGeometry(
 		: undefined;
 	const observedWindow =
 		args.rawContextWindowSource === "catalog" ? undefined : rawWindow;
+	const modelWindow = args.model?.contextWindow;
 	const catalogWindow =
 		args.rawContextWindowSource === "catalog" && rawWindow !== undefined
 			? rawWindow
-			: isSaneLimit(args.model?.contextWindow)
-				? args.model.contextWindow
+			: isSaneLimit(modelWindow)
+				? modelWindow
 				: undefined;
+	const providerID = args.model?.provider ?? "unknown";
+	const modelID = args.model?.id ?? "unknown";
+	const logRejections = (fallback: number | undefined) => {
+		const key = `${providerID}/${modelID}`;
+		if (rawWindow === undefined) {
+			logRejectedModelLimit(
+				key,
+				args.rawContextWindowSource === "catalog"
+					? "catalog contextWindow"
+					: "reported contextWindow",
+				args.rawContextWindow,
+				fallback,
+			);
+		}
+		if (catalogWindow === undefined) {
+			logRejectedModelLimit(
+				key,
+				"catalog contextWindow",
+				modelWindow,
+				fallback,
+			);
+		}
+	};
 	// A percentage can reconstruct an old denominator, not prove that a
 	// provider accepted it. In particular it can reproduce a poisoned floor.
 	const context = observedWindow ?? catalogWindow ?? args.provenInputTokens;
-	if (!isSaneLimit(context)) return undefined;
-	const providerID = args.model?.provider ?? "unknown";
-	const modelID = args.model?.id ?? "unknown";
+	if (!isSaneLimit(context)) {
+		logRejections(undefined);
+		return undefined;
+	}
 	const outputReserveOverride = resolveOutputReserve(
 		providerID,
 		modelID,
@@ -77,11 +101,6 @@ export function resolvePiWindowGeometry(
 		{
 			providerLimit:
 				observedWindow === undefined ? undefined : { context: observedWindow },
-			overlay: resolveWindowOverlayFacts(
-				providerID,
-				modelID,
-				getWindowOverlay(),
-			),
 			contextCap: isSaneLimit(args.detectedContextLimit)
 				? args.detectedContextLimit
 				: undefined,
@@ -89,7 +108,10 @@ export function resolvePiWindowGeometry(
 			harness: "pi",
 		},
 	);
-	if (!result) return result;
+	if (!result) {
+		logRejections(undefined);
+		return result;
+	}
 	let resolved = result;
 	const persistedUsable =
 		isSaneLimit(args.persistedInputTokens) &&
@@ -121,6 +143,7 @@ export function resolvePiWindowGeometry(
 		resolved = applyProvenInputFloor(resolved, args.provenInputTokens).geometry;
 	}
 
+	logRejections(resolved.usableSoft);
 	return resolved;
 }
 

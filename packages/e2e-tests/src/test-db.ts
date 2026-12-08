@@ -1,7 +1,13 @@
 import { Database } from "bun:sqlite";
 
+class TestDatabase extends Database {
+    override close(): void {
+        super.close(true);
+    }
+}
+
 /**
- * Open a SQLite handle for an e2e test with a non-zero `busy_timeout` always set.
+ * Open a SQLite handle for an e2e test with a bounded `busy_timeout` and synchronous disposal.
  *
  * The e2e suite runs many files in parallel against a per-test shared
  * `context.db` while the plugin under test writes to the same file. A handle
@@ -10,15 +16,22 @@ import { Database } from "bun:sqlite";
  * flaky "database is locked" failures under load rather than a real regression.
  * Setting a timeout makes the handle WAIT for the lock instead of failing.
  *
- * Every test that opens the context DB directly (reader or writer) must go
- * through this helper so the timeout can never be forgotten — a bare
- * `new Database(...)` in a test reintroduces the flake.
+ * Closing finalizes one-shot `prepare()` statements as well as cached queries.
+ * Otherwise Bun can defer the native close until garbage collection. The
+ * store uses SQLite's write-ahead log, and the last connection to close
+ * folds that log back into the database under an exclusive lock. If that
+ * late close is the last connection, it can take the lock just as a
+ * restarted host opens the store, before the host sets its busy timeout.
+ *
+ * Open test readers and writers here, or set a timeout of at least five seconds
+ * before the handle's first use. For a deliberately fail-fast connection, put
+ * `// sqlite-busy-timeout: no-wait -- <reason>` directly above the open.
  */
 export function openTestDb(
-	path: string,
-	options?: { readonly?: boolean; readwrite?: boolean },
+    path: string,
+    options?: ConstructorParameters<typeof Database>[1],
 ): Database {
-	const db = new Database(path, options);
-	db.exec("PRAGMA busy_timeout=5000");
-	return db;
+    const db = new TestDatabase(path, options);
+    db.exec("PRAGMA busy_timeout=5000");
+    return db;
 }

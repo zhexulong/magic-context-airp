@@ -19,12 +19,14 @@ import { ensureSessionMetaRow } from "./storage-meta-shared";
 import {
     isPersistedTrailingBlankDecision,
     type PersistedTrailingBlankDecision,
+    parseReplayDocument,
     ReplayDocumentError,
     readAllTrailingBlankDecisions,
     readReplayDocument,
     readReplayTrailingBlankSubset,
     updateTrailingBlankDecisions,
 } from "./storage-replay-document";
+import { type UnservedRewriteState, unservedRewriteFromRaw } from "./storage-unserved-rewrite";
 
 export type { PersistedTrailingBlankDecision } from "./storage-replay-document";
 
@@ -130,7 +132,7 @@ export type NoteNudgeDeliveryOutcome =
 export type AppendAutoSearchHintOutcome =
     | { ok: true; kind: "appended"; decision: AutoSearchHintDecision }
     | { ok: true; kind: "already-present"; decision: AutoSearchHintDecision }
-    | { ok: false; kind: "cas-exhausted" };
+    | { ok: false; kind: "cas-exhausted" | "storage-busy" };
 
 export interface PersistedTodoSyntheticAnchor {
     callId: string;
@@ -196,6 +198,11 @@ export interface ProtectedTailDrainBudgetState {
     limitTokens: number;
 }
 
+export interface ProtectedTailDrainSkip {
+    reason: "budget-spent" | "failure-backoff";
+    nextEligibleAt: number;
+}
+
 export interface ProtectedTailDrainReserveResult {
     ok: boolean;
     reservedTokens: number;
@@ -203,6 +210,7 @@ export interface ProtectedTailDrainReserveResult {
     reservation: ProtectedTailDrainReservation | null;
     budgetState: ProtectedTailDrainBudgetState | null;
     skippedReason?: string;
+    drainSkip?: ProtectedTailDrainSkip;
 }
 
 /** Describe the internal limiter without implying that the model provider rejected a request. */
@@ -856,6 +864,22 @@ function drainFailureBackoffActive(meta: ProtectedTailMeta, now: number): boolea
     );
 }
 
+function describeDrainSkip(
+    meta: ProtectedTailMeta,
+    bypassSuspended: boolean,
+): ProtectedTailDrainSkip {
+    const resetAt = meta.protectedTailDrainWindowStartedAt + DRAIN_WINDOW_MS;
+    return bypassSuspended
+        ? {
+              reason: "failure-backoff",
+              nextEligibleAt: Math.min(
+                  resetAt,
+                  meta.historianDrainFailureAt + EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
+              ),
+          }
+        : { reason: "budget-spent", nextEligibleAt: resetAt };
+}
+
 /** Cheap admission check; the runner still reserves atomically before invoking a model. */
 export function getProtectedTailDrainBudgetSkip(args: {
     db: Database;
@@ -864,16 +888,24 @@ export function getProtectedTailDrainBudgetSkip(args: {
     usable: number;
     perRunCap: number;
     executeThresholdPercentage: number;
+    /**
+     * True on the pass that recovers from a provider's size rejection. That pass
+     * may run a summary although the budget is spent, and it leaves the stored
+     * catch-up latch, which follows measured usage, as it found it.
+     */
+    providerRecovery?: boolean;
     now?: number;
-}): (ProtectedTailDrainBudgetState & { nextEligibleAt: number }) | null {
+}): (ProtectedTailDrainBudgetState & ProtectedTailDrainSkip) | null {
     const now = args.now ?? Date.now();
     const meta = loadProtectedTailMeta(args.db, args.sessionId);
-    const latch = resolvedEmergencyDrainLatch(
-        meta,
-        args.usagePercentage,
-        args.executeThresholdPercentage,
-        now,
-    );
+    const latch = args.providerRecovery
+        ? meta.emergencyDrainActive
+        : resolvedEmergencyDrainLatch(
+              meta,
+              args.usagePercentage,
+              args.executeThresholdPercentage,
+              now,
+          );
     // Usage-driven catch-up transitions must survive even when admission skips the runner.
     // Only write a changed latch; admission must not charge tokens or reset the window.
     if (latch !== meta.emergencyDrainActive) {
@@ -891,17 +923,12 @@ export function getProtectedTailDrainBudgetSkip(args: {
         args.perRunCap,
     );
     if (meta.protectedTailDrainTokens < limitTokens) return null;
-    if (latch > 0 && !drainFailureBackoffActive(meta, now)) return null;
+    const bypassGranted = args.providerRecovery || latch > 0;
+    if (bypassGranted && !drainFailureBackoffActive(meta, now)) return null;
     return {
+        ...describeDrainSkip(meta, bypassGranted),
         windowStartedAt: startedAt,
         resetsAt: startedAt + DRAIN_WINDOW_MS,
-        nextEligibleAt:
-            latch > 0
-                ? Math.min(
-                      startedAt + DRAIN_WINDOW_MS,
-                      meta.historianDrainFailureAt + EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
-                  )
-                : startedAt + DRAIN_WINDOW_MS,
         resetInMs: startedAt + DRAIN_WINDOW_MS - now,
         spentTokens: meta.protectedTailDrainTokens,
         limitTokens,
@@ -912,11 +939,13 @@ export function reserveProtectedTailDrainTokens(args: {
     db: Database;
     sessionId: string;
     runId: string;
+    /** Original text and tool-input tokens, independent of drop state; excludes results and reasoning. */
     trueRawTokens: number;
     usagePercentage: number;
     usable: number;
     perRunCap: number;
     executeThresholdPercentage: number;
+    providerRecovery?: boolean;
     now?: number;
 }): ProtectedTailDrainReserveResult {
     const now = args.now ?? Date.now();
@@ -961,16 +990,20 @@ export function reserveProtectedTailDrainTokens(args: {
                 meta = loadProtectedTailMeta(args.db, args.sessionId);
             }
 
-            // Drain catch-up latch lifecycle (usage-driven). Enter when the session
-            // reaches the derived force band; exit once usage falls back below
-            // the safe zone, or after a self-expiry backstop. Persisted unconditionally
-            // so the next pass sees the resolved state even when we skip below.
-            const latchActiveSince = resolvedEmergencyDrainLatch(
-                meta,
-                args.usagePercentage,
-                args.executeThresholdPercentage,
-                now,
-            );
+            // The catch-up latch follows measured usage. It is set when usage reaches
+            // the force band, and cleared when usage falls 10 points below the
+            // execute threshold or the latch is older than
+            // EMERGENCY_DRAIN_MAX_LATCH_MS. A pass that recovers from a provider's
+            // size rejection gets the same bypass for that pass only: it reads the
+            // stored latch and never writes it.
+            const latchActiveSince = args.providerRecovery
+                ? meta.emergencyDrainActive
+                : resolvedEmergencyDrainLatch(
+                      meta,
+                      args.usagePercentage,
+                      args.executeThresholdPercentage,
+                      now,
+                  );
             if (latchActiveSince !== meta.emergencyDrainActive) {
                 args.db
                     .prepare(
@@ -978,7 +1011,7 @@ export function reserveProtectedTailDrainTokens(args: {
                     )
                     .run(latchActiveSince, args.sessionId);
             }
-            const latchActive = latchActiveSince > 0;
+            const bypassGranted = args.providerRecovery || latchActiveSince > 0;
 
             const budget = protectedTailWindowBudget(
                 args.usagePercentage,
@@ -993,7 +1026,7 @@ export function reserveProtectedTailDrainTokens(args: {
             // off. A future failure timestamp is ignored because it cannot represent a
             // recent failure after the wall clock moved backward.
             const inFailureBackoff = drainFailureBackoffActive(meta, now);
-            if (reserved <= 0 && latchActive && !inFailureBackoff) {
+            if (reserved <= 0 && bypassGranted && !inFailureBackoff) {
                 reserved = Math.min(requested, args.perRunCap);
                 bypass = true;
             }
@@ -1010,6 +1043,7 @@ export function reserveProtectedTailDrainTokens(args: {
                 result = {
                     ...result,
                     budgetState: budgetState(meta.protectedTailDrainTokens),
+                    drainSkip: describeDrainSkip(meta, bypassGranted && inFailureBackoff),
                 };
                 return;
             }
@@ -1684,8 +1718,18 @@ function casUpdateJsonArrayColumn<T>(
         const current = parseJsonArray(currentBlob, validator);
         const next = mutate(current);
         if (next === null) return true;
-        const nextBlob = stableStringify(next);
-        if (nextBlob === currentBlob) return true;
+        const encoded = stableStringify(next);
+        if (encoded === currentBlob) return true;
+        // Keep updates within one size step so SQLite need not rewrite the
+        // adjacent wide columns. JSON readers ignore the trailing spaces.
+        // A callback that returns an equivalent array can repad a value from
+        // another step, but public callers return null for a no-op.
+        let nextBlob = encoded;
+        if (column === "auto_search_hint_decisions") {
+            const remainder = Buffer.byteLength(encoded) % AUTO_SEARCH_HINT_PAD_BYTES;
+            if (remainder !== 0) nextBlob += " ".repeat(AUTO_SEARCH_HINT_PAD_BYTES - remainder);
+        }
+        if (nextBlob === rawCurrent) return true;
         const result = db
             .prepare(
                 `UPDATE session_meta SET ${column} = ? WHERE session_id = ? AND ${column} IS ?`,
@@ -1826,26 +1870,6 @@ export function pruneNoteNudgeAnchors(
     return pruned;
 }
 
-export function pruneAutoSearchHintDecisions(
-    db: Database,
-    sessionId: string,
-    visibleMessageIds: Set<string>,
-): number {
-    let pruned = 0;
-    casUpdateJsonArrayColumn(
-        db,
-        sessionId,
-        "auto_search_hint_decisions",
-        isValidAutoSearchHintDecision,
-        (current) => {
-            const next = current.filter((decision) => visibleMessageIds.has(decision.messageId));
-            pruned = current.length - next.length;
-            return pruned > 0 ? next : null;
-        },
-    );
-    return pruned;
-}
-
 export function removeNoteNudgeAnchorByMessageId(
     db: Database,
     sessionId: string,
@@ -1865,6 +1889,106 @@ export function removeNoteNudgeAnchorByMessageId(
         { ensureRow: false },
     );
     return ok && removed;
+}
+
+/**
+ * Discard saved search hints and no-hint omissions only for message IDs the caller
+ * proved were removed by a summary boundary or deleted by the host. An ID absent
+ * from today's branch may reappear and still needs its record to restore cached
+ * bytes, so callers must not pass the complement of today's visible IDs.
+ */
+export function pruneAutoSearchHintDecisions(
+    db: Database,
+    sessionId: string,
+    retiredMessageIds: ReadonlySet<string>,
+): number {
+    if (retiredMessageIds.size === 0) return 0;
+    return updateAutoSearchHintRetirement(db, sessionId, retiredMessageIds).pruned;
+}
+
+const pendingAutoSearchRetirements = new WeakMap<Database, Map<string, Set<string>>>();
+export const AUTO_SEARCH_DECISION_SOFT_LIMIT = 2000;
+const AUTO_SEARCH_HINT_PAD_BYTES = 8 * 1024;
+
+/** Record IDs removed under a history summary in memory, without a SQLite write on replay. */
+export function queueAutoSearchHintDecisionRetirement(
+    db: Database,
+    sessionId: string,
+    messageIds: ReadonlySet<string>,
+): void {
+    if (messageIds.size === 0) return;
+    let sessions = pendingAutoSearchRetirements.get(db);
+    if (!sessions) {
+        sessions = new Map();
+        pendingAutoSearchRetirements.set(db, sessions);
+    }
+    let retired = sessions.get(sessionId);
+    if (!retired) {
+        retired = new Set();
+        sessions.set(sessionId, retired);
+    }
+    for (const id of messageIds) retired.add(id);
+}
+
+/** Flush only when the host permits a prefix rebuild (busting/HARD), not cached-prefix replay. */
+export function flushAutoSearchHintDecisionRetirement(
+    db: Database,
+    sessionId: string,
+    visibleMessageIds: ReadonlySet<string>,
+): number {
+    const sessions = pendingAutoSearchRetirements.get(db);
+    const retired = sessions?.get(sessionId) ?? new Set<string>();
+    const outcome = updateAutoSearchHintRetirement(db, sessionId, retired, visibleMessageIds);
+    if (outcome.ok) sessions?.delete(sessionId);
+    return outcome.pruned;
+}
+
+function updateAutoSearchHintRetirement(
+    db: Database,
+    sessionId: string,
+    retiredMessageIds: ReadonlySet<string>,
+    visibleMessageIds?: ReadonlySet<string>,
+): { ok: boolean; pruned: number } {
+    let pruned = 0;
+    const ok = casUpdateJsonArrayColumn(
+        db,
+        sessionId,
+        "auto_search_hint_decisions",
+        isValidAutoSearchHintDecision,
+        (current) => {
+            let next = current.filter(
+                (decision) =>
+                    !retiredMessageIds.has(decision.messageId) ||
+                    visibleMessageIds?.has(decision.messageId),
+            );
+            // After summaries replace raw messages, saved decisions normally track the
+            // remaining users. With compaction off all users remain: the blob is bounded
+            // by the session's own user-message count, not a hard cap. Keep every visible
+            // hint and no-hint record. Above the generous limit, discard only oldest
+            // hidden no-hint records; that removes no bytes from this request. Under the
+            // host's rebuild contract, restoring an evicted earlier ID as a new tail
+            // requires a revert and full prefix rebuild. Saved hints still require proof
+            // that their messages were summarized or deleted before they can be removed.
+            let excess = next.length - AUTO_SEARCH_DECISION_SOFT_LIMIT;
+            if (visibleMessageIds && excess > 0) {
+                next = next.filter((decision) => {
+                    if (
+                        excess > 0 &&
+                        decision.decision === "no-hint" &&
+                        !visibleMessageIds.has(decision.messageId)
+                    ) {
+                        excess--;
+                        return false;
+                    }
+                    return true;
+                });
+            }
+            pruned = current.length - next.length;
+            return pruned > 0 ? next : null;
+        },
+        { ensureRow: false },
+    );
+    return { ok, pruned: ok ? pruned : 0 };
 }
 
 export function removeAutoSearchHintDecisionByMessageId(
@@ -2038,13 +2162,19 @@ export function clearHistorianFailureState(db: Database, sessionId: string): voi
 
 // ── Overflow detection state ──
 //
-// Recovery can be armed by either a provider rejection or a proactive model
-// shrink check. Persisting the origin keeps restarts from conflating the two:
+// Recovery can be armed by a provider rejection, a proactive model shrink
+// check, or a pass that measured its own request over the window after it
+// could not cut the summarized history out of it
+// (`history_boundary_over_window`). Persisting the origin keeps restarts from
+// conflating them:
 // only the provider's own overflow rejection is trustworthy enough for the
 // transform to abort before another request. Numeric gating is deferred to the
 // module-side provider-accurate estimator.
 
-export type EmergencyRecoveryOrigin = "provider_overflow" | "proactive_model_shrink";
+export type EmergencyRecoveryOrigin =
+    | "provider_overflow"
+    | "proactive_model_shrink"
+    | "history_boundary_over_window";
 
 export interface PersistedOverflowState {
     /** Provider-reported context limit from the overflow error; 0 means none detected. */
@@ -2066,7 +2196,11 @@ function normalizeDetectedLimitModelKey(modelKey: string | null | undefined): st
 }
 
 function normalizeEmergencyRecoveryOrigin(value: unknown): EmergencyRecoveryOrigin | null {
-    return value === "provider_overflow" || value === "proactive_model_shrink" ? value : null;
+    return value === "provider_overflow" ||
+        value === "proactive_model_shrink" ||
+        value === "history_boundary_over_window"
+        ? value
+        : null;
 }
 
 type PersistedOverflowRow = {
@@ -2351,7 +2485,11 @@ function parsePersistedCompactionMarkerState(
                       ? parsed.targetEndMessageId
                       : null;
             return {
-                ...(parsed as Omit<PersistedCompactionMarkerState, "targetEndMessageId">),
+                boundaryMessageId: parsed.boundaryMessageId,
+                summaryMessageId: parsed.summaryMessageId,
+                compactionPartId: parsed.compactionPartId,
+                summaryPartId: parsed.summaryPartId,
+                boundaryOrdinal: parsed.boundaryOrdinal,
                 targetEndMessageId,
             };
         }
@@ -2377,6 +2515,64 @@ export function getPersistedCompactionMarkerState(
         row?.compaction_marker_state,
         row?.compaction_marker_target_end_message_id,
     );
+}
+
+/** Publication intent shares the marker JSON, but ordinary readers never emit it into model requests. */
+export function getCompactionMarkerPublicationState(
+    db: Database,
+    sessionId: string,
+): {
+    raw: string;
+    pending: PersistedCompactionMarkerState | null;
+} {
+    const row = db
+        .prepare("SELECT compaction_marker_state FROM session_meta WHERE session_id = ?")
+        .get(sessionId) as { compaction_marker_state: string | null } | undefined;
+    const raw = row?.compaction_marker_state ?? "";
+    let pending: PersistedCompactionMarkerState | null = null;
+    try {
+        pending = parsePersistedCompactionMarkerState(JSON.stringify(JSON.parse(raw).pending));
+    } catch {
+        // Empty or malformed old state has no recoverable publication intent.
+    }
+    return { raw, pending };
+}
+
+/** Compare the whole envelope so a retry cannot overwrite a newer publisher or clear. */
+export function compareAndSetCompactionMarkerPublicationState(
+    db: Database,
+    sessionId: string,
+    expectedRaw: string,
+    state: PersistedCompactionMarkerState | null,
+    pending: PersistedCompactionMarkerState | null,
+): string {
+    return db
+        .transaction(() => {
+            ensureSessionMetaRow(db, sessionId);
+            // Preserve the existing JSON, including a cleared marker retained for replay,
+            // while publication is pending. Replace the marker only when regenerating
+            // the cached model request, rather than replaying its existing bytes.
+            let envelope: Record<string, unknown> = {};
+            if (pending) {
+                try {
+                    const parsed = JSON.parse(expectedRaw);
+                    if (parsed && typeof parsed === "object") envelope = parsed;
+                } catch {
+                    // A malformed record cannot provide a usable publication-state envelope.
+                }
+            }
+            const raw = JSON.stringify(pending ? { ...envelope, pending } : state);
+            const result = db
+                .prepare(
+                    `UPDATE session_meta SET compaction_marker_state = ?, compaction_marker_target_end_message_id = ?
+             WHERE session_id = ? AND COALESCE(compaction_marker_state, '') = ?`,
+                )
+                .run(raw, state?.targetEndMessageId ?? null, sessionId, expectedRaw);
+            if (result.changes !== 1)
+                throw new Error("marker publication state changed concurrently");
+            return raw;
+        })
+        .immediate();
 }
 
 export function setPersistedCompactionMarkerState(
@@ -2605,6 +2801,32 @@ export function thinkingBindingRecoveryFrozenId(messageId: string): string {
     return `${THINKING_BINDING_RECOVERY_FROZEN_PREFIX}${messageId}`;
 }
 
+/**
+ * Ledger entry naming an OpenCode message whose signed thinking a
+ * compaction-off pass removed from the wire. OpenCode's compaction-off never
+ * applies the binding-mismatch entries above (managed mode wrote them, and
+ * compaction-off served those blocks unstripped), so it replays only these.
+ * The same id is also written as a binding-mismatch entry, so a session that
+ * returns to managed mode keeps the strip. (Pi replays its binding-mismatch
+ * entries in compaction-off too, so it needs no entry of this kind.)
+ */
+export const COMPACTION_OFF_THINKING_FROZEN_PREFIX = "compaction_off_thinking:";
+
+export function compactionOffThinkingFrozenId(messageId: string): string {
+    return `${COMPACTION_OFF_THINKING_FROZEN_PREFIX}${messageId}`;
+}
+
+/** The message ids named by compaction-off thinking strips in a ledger. */
+export function compactionOffFrozenThinkingIds(ledger: Iterable<string>): Set<string> {
+    const ids = new Set<string>();
+    for (const entry of ledger) {
+        if (!entry.startsWith(COMPACTION_OFF_THINKING_FROZEN_PREFIX)) continue;
+        const id = entry.slice(COMPACTION_OFF_THINKING_FROZEN_PREFIX.length);
+        if (id.length > 0) ids.add(id);
+    }
+    return ids;
+}
+
 export function getThinkingBindingRecoveryTarget(db: Database, sessionId: string): string | null {
     const row = db
         .prepare("SELECT thinking_binding_recovery_target FROM session_meta WHERE session_id = ?")
@@ -2624,6 +2846,44 @@ export function armThinkingBindingRecovery(db: Database, sessionId: string): voi
     db.prepare(
         "UPDATE session_meta SET thinking_binding_recovery_target = ? WHERE session_id = ?",
     ).run(THINKING_BINDING_RECOVERY_ALL_ASSISTANTS, sessionId);
+    // A new rejection: the next pass applies the recovery again.
+    bindingRecoveriesAwaitingClear.delete(sessionId);
+}
+
+/**
+ * Sessions whose armed binding recovery this process has applied but could not
+ * clear. The flag is one value for every rejection, so a pass that read it
+ * again would strip every block once more, including thinking produced after
+ * the recovery. Kept in memory only: it says what this process did.
+ */
+const bindingRecoveriesAwaitingClear = new Map<string, string>();
+
+/** The recovery armed as `target` was applied on a pass whose clear failed. */
+export function noteBindingRecoveryAwaitingClear(sessionId: string, target: string): void {
+    bindingRecoveriesAwaitingClear.set(sessionId, target);
+}
+
+/** The armed target this process applied and has not cleared yet, if any. */
+export function bindingRecoveryAwaitingClear(sessionId: string): string | undefined {
+    return bindingRecoveriesAwaitingClear.get(sessionId);
+}
+
+/**
+ * Retry the clear of a recovery this process applied. True once the flag is
+ * gone (this call cleared it, or something else did); false while it stays
+ * armed. A throw leaves it awaiting the next retry.
+ */
+export function retryBindingRecoveryClear(db: Database, sessionId: string): boolean {
+    const target = bindingRecoveriesAwaitingClear.get(sessionId);
+    if (target === undefined) return true;
+    if (
+        clearThinkingBindingRecoveryIf(db, sessionId, target) ||
+        getThinkingBindingRecoveryTarget(db, sessionId) !== target
+    ) {
+        bindingRecoveriesAwaitingClear.delete(sessionId);
+        return true;
+    }
+    return false;
 }
 
 /** Clear only the flag this live pass actually applied; a concurrent re-arm wins. */
@@ -2870,10 +3130,48 @@ export function addStaleReduceStrippedIds(
  * because the empty sentinel is filtered off the Anthropic wire).
  */
 export function getProcessedImageStrippedIds(db: Database, sessionId: string): Set<string> {
+    return new Set(getProcessedImageMarkers(db, sessionId).keys());
+}
+
+export type ProcessedImageMarker = "" | "[image stripped]";
+
+/** Old string arrays stored message ids rendered with empty text; provider switches must preserve that text. */
+export function parseProcessedImageMarkers(
+    raw: string | null | undefined,
+): Map<string, ProcessedImageMarker> {
+    if (!raw) return new Map();
+    try {
+        const parsed = JSON.parse(raw);
+        const ids = Array.isArray(parsed) ? parsed : parsed?.ids;
+        const textIds = new Set(Array.isArray(parsed?.textMarkerIds) ? parsed.textMarkerIds : []);
+        return new Map(
+            (Array.isArray(ids) ? ids : [])
+                .filter((id): id is string => typeof id === "string")
+                .map((id) => [id, textIds.has(id) ? "[image stripped]" : ""]),
+        );
+    } catch {
+        return new Map();
+    }
+}
+
+export function serializeProcessedImageMarkers(
+    markers: ReadonlyMap<string, ProcessedImageMarker>,
+): string {
+    const ids = [...markers.keys()];
+    if (ids.length === 0) return "";
+    const textMarkerIds = ids.filter((id) => markers.get(id) === "[image stripped]");
+    // Sessions using only empty markers retain the original JSON id-array encoding.
+    return JSON.stringify(textMarkerIds.length > 0 ? { ids, textMarkerIds } : ids);
+}
+
+export function getProcessedImageMarkers(
+    db: Database,
+    sessionId: string,
+): Map<string, ProcessedImageMarker> {
     const row = db
         .prepare("SELECT processed_image_stripped_ids FROM session_meta WHERE session_id = ?")
         .get(sessionId) as { processed_image_stripped_ids?: string } | null;
-    return new Set(parseStrippedBlob(row?.processed_image_stripped_ids));
+    return parseProcessedImageMarkers(row?.processed_image_stripped_ids);
 }
 
 /**
@@ -2886,6 +3184,7 @@ export function addProcessedImageStrippedIds(
     db: Database,
     sessionId: string,
     ids: Iterable<string>,
+    marker: ProcessedImageMarker | ReadonlyMap<string, ProcessedImageMarker> = "",
 ): boolean {
     const add = [...ids];
     if (add.length === 0) return true;
@@ -2896,16 +3195,16 @@ export function addProcessedImageStrippedIds(
             .prepare("SELECT processed_image_stripped_ids FROM session_meta WHERE session_id = ?")
             .get(sessionId) as { processed_image_stripped_ids?: string | null } | undefined;
         const rawStored = row ? (row.processed_image_stripped_ids ?? null) : null;
-        const current = new Set<string>(parseStrippedBlob(rawStored));
+        const current = parseProcessedImageMarkers(rawStored);
         let changed = false;
         for (const id of add) {
             if (!current.has(id)) {
-                current.add(id);
+                current.set(id, typeof marker === "string" ? marker : (marker.get(id) ?? ""));
                 changed = true;
             }
         }
         if (!changed) return true;
-        const nextBlob = JSON.stringify([...current]);
+        const nextBlob = serializeProcessedImageMarkers(current);
         const result = db
             .prepare(
                 "UPDATE session_meta SET processed_image_stripped_ids = ? WHERE session_id = ? AND processed_image_stripped_ids IS ?",
@@ -3025,8 +3324,11 @@ export function getCompactionMarkerHealth(
 
 /** Frozen rendering decisions consumed by one postprocess pass. */
 export interface PostprocessReplaySnapshot {
+    servedShapeRepair?: unknown;
+    executeReclaim?: unknown;
     staleReduceStrippedIds: Set<string>;
     processedImageStrippedIds: Set<string>;
+    processedImageMarkers: Map<string, ProcessedImageMarker>;
     strippedPlaceholderIds: Set<string>;
     hiddenSeamPlaceholderIds: Set<string>;
     noteNudgeAnchors: NoteNudgeAnchor[];
@@ -3038,6 +3340,19 @@ export interface PostprocessReplaySnapshot {
     mergedReasoningStrippedIds: Set<string>;
     thinkingBindingRecoveryTarget: string | null;
     trailingBlankDecisions: Map<string, PersistedTrailingBlankDecision>;
+    /** The saved-change counters, read from the same replay-document column. */
+    unservedRewrite: UnservedRewriteState;
+}
+
+function executeReclaimFromReplay(raw: string | null | undefined): unknown {
+    try {
+        return parseReplayDocument(raw).executeReclaim;
+    } catch {
+        // An unsupported replay document must remain untouched. Existing cleanup
+        // can still ride a fold; originating execute-reclaim requires persisting
+        // its consecutive held-execute counter first.
+        return undefined;
+    }
 }
 
 /**
@@ -3085,8 +3400,19 @@ export function loadPostprocessReplaySnapshot(
         row?.todo_permission_denied === 1 ? true : row?.todo_permission_denied === 0 ? false : null;
     const thinkingBindingRecoveryTarget = row?.thinking_binding_recovery_target;
     return {
+        servedShapeRepair: (() => {
+            try {
+                return parseReplayDocument(row?.trailing_blank_decisions).servedShapeRepair;
+            } catch {
+                return undefined;
+            }
+        })(),
+        executeReclaim: executeReclaimFromReplay(row?.trailing_blank_decisions),
         staleReduceStrippedIds: new Set(parseStrippedBlob(row?.stale_reduce_stripped_ids)),
-        processedImageStrippedIds: new Set(parseStrippedBlob(row?.processed_image_stripped_ids)),
+        processedImageStrippedIds: new Set(
+            parseProcessedImageMarkers(row?.processed_image_stripped_ids).keys(),
+        ),
+        processedImageMarkers: parseProcessedImageMarkers(row?.processed_image_stripped_ids),
         strippedPlaceholderIds: new Set(placeholders.ids),
         hiddenSeamPlaceholderIds: new Set(placeholders.hiddenSeamIds),
         noteNudgeAnchors: parseJsonArray(row?.note_nudge_anchors, isValidNoteNudgeAnchor),
@@ -3116,6 +3442,7 @@ export function loadPostprocessReplaySnapshot(
             sessionId,
             row?.trailing_blank_decisions,
         ),
+        unservedRewrite: unservedRewriteFromRaw(row?.trailing_blank_decisions),
     };
 }
 
@@ -3229,9 +3556,13 @@ export function getPendingPiCompactionMarkerState(
     } catch {
         // Fall through to clear malformed durable state below.
     }
-    db.prepare(
-        "UPDATE session_meta SET pending_pi_compaction_marker_state = NULL WHERE session_id = ? AND pending_pi_compaction_marker_state = ?",
-    ).run(sessionId, raw);
+    const cleared = db
+        .prepare(
+            "UPDATE session_meta SET pending_pi_compaction_marker_state = NULL WHERE session_id = ? AND pending_pi_compaction_marker_state = ?",
+        )
+        .run(sessionId, raw);
+    if (cleared.changes > 0)
+        sessionLog(sessionId, "Pi compaction-marker clear: reason=malformed-state");
     return null;
 }
 
@@ -3239,9 +3570,19 @@ export function setPendingPiCompactionMarkerState(
     db: Database,
     sessionId: string,
     state: PendingPiCompactionMarker | null,
+    clearReason = "explicit-reset",
 ): void {
     ensureSessionMetaRow(db, sessionId);
-    const blob = state ? stableStringify(state) : null;
+    if (state === null) {
+        const pending = getPendingPiCompactionMarkerState(db, sessionId);
+        if (pending) clearPendingPiCompactionMarkerStateIf(db, sessionId, pending, clearReason);
+        else
+            db.prepare(
+                "UPDATE session_meta SET pending_pi_compaction_marker_state = NULL WHERE session_id = ? AND pending_pi_compaction_marker_state = ''",
+            ).run(sessionId);
+        return;
+    }
+    const blob = stableStringify(state);
     db.prepare(
         "UPDATE session_meta SET pending_pi_compaction_marker_state = ? WHERE session_id = ?",
     ).run(blob, sessionId);
@@ -3251,6 +3592,8 @@ export function clearPendingPiCompactionMarkerStateIf(
     db: Database,
     sessionId: string,
     expected: PendingPiCompactionMarker,
+    // Pass null to log this marker's removal only after the caller commits its surrounding transaction.
+    reason: string | null = "explicit-clear",
 ): boolean {
     const expectedBlob = stableStringify(expected);
     const result = db
@@ -3259,7 +3602,20 @@ export function clearPendingPiCompactionMarkerStateIf(
              WHERE session_id = ? AND pending_pi_compaction_marker_state = ?`,
         )
         .run(sessionId, expectedBlob);
+    if (result.changes > 0 && reason !== null)
+        logPiCompactionMarkerClear(sessionId, expected, reason);
     return result.changes > 0;
+}
+
+export function logPiCompactionMarkerClear(
+    sessionId: string,
+    marker: PendingPiCompactionMarker,
+    reason: string,
+): void {
+    sessionLog(
+        sessionId,
+        `Pi compaction-marker clear: reason=${reason} endMessageId=${marker.endMessageId} ordinal=${marker.ordinal} firstKeptEntryId=${marker.firstKeptEntryId ?? "<none>"}`,
+    );
 }
 
 export function getSessionsWithPendingPiMarker(db: Database): string[] {
@@ -3293,6 +3649,34 @@ export function getSessionsWithPendingMarker(db: Database): string[] {
         )
         .all() as Array<{ session_id: string }>;
     return rows.map((r) => r.session_id);
+}
+
+/**
+ * Whether the cached m[0]/m[1] pair already renders the history that a
+ * session's pending compaction marker summarizes. The pair records the last
+ * compartment end it rendered (`cached_m0_last_baseline_end_message_id`); the
+ * history is covered when that compartment ends at or after the pending
+ * marker's boundary. The next pass serves this cached pair, so a covered
+ * history needs no further refresh: only the marker move is outstanding.
+ */
+export function cachedHeadCoversPendingCompactionMarker(db: Database, sessionId: string): boolean {
+    const pending = getPendingCompactionMarkerState(db, sessionId);
+    if (!pending) return false;
+    const head = db
+        .prepare(
+            `SELECT length(cached_m0_bytes) > 0 AND length(cached_m1_bytes) > 0 AS complete,
+                    cached_m0_last_baseline_end_message_id AS baseline
+               FROM session_meta WHERE session_id = ?`,
+        )
+        .get(sessionId) as { complete: number | null; baseline: string | null } | null;
+    if (head?.complete !== 1 || !head.baseline) return false;
+    if (head.baseline === pending.endMessageId) return true;
+    const rendered = db
+        .prepare(
+            "SELECT MAX(end_message) AS endMessage FROM compartments WHERE session_id = ? AND end_message_id = ?",
+        )
+        .get(sessionId, head.baseline) as { endMessage: number | null } | null;
+    return typeof rendered?.endMessage === "number" && rendered.endMessage >= pending.ordinal;
 }
 
 export function setSessionWorkMetrics(

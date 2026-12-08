@@ -22,9 +22,15 @@ import { log } from "@magic-context/core/shared/logger";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "@magic-context/core/shared/prompt-surface-runtime";
 import { createPromptSurfaceRuntime } from "@magic-context/core/shared/prompt-surface-runtime";
-import { adaptCtxNoteDescription } from "@magic-context/core/tools/ctx-note/constants";
+import {
+	adaptCtxNoteDescription,
+	withoutSmartNoteText,
+} from "@magic-context/core/tools/ctx-note/constants";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "@magic-context/core/tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "@magic-context/core/tools/parameter-descriptions";
+import { restoreOmpMentions } from "../omp-mentions";
+import { resolvePiHarnessKind } from "../pi-harness-kind";
+import type { TodoOverlayUpdater } from "../todo-capture-pi";
 import { createCtxExpandTool } from "./ctx-expand";
 import { createCtxMemoryListTool, createCtxMemoryTool } from "./ctx-memory";
 import { createCtxNoteTool } from "./ctx-note";
@@ -35,6 +41,16 @@ import { registerTodosCommand } from "./todo-view-pi";
 import { createTodowriteTool } from "./todowrite";
 
 const CTX_MEMORY_TOOL_NAME = "ctx_memory";
+
+type OmpEssentialTool = { loadMode?: "essential" };
+
+/** Keep OMP context tool schemas in the model's top-level list, not its tool catalog. */
+function setOmpEssentialLoadMode<T extends ToolDefinition>(
+	definition: T,
+): T & OmpEssentialTool {
+	if (resolvePiHarnessKind() !== "omp") return definition;
+	return Object.assign(definition, { loadMode: "essential" as const });
+}
 
 /**
  * Keep Pi's active tool set aligned with the current project's memory policy.
@@ -66,6 +82,8 @@ export interface RegisterToolsOptions {
 	memoryDomain?: MemoryDomain;
 	embeddingEnabled?: boolean;
 	gitCommitsEnabled?: boolean;
+	rerankConnectionFile?: string;
+	rerankConfig?: import("@magic-context/core/config/schema/magic-context").RerankConfig;
 	/** Resolve the current directory's project identity using the user-level home-project setting. */
 	resolveProjectIdentity?: (ctx: { cwd: string }) => string | undefined;
 	/** When true, register the separate ctx_memory_list tool and enable Curate-only
@@ -98,6 +116,8 @@ export interface RegisterToolsOptions {
 	sessionScopedToolsDisabled?: boolean;
 	/** When false, omit Magic Context's Pi todowrite tool entirely. */
 	todowriteEnabled?: boolean;
+	todoOverlay?: TodoOverlayUpdater;
+	onTodosComplete?: (sessionId: string, toolCallId?: string) => void;
 	/** Main Pi entry registers /todos; lean subagent entries keep commands off. */
 	todowriteCommandEnabled?: boolean;
 	/** In compaction-off mode, omit ctx_reduce and keep the other Pi tools available. */
@@ -128,35 +148,59 @@ export function registerMagicContextTools(
 	const hasExplicitCtxNoteOverride =
 		typeof opts.promptSurface?.tool_descriptions?.ctx_note === "string" &&
 		opts.promptSurface.tool_descriptions.ctx_note.trim().length > 0;
-	const surfaceTool = <T extends ToolDefinition>(definition: T): T => {
+	// Smart notes need smart_notes.enabled and a runnable dreamer, which evaluates
+	// their conditions. Either one off drops ctx_note's smart-note text; an
+	// omitted flag (as in subagent entries) counts as on.
+	const smartNotesAvailable =
+		opts.smartNotesEnabled !== false && opts.dreamerEnabled !== false;
+	const restoreChildMentions =
+		process.env.MAGIC_CONTEXT_PI_SUBAGENT === "1" &&
+		resolvePiHarnessKind() === "omp";
+	const surfaceTool = <T extends ToolDefinition>(
+		definition: T,
+	): T & OmpEssentialTool => {
 		const parameters = structuredClone(definition.parameters);
 		applyJsonSchemaParameterDescriptions(
 			definition.name,
 			parameters,
 			registration.preset,
-			opts.smartNotesEnabled,
+			smartNotesAvailable ? opts.smartNotesEnabled : false,
 		);
 		const registeredDescription = registration.descriptionFor(
 			definition.name,
 			definition.description,
 		);
-		return throwReturnedToolErrors({
-			...definition,
-			parameters,
-			description:
-				definition.name === "ctx_note" && !hasExplicitCtxNoteOverride
-					? adaptCtxNoteDescription(
-							registration.preset === "light"
-								? CTX_NOTE_LIGHT_DESCRIPTION
-								: registeredDescription,
-							{
-								smartNotesEnabled: opts.smartNotesEnabled,
-								todowriteEnabled: opts.todowriteEnabled,
-								memoryDomain: opts.memoryDomain,
-							},
-						)
-					: registeredDescription,
-		});
+		const description =
+			definition.name === "ctx_note" && !hasExplicitCtxNoteOverride
+				? adaptCtxNoteDescription(
+						registration.preset === "light"
+							? CTX_NOTE_LIGHT_DESCRIPTION
+							: registeredDescription,
+						{
+							smartNotesEnabled: smartNotesAvailable
+								? opts.smartNotesEnabled
+								: false,
+							todowriteEnabled: opts.todowriteEnabled,
+							memoryDomain: opts.memoryDomain,
+						},
+					)
+				: definition.name === "ctx_note" && !smartNotesAvailable
+					? withoutSmartNoteText(registeredDescription)
+					: registeredDescription;
+		return setOmpEssentialLoadMode(
+			throwReturnedToolErrors({
+				...definition,
+				parameters,
+				// Dreamer tools write memory inside the child, before the parent
+				// restores its event stream. Drop a WORD JOINER that was inserted
+				// only to keep an @ mention literal.
+				execute: (...args: Parameters<ToolDefinition["execute"]>) => {
+					if (restoreChildMentions) args[1] = restoreOmpMentions(args[1]);
+					return definition.execute(...args);
+				},
+				description,
+			}),
+		);
 	};
 
 	pi.registerTool(
@@ -168,6 +212,8 @@ export function registerMagicContextTools(
 				memoryDomain: opts.memoryDomain,
 				embeddingEnabled: opts.embeddingEnabled,
 				gitCommitsEnabled: opts.gitCommitsEnabled,
+				rerankConnectionFile: opts.rerankConnectionFile,
+				rerankConfig: opts.rerankConfig,
 				resolveProjectIdentity,
 			}),
 		),
@@ -186,7 +232,9 @@ export function registerMagicContextTools(
 		pi.registerTool(surfaceTool(createCtxMemoryTool(memoryDeps)));
 		if (opts.allowDreamerActions === true) {
 			pi.registerTool(
-				throwReturnedToolErrors(createCtxMemoryListTool(memoryDeps)),
+				setOmpEssentialLoadMode(
+					throwReturnedToolErrors(createCtxMemoryListTool(memoryDeps)),
+				),
 			);
 		}
 	}
@@ -201,7 +249,7 @@ export function registerMagicContextTools(
 			surfaceTool(
 				createCtxNoteTool({
 					db: opts.db,
-					dreamerEnabled: opts.dreamerEnabled ?? false,
+					dreamerEnabled: opts.dreamerEnabled,
 					smartNotesEnabled: opts.smartNotesEnabled,
 					resolveDreamerEnabled: opts.resolveDreamerEnabled,
 					todowriteEnabled: opts.todowriteEnabled,
@@ -219,13 +267,21 @@ export function registerMagicContextTools(
 	}
 
 	if (opts.todowriteEnabled === true) {
-		// `todowrite` parity with OpenCode. Pi-coding-agent has no built-in
-		// task list tool, so without this the synthetic-todowrite injector
-		// would never have anything to surface. The tool just captures the
-		// `todos` arg and echoes a pretty-printed JSON ack; `message_end`
-		// in index.ts snapshots `params.todos` into `session_meta.last_todo_state`
-		// for downstream synthesis. See `tools/todowrite.ts` header for rationale.
-		pi.registerTool(createTodowriteTool());
+		// Hidden no-session children can use the tool, but have no durable
+		// session in which to record the list or trigger a note.
+		pi.registerTool(
+			createTodowriteTool(
+				opts.sessionScopedToolsDisabled
+					? undefined
+					: {
+							db: opts.db,
+							todowriteEnabled: opts.todowriteEnabled,
+							compactionOff: opts.compactionOff ?? false,
+							todoOverlay: opts.todoOverlay,
+							onTodosComplete: opts.onTodosComplete,
+						},
+			),
+		);
 		if (opts.todowriteCommandEnabled !== false) {
 			registerTodosCommand(pi);
 		}

@@ -23,13 +23,27 @@ import type {
     CompartmentRunnerDeps,
     HiddenCompartmentRunnerDeps,
 } from "./compartment-runner-types";
+import type { HistorianRunProgress } from "./historian-failure-report";
 import type { ProtectedTailBoundarySnapshot } from "./protected-tail-boundary";
-import { primeTailRawMessageCache, withRawSessionMessageCache } from "./read-session-chunk";
+import {
+    primeTailRawMessageCache,
+    rawMessageWorkerSource,
+    withRawSessionMessageCache,
+} from "./read-session-chunk";
 
-export interface ActiveCompartmentRun {
+/**
+ * A run that mutates compartment state. Its start and end times, and the
+ * chunk an incremental run summarizes, let a pass that waited for it say
+ * what the run was doing (see describeHistorianJoinRefusal).
+ */
+export interface ActiveCompartmentRun extends HistorianRunProgress {
     promise: Promise<void>;
     published: boolean;
     kind?: "incremental" | "recomp" | "wrapup" | "other";
+    /** Budget already spent joining this run; later passes must not wait again. */
+    inlineJoinTimedOutBudgetMs?: number;
+    /** A settled run may still be referenced by a transform adopting its publication. */
+    settled?: boolean;
     /**
      * Set to true once the 95%-emergency user-facing notification has been
      * dispatched for this run. Prevents the notification from re-firing on
@@ -75,8 +89,11 @@ export function registerActiveCompartmentRun(
         promise: Promise.resolve(),
         published: false,
         kind,
+        startedAt: Date.now(),
     };
     const wrapped = promise.finally(() => {
+        activeRun.settled = true;
+        activeRun.endedAt = Date.now();
         // Only clear if this is still the current entry (another run may have
         // replaced us if the caller overwrote; don't stomp the replacement).
         if (activeRuns.get(sessionId)?.promise === wrapped) {
@@ -102,22 +119,24 @@ function startLeaseRenewal(
     deps: HiddenCompartmentRunnerDeps,
     holderId: string,
 ): ReturnType<typeof setInterval> {
-    return setInterval(() => {
-        try {
-            if (!renewCompartmentLease(deps.db, deps.sessionId, holderId)) {
+    return inRootAsyncContext(() =>
+        setInterval(() => {
+            try {
+                if (!renewCompartmentLease(deps.db, deps.sessionId, holderId)) {
+                    sessionLog(
+                        deps.sessionId,
+                        "compartment lease renewal failed; publish will be skipped if holder is stale",
+                    );
+                }
+            } catch (err) {
+                // A missed renewal is safe because the compartment lease has a five-minute TTL.
                 sessionLog(
                     deps.sessionId,
-                    "compartment lease renewal failed; publish will be skipped if holder is stale",
+                    `compartment lease renewal threw; publish will be skipped if holder is stale (${err instanceof Error ? err.message : String(err)})`,
                 );
             }
-        } catch (err) {
-            // A missed renewal is safe because the compartment lease has a five-minute TTL.
-            sessionLog(
-                deps.sessionId,
-                `compartment lease renewal threw; publish will be skipped if holder is stale (${err instanceof Error ? err.message : String(err)})`,
-            );
-        }
-    }, COMPARTMENT_LEASE_RENEWAL_MS);
+        }, COMPARTMENT_LEASE_RENEWAL_MS),
+    );
 }
 
 /** Historian work and its lease timers remain background work even when a pass starts them. */
@@ -180,12 +199,22 @@ function startBackgroundCompartmentAgent(
 
     const renewal = startLeaseRenewal(deps, holderId);
 
+    const activeRun: ActiveCompartmentRun = {
+        promise: Promise.resolve(),
+        published: false,
+        kind: "incremental",
+        startedAt: Date.now(),
+    };
     // Track the real underlying promise — NOT a raced wrapper.
     // This ensures activeRuns.has(sessionId) stays true until the historian run
     // actually completes, preventing duplicate runs even if an external await times out.
     const runnerDeps = withPublishedCallback({
         ...deps,
         compartmentLeaseHolderId: holderId,
+        onChunkSelected: (chunk) => {
+            activeRun.chunk = chunk;
+            deps.onChunkSelected?.(chunk);
+        },
     });
     // An async function executes its synchronous prefix immediately. Yield a whole
     // event-loop turn, not a microtask, so the awaiting transform can finish before
@@ -193,19 +222,28 @@ function startBackgroundCompartmentAgent(
     const promise = new Promise<void>((resolve) => setTimeout(resolve, 0))
         .then(() =>
             withRawSessionMessageCache(() => {
+                // Disposal can remove the history provider before this timer fires.
+                if (deps.isHistorianInstanceDisposed?.()) {
+                    updateSessionMeta(deps.db, deps.sessionId, { compartmentInProgress: false });
+                    return;
+                }
                 const snapshot = deps.boundarySnapshot;
                 try {
-                    primeTailRawMessageCache({
-                        sessionId: deps.sessionId,
-                        lastCompartmentEnd:
-                            snapshot?.lastCompartmentEndMessageId !== undefined
-                                ? snapshot.offset - 1
-                                : getLastCompartmentEndMessage(deps.db, deps.sessionId),
-                        anchorMessageId:
-                            snapshot?.lastCompartmentEndMessageId !== undefined
-                                ? snapshot.lastCompartmentEndMessageId
-                                : getLastCompartmentEndMessageId(deps.db, deps.sessionId),
-                    });
+                    if (
+                        !rawMessageWorkerSource(deps.sessionId)?.historian ||
+                        (prepareBoundary && !snapshot)
+                    )
+                        primeTailRawMessageCache({
+                            sessionId: deps.sessionId,
+                            lastCompartmentEnd:
+                                snapshot?.lastCompartmentEndMessageId !== undefined
+                                    ? snapshot.offset - 1
+                                    : getLastCompartmentEndMessage(deps.db, deps.sessionId),
+                            anchorMessageId:
+                                snapshot?.lastCompartmentEndMessageId !== undefined
+                                    ? snapshot.lastCompartmentEndMessageId
+                                    : getLastCompartmentEndMessageId(deps.db, deps.sessionId),
+                        });
                 } catch (error) {
                     sessionLog(
                         deps.sessionId,
@@ -239,6 +277,7 @@ function startBackgroundCompartmentAgent(
             // The `.catch` above has already run by the time this finalizer executes,
             // so anything thrown here would reject a promise nobody awaits. Contain
             // every step: cleanup must never become an unhandled rejection.
+            activeRun.endedAt = Date.now();
             try {
                 clearInterval(renewal);
                 releaseCompartmentLeaseBestEffort(deps.db, deps.sessionId, holderId, sessionLog);
@@ -249,7 +288,8 @@ function startBackgroundCompartmentAgent(
                 sessionLog(deps.sessionId, "compartment agent: finalizer failed:", err);
             }
         });
-    activeRuns.set(deps.sessionId, { promise, published: false, kind: "incremental" });
+    activeRun.promise = promise;
+    activeRuns.set(deps.sessionId, activeRun);
 }
 
 export interface ExecuteContextRecompOptions {
@@ -361,3 +401,5 @@ export async function executeContextRecomp(
 
 export { runCompartmentAgent } from "./compartment-runner-incremental";
 export type { PartialRecompRange } from "./compartment-runner-partial-recomp";
+
+import { inRootAsyncContext } from "../../shared/sqlite";

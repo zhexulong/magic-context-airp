@@ -7,7 +7,11 @@ import {
     getTagIdentityWriteGeneration,
     type Statement as PreparedStatement,
 } from "../../shared/sqlite";
-import { contentTagOwnerMessageId, TEXT_TAG_IDENTITY_MARKER } from "../../shared/tag-owner-id";
+import {
+    contentTagOwnerMessageId,
+    PI_FALLBACK_PREFIXES_JSON,
+    TEXT_TAG_IDENTITY_MARKER,
+} from "../../shared/tag-owner-id";
 import { tagOrderConstraintIndex } from "./migration-v95-perf-indexes";
 import { queuePendingOp, removePendingOp } from "./storage-ops";
 import { tagIdentityRevisionKey } from "./storage-tag-identity-revision";
@@ -555,7 +559,19 @@ export function updateTagInputByteSize(
 }
 
 const updateTagTokenCountStatements = new WeakMap<Database, PreparedStatement>();
+const setTagTokenCountStatements = new WeakMap<Database, PreparedStatement>();
 const updateTagInputTokenCountStatements = new WeakMap<Database, PreparedStatement>();
+
+function getSetTagTokenCountStatement(db: Database): PreparedStatement {
+    let stmt = setTagTokenCountStatements.get(db);
+    if (!stmt) {
+        stmt = db.prepare(
+            "UPDATE tags SET token_count = ? WHERE session_id = ? AND tag_number = ?",
+        );
+        setTagTokenCountStatements.set(db, stmt);
+    }
+    return stmt;
+}
 
 function getUpdateTagTokenCountStatement(db: Database): PreparedStatement {
     let stmt = updateTagTokenCountStatements.get(db);
@@ -591,6 +607,21 @@ export function updateTagTokenCount(
     newTokenCount: number,
 ): void {
     getUpdateTagTokenCountStatement(db).run(newTokenCount, sessionId, tagNumber);
+}
+
+/**
+ * Set a tag's token_count to exactly `tokenCount`, lower or higher. For a
+ * count that follows what the request carries (a Pi tool result's images, once
+ * the processed-image strip or a text-only model takes them off the request);
+ * growth of a tool result's own payload goes through updateTagTokenCount.
+ */
+export function setTagTokenCount(
+    db: Database,
+    sessionId: string,
+    tagNumber: number,
+    tokenCount: number,
+): void {
+    getSetTagTokenCountStatement(db).run(tokenCount, sessionId, tagNumber);
 }
 
 export interface PersistedToolTagAccounting {
@@ -642,13 +673,21 @@ export function getPersistedToolTagAccounting(
  * boundary live-tokenizes it this pass and converges to the stored path after
  * the tagger backfills. Pre-boundary (`compacted`) messages cancel out of the
  * boundary's prefix-difference math, so including them here is harmless.
+ * `summaryRemovedTotals` uses the same owners and row order, but counts only
+ * text and tool inputs for the run cap and drain quota. Missing tool-input
+ * counts omit that owner's summary weight so callers can tokenize it live.
  */
 export function getAllStatusTagTokenTotalsFlat(
     db: Database,
     sessionId: string,
     floor = 0,
     calibration: { proseRatio: number; toolsRatio: number } = { proseRatio: 1, toolsRatio: 1 },
-): { totals: Map<string, number>; nullMessageIds: Set<string> } {
+    ownerMessageIds?: readonly string[],
+): {
+    totals: Map<string, number>;
+    summaryRemovedTotals: Map<string, number>;
+    nullMessageIds: Set<string>;
+} {
     // floor > 0 (OpenCode) loads only the live-wire range (tag_number >= floor):
     // tag_number is monotonic with message order, so every tag below the first
     // wire message is compacted-away history the boundary never indexes. The
@@ -656,22 +695,86 @@ export function getAllStatusTagTokenTotalsFlat(
     // by construction), and any excluded slice message degrades to live
     // tokenization of the same content — byte-identical total. floor=0 (Pi, and
     // the OpenCode no-floor fallback) keeps the full-session scan unchanged.
+    const columns =
+        "type, message_id, tool_owner_message_id, token_count, input_token_count, reasoning_token_count";
+    const owners = ownerMessageIds ? new Set(ownerMessageIds) : undefined;
+    let scanOrder = "id";
+    if (owners) {
+        // Floating-point addition depends on row order. Replay the full query's
+        // index order for the selected rows, including after ANALYZE changes its
+        // plan, so calibrated totals remain bit-for-bit identical.
+        const planStatement = db.prepare(
+            `EXPLAIN QUERY PLAN SELECT ${columns} FROM tags WHERE session_id = ?${floor > 0 ? " AND tag_number >= ?" : ""}`,
+        );
+        let plan: Array<{ detail: string }>;
+        try {
+            plan = planStatement.all(sessionId, ...(floor > 0 ? [floor] : [])) as Array<{
+                detail: string;
+            }>;
+        } finally {
+            // Bun's metadata cursors can retain a read snapshot even in
+            // autocommit mode. Release the plan before later context writes.
+            (planStatement as unknown as { finalize?: () => void }).finalize?.();
+        }
+        const index = plan
+            .map((row) => /USING (?:COVERING )?INDEX (\S+)/.exec(row.detail)?.[1])
+            .find(Boolean);
+        if (index) {
+            const keyStatement = db.prepare(
+                "SELECT name, coll, desc FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno",
+            );
+            let keys: Array<{ name: string | null; coll: string; desc: number }>;
+            try {
+                keys = keyStatement.all(index) as Array<{
+                    name: string | null;
+                    coll: string;
+                    desc: number;
+                }>;
+            } finally {
+                (keyStatement as unknown as { finalize?: () => void }).finalize?.();
+            }
+            scanOrder = [
+                ...keys.map(
+                    (key) =>
+                        `"${(key.name ?? "id").replaceAll('"', '""')}" COLLATE "${key.coll.replaceAll('"', '""')}"${key.desc ? " DESC" : ""}`,
+                ),
+                "id",
+            ].join(", ");
+        }
+    }
     const rows = (
-        floor > 0
+        owners
             ? db
-                  .prepare(
-                      `SELECT type, message_id, tool_owner_message_id, token_count, input_token_count, reasoning_token_count
+                  .prepare(`SELECT ${columns} FROM tags WHERE id IN (
+                SELECT t.id FROM json_each(?) o CROSS JOIN tags t INDEXED BY idx_tags_session_message_id
+                ON t.session_id = ? AND t.message_id >= o.value AND t.message_id < o.value || ';'
+                UNION
+                SELECT t.id FROM json_each(?) o CROSS JOIN tags t INDEXED BY idx_tags_pi_fallback_tool_owner
+                ON t.session_id = ? AND t.tool_owner_message_id = o.value
+                WHERE t.type = 'tool'
+              ) AND tag_number >= ? ORDER BY ${scanOrder}`)
+                  .all(
+                      JSON.stringify([...owners]),
+                      sessionId,
+                      JSON.stringify([...owners]),
+                      sessionId,
+                      floor,
+                  )
+            : floor > 0
+              ? db
+                    .prepare(
+                        `SELECT type, message_id, tool_owner_message_id, token_count, input_token_count, reasoning_token_count
                        FROM tags
                        WHERE session_id = ? AND tag_number >= ?`,
-                  )
-                  .all(sessionId, floor)
-            : db
-                  .prepare(
-                      `SELECT type, message_id, tool_owner_message_id, token_count, input_token_count, reasoning_token_count
+                    )
+                    .all(sessionId, floor)
+              : db
+                    .prepare(
+                        `SELECT type, message_id, tool_owner_message_id, token_count, input_token_count, reasoning_token_count
                        FROM tags
                        WHERE session_id = ?`,
-                  )
-                  .all(sessionId)
+                    )
+                    .all(sessionId)
     ) as Array<{
         type: string;
         message_id: string;
@@ -681,7 +784,9 @@ export function getAllStatusTagTokenTotalsFlat(
         reasoning_token_count: number | null;
     }>;
     const totals = new Map<string, number>();
+    const summaryRemovedTotals = new Map<string, number>();
     const nullMessageIds = new Set<string>();
+    const nullSummaryRemovedMessageIds = new Set<string>();
     for (const row of rows) {
         // NULL-owner tool rows (pre-v10 unadopted orphans): `ownerMessageIdForTagRow`
         // would key them under the bare callId, which `storedTotalForMessage`
@@ -694,9 +799,11 @@ export function getAllStatusTagTokenTotalsFlat(
         // resolves the owner, after which it lands under the real id).
         if (row.type === "tool" && row.tool_owner_message_id === null) continue;
         const owner = ownerMessageIdForTagRow(row);
+        if (owners && !owners.has(owner)) continue;
         if (row.token_count === null) {
             nullMessageIds.add(owner);
             totals.delete(owner);
+            summaryRemovedTotals.delete(owner);
             continue;
         }
         if (nullMessageIds.has(owner)) continue;
@@ -705,8 +812,23 @@ export function getAllStatusTagTokenTotalsFlat(
             ((row.token_count ?? 0) + (row.input_token_count ?? 0)) * ratio +
             (row.reasoning_token_count ?? 0) * calibration.proseRatio;
         totals.set(owner, (totals.get(owner) ?? 0) + weight);
+        // Run caps and drain quotas count text and calls, not results or reasoning.
+        // Keep that weight independent of tag status, like the full tail weight.
+        if (row.type === "tool" && row.input_token_count === null) {
+            nullSummaryRemovedMessageIds.add(owner);
+            summaryRemovedTotals.delete(owner);
+        }
+        if (!nullSummaryRemovedMessageIds.has(owner)) {
+            const removedWeight =
+                row.type === "tool"
+                    ? (row.input_token_count ?? 0) * calibration.toolsRatio
+                    : row.type === "message"
+                      ? row.token_count * calibration.proseRatio
+                      : 0;
+            summaryRemovedTotals.set(owner, (summaryRemovedTotals.get(owner) ?? 0) + removedWeight);
+        }
     }
-    return { totals, nullMessageIds };
+    return { totals, summaryRemovedTotals, nullMessageIds };
 }
 
 /** Only message tags prove ownership of their own assistant's reasoning group.
@@ -1051,6 +1173,23 @@ function readTagIdentityRevision(db: Database, sessionId: string): string | null
     return typeof row?.value === "string" ? row.value : null;
 }
 
+/** Record the revision created by the first append, not a later owner/reasoning edit. */
+function captureInitialTagOwnerRevision(
+    db: Database,
+    sessionId: string,
+    cached: TagOwnerSummary,
+    appendedRows: number,
+): boolean {
+    if (cached.identityRevision !== null || appendedRows === 0) return true;
+    const revision = readTagIdentityRevision(db, sessionId);
+    // The stamp's count tracks changes to owner IDs or reasoning estimates.
+    // A first append creates count zero. If it is already nonzero, the rows
+    // selected above may predate an edit; reject instead of marking them current.
+    if (revision !== null && !/^[1-9]\d*:0$/.test(revision)) return false;
+    cached.identityRevision = revision;
+    return true;
+}
+
 /**
  * After another connection's commit: the rows it appended to the session, or
  * null when the session changed in a way appends cannot explain.
@@ -1157,6 +1296,14 @@ function readTagOwnerSummary(
                     page = statement.all(page[page.length - 1].id, sessionId) as TagOwnerRow[];
                     rows.push(...page);
                 }
+            }
+            // A first tag INSERT creates the identity revision without changing the
+            // process's identity-edit generation. Remember that zero-count seed
+            // with these appended rows; otherwise an unrelated peer commit later
+            // compares it with cached null and discards this valid owner summary.
+            if (!captureInitialTagOwnerRevision(db, sessionId, cached, rows.length)) {
+                if (offThreadOnly) throw new TagOwnerSummaryNotReady();
+                rows = null;
             }
         } else {
             // The count, revision and appended rows must describe one commit.
@@ -1366,7 +1513,10 @@ function getAssignableTagNumberByMessageIdStatement(db: Database): PreparedState
     let stmt = getAssignableTagNumberByMessageIdStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            `SELECT tag_number FROM tags
+            // Pin the owner index for the same reason as the statement above: a
+            // miss (every newly seen message) otherwise walks the whole session in
+            // tag order looking for a first match that does not exist.
+            `SELECT tag_number FROM tags INDEXED BY idx_tags_session_message_id
              WHERE session_id = ?
                AND message_id = ?
                AND NOT (
@@ -1467,6 +1617,11 @@ function toTagEntry(row: TagRow): TagEntry {
     };
 }
 
+/** Apply the session reader's validation and legacy defaults to one SQL row. */
+export function normalizeTagSnapshotRow(row: unknown): TagEntry | null {
+    return isTagRow(row) ? toTagEntry(row) : null;
+}
+
 function isTagNumberRow(row: unknown): row is TagNumberRow {
     if (row === null || typeof row !== "object") return false;
     const r = row as Record<string, unknown>;
@@ -1537,6 +1692,29 @@ export function updateTagStatus(
     getUpdateTagStatusStatement(db).run(status, sessionId, tagId);
 }
 
+const droppedTagStatements = new WeakMap<Database, PreparedStatement>();
+
+/** Persist the complete drop decision with one tag update, before changing wire bytes. */
+export function markTagDropped(
+    db: Database,
+    sessionId: string,
+    tagId: number,
+    mode?: TagEntry["dropMode"],
+): void {
+    if (!mode) {
+        updateTagStatus(db, sessionId, tagId, "dropped");
+        return;
+    }
+    let statement = droppedTagStatements.get(db);
+    if (!statement) {
+        statement = db.prepare(
+            "UPDATE tags SET status = ?, drop_mode = ? WHERE session_id = ? AND tag_number = ?",
+        );
+        droppedTagStatements.set(db, statement);
+    }
+    statement.run("dropped", mode, sessionId, tagId);
+}
+
 export interface InertWhitespaceAssistantTag {
     tagNumber: number;
     contentId: string;
@@ -1576,7 +1754,9 @@ export function getInertWhitespaceAssistantTags(
 ): InertWhitespaceAssistantTag[] {
     if (messageIds) {
         // The fingerprint index lets the wire reader seek each visible owner instead
-        // of scanning every compacted tag. Keep the unscoped API for reduction tools.
+        // of scanning every compacted tag. The unscoped form below reads every
+        // retired tag in the session; ctx_reduce uses
+        // getInertWhitespaceAssistantTagsByNumbers instead.
         let statement = inertWhitespaceStatements.get(db);
         if (!statement) {
             // CROSS JOIN keeps the small owner list outside the fingerprint index
@@ -1620,6 +1800,50 @@ export function getInertWhitespaceAssistantTags(
         tagNumber: number;
         entryFingerprint: string;
     }>;
+    return rows.flatMap((row) => {
+        const contentId = row.entryFingerprint.slice(
+            WHITESPACE_ASSISTANT_INERT_FINGERPRINT_PREFIX.length,
+        );
+        return contentId.length > 0 ? [{ tagNumber: row.tagNumber, contentId }] : [];
+    });
+}
+
+const inertWhitespaceByNumberStatements = new WeakMap<Database, PreparedStatement>();
+
+/**
+ * The inert whitespace tags among `tagNumbers`: the same rows, with the same
+ * predicate and content-id rule, as the unscoped
+ * {@link getInertWhitespaceAssistantTags}, restricted to the given numbers.
+ * Each number is a seek on the UNIQUE(session_id, tag_number) index, so the
+ * cost follows the request rather than the session's tag count, which runs to
+ * tens of thousands of retired rows on long sessions.
+ */
+export function getInertWhitespaceAssistantTagsByNumbers(
+    db: Database,
+    sessionId: string,
+    tagNumbers: readonly number[],
+): InertWhitespaceAssistantTag[] {
+    if (tagNumbers.length === 0) return [];
+    let statement = inertWhitespaceByNumberStatements.get(db);
+    if (!statement) {
+        // CROSS JOIN keeps the requested numbers outside the index seek.
+        statement = db.prepare(
+            `SELECT tags.tag_number AS tagNumber, tags.entry_fingerprint AS entryFingerprint
+             FROM json_each(?) AS wanted CROSS JOIN tags
+             WHERE tags.session_id = ?
+               AND tags.tag_number = wanted.value
+               AND tags.type = 'message'
+               AND tags.status = 'compacted'
+               AND tags.entry_fingerprint LIKE ?
+             ORDER BY tags.tag_number, tags.id`,
+        );
+        inertWhitespaceByNumberStatements.set(db, statement);
+    }
+    const rows = statement.all(
+        JSON.stringify([...new Set(tagNumbers)]),
+        sessionId,
+        `${WHITESPACE_ASSISTANT_INERT_FINGERPRINT_PREFIX}%`,
+    ) as Array<{ tagNumber: number; entryFingerprint: string }>;
     return rows.flatMap((row) => {
         const contentId = row.entryFingerprint.slice(
             WHITESPACE_ASSISTANT_INERT_FINGERPRINT_PREFIX.length,
@@ -2266,13 +2490,15 @@ export function findPiFallbackToolOwnerTags(
                     message_id AS callId,
                     tool_owner_message_id AS toolOwnerMessageId,
                     status
-             FROM tags
+             FROM json_each(?) prefix CROSS JOIN tags
              WHERE session_id = ?
-               AND type = 'tool'
-               AND tool_owner_message_id LIKE 'pi-msg-%'
+               AND tags.type = 'tool'
+                AND tool_owner_message_id >= prefix.value
+                AND tool_owner_message_id < substr(prefix.value, 1, 6) || '.'
+                AND tool_owner_message_id LIKE 'pi-msg-%'
              ORDER BY tag_number ASC`,
         )
-        .all(sessionId)
+        .all(PI_FALLBACK_PREFIXES_JSON, sessionId)
         .filter(isPiFallbackToolOwnerTag);
 }
 
@@ -2535,12 +2761,15 @@ export function markTagsCompactedByMessageIds(
     // never cross the JS boundary. Delimiter-bearing and NUL-bearing source ids
     // use the general matcher above rather than assuming a single base id.
     // All subsequent writes are primary-key lookups, not session scans.
+    // Protected-tool retirement already supplies an eligibility set. Seek those
+    // tag numbers before matching source ids; discarded history is not new work.
     const rows = db
         .prepare(`WITH ids AS MATERIALIZED (
             SELECT value AS source_id, lower(value) AS folded_id FROM json_each(?)
         )
         SELECT id, tag_number, message_id, tool_owner_message_id FROM tags INDEXED BY ${tagOrderConstraintIndex(db)}
-        WHERE session_id = ? AND status IN ('active', 'dropped') AND (
+        WHERE session_id = ? ${eligibleTagNumbers ? "AND tag_number IN (SELECT value FROM json_each(?))" : ""}
+        AND status IN ('active', 'dropped') AND (
             message_id IN (SELECT source_id FROM ids)
             OR tool_owner_message_id IN (SELECT source_id FROM ids)
             OR (instr(lower(message_id), ':p') > 0 AND
@@ -2553,6 +2782,7 @@ export function markTagsCompactedByMessageIds(
         .all(
             JSON.stringify(Array.from(ids)),
             sessionId,
+            ...(eligibleTagNumbers ? [JSON.stringify([...eligibleTagNumbers])] : []),
             Array.from(ids).some((id) => id.includes(":")) ? 1 : 0,
             nulPrefixes.size > 0 ? 1 : 0,
         ) as {
@@ -3071,9 +3301,12 @@ export function getNewestToolTagNumbers(db: Database, sessionId: string, limit: 
     if (limit <= 0) return [];
     let statement = newestToolTagNumberStatements.get(db);
     if (!statement) {
+        // A type-first index makes SQLite sort every historical tool row before
+        // LIMIT. Disqualify that predicate from index selection so the ordered
+        // (session_id, tag_number) walk can stop as soon as the window is full.
         statement = db.prepare(
             `SELECT tag_number FROM tags
-              WHERE session_id = ? AND type = 'tool'
+              WHERE session_id = ? AND +type = 'tool'
                 AND typeof(message_id) = 'text'
                 AND typeof(status) = 'text'
                 AND typeof(byte_size) IN ('integer', 'real')

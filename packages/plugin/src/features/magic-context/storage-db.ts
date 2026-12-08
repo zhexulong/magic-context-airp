@@ -1,6 +1,7 @@
 import {
     type Dirent,
     existsSync,
+    lstatSync,
     readdirSync,
     readFileSync,
     rmdirSync,
@@ -8,13 +9,13 @@ import {
     unlinkSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { bootQuietRemainingMs, scheduleAfterBootQuiet } from "../../plugin/boot-quiet";
+import { scheduleAfterBootQuiet } from "../../plugin/boot-quiet";
 import {
     getLegacyOpenCodeMagicContextStorageDir,
     getMagicContextStorageDir,
 } from "../../shared/data-path";
 import { getErrorMessage } from "../../shared/error-message";
-import { harnessOwnsOpenCodeStore } from "../../shared/harness";
+import { getHarness, harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import {
     type AsyncProcessInspection,
@@ -30,8 +31,10 @@ import {
     readProcessProbeEvidence,
 } from "../../shared/rpc-utils";
 import {
+    createSqliteTurnDatabase,
     Database,
     detectSqliteRuntime,
+    hasSqliteTurnDeadlineRouting,
     isTransientSqliteError,
     registerSlowWriteReporter,
     registerSqliteDiagnosticSink,
@@ -51,6 +54,7 @@ import {
 } from "../../shared/storage-permissions";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 
+import { tryInstallChunkScopeRepairTriggers } from "./chunk-scope-repair-revision";
 import { ensureContextStoreUuid } from "./context-store-uuid";
 import {
     attachFailClosedBlockingProcessEvidence,
@@ -86,7 +90,7 @@ import { runToolOwnerBackfill } from "./tool-owner-backfill";
 // this module, so registering here covers privileged writes and writer
 // acquisition/hold diagnostics on both runtimes.
 registerSlowWriteReporter(logSlowWriteTransaction);
-registerSqliteDiagnosticSink((message) => log(message));
+registerSqliteDiagnosticSink((message) => log(message), getHarness);
 
 // Re-exported so existing `from "./storage-db"` importers (and tests) keep
 // resolving these; the definitions live in the leaf module to break the
@@ -95,6 +99,37 @@ export { ensureColumn, FORK_MIGRATION_VERSION_FLOOR, healAllNullColumns };
 
 const databases = new Map<string, Database>();
 const pendingAsyncOpens = new Map<string, Promise<Database | null>>();
+const pendingDatabaseCloses = new Set<Promise<void>>();
+interface StartupBackfills {
+    controller: AbortController;
+    timer?: ReturnType<typeof setTimeout>;
+    running?: Promise<void>;
+    run?: () => void;
+}
+const startupBackfills = new WeakMap<Database, StartupBackfills>();
+let scheduleStartupMaintenanceOnOpen = true;
+
+/**
+ * Unit tests disable deferred startup writers because their separate connections
+ * can take the write lock during an otherwise uncontended transform fixture.
+ * Hosts keep the default; migrations and other synchronous open work are unchanged.
+ * Returns the previous policy so startup tests can opt in for a scoped open.
+ */
+export function __setScheduleStartupMaintenanceOnOpenForTests(enabled: boolean): boolean {
+    const previous = scheduleStartupMaintenanceOnOpen;
+    scheduleStartupMaintenanceOnOpen = enabled;
+    return previous;
+}
+
+/** Observe queued and running startup work without starting or joining it. */
+export function __getDatabaseStartupStateForTests(db: Database): {
+    timerScheduled: boolean;
+    running: Promise<void> | null;
+} {
+    const state = startupBackfills.get(db);
+    return { timerScheduled: state?.timer !== undefined, running: state?.running ?? null };
+}
+
 const persistenceByDatabase = new WeakMap<Database, boolean>();
 const persistenceErrorByDatabase = new WeakMap<Database, string>();
 const pathByDatabase = new WeakMap<Database, string>();
@@ -172,12 +207,86 @@ export const LATEST_SUPPORTED_VERSION = 95;
  */
 export const BOOT_SQLITE_BUSY_TIMEOUT_MS = 5_000;
 
-function ensureSecureStorageDir(dir: string): void {
-    ensureStorageDirectorySync(dir);
+function isLinkedStorageRoot(dir: string): boolean {
+    if (process.platform === "win32") return false;
+    try {
+        return lstatSync(dir).isSymbolicLink();
+    } catch {
+        return false;
+    }
 }
 
-function tightenStorageTree(dir: string): void {
-    const { failures } = tightenStorageTreeSync(dir);
+function ensureSecureStorageDir(dir: string, dbPath: string): void {
+    try {
+        ensureStorageDirectorySync(dir);
+    } catch (error) {
+        // A broken root link can fail during mkdir, before the startup check.
+        // Report the permission failure without replacing the original open error.
+        if (shouldEnforcePrivateStoragePermissions() && isLinkedStorageRoot(dir)) {
+            tightenStorageTree(dbPath, true);
+        }
+        throw error;
+    }
+}
+
+function describeLinkedStorageSkip(
+    reason: "filesystem-root" | "home-folder" | "mount-point" | number,
+): string {
+    switch (reason) {
+        case "filesystem-root":
+            return "it is a filesystem root";
+        case "home-folder":
+            return "it is your home folder";
+        case "mount-point":
+            return "it is a mount point";
+        default: {
+            const entries = reason === 1 ? "entry" : "entries";
+            return `it holds ${reason} ${entries} that Magic Context did not create`;
+        }
+    }
+}
+
+// An issue report keeps a log line's text only where it matches a fixed
+// template (packages/cli/src/lib/issue-log-templates.generated.ts) and omits
+// free text. Return one of a few fixed strings so the reason survives there.
+function describeLinkedStorageFailure(failure: string, nonDirectoryPath?: string): string {
+    if (nonDirectoryPath !== undefined) return `${nonDirectoryPath} is not a directory`;
+    switch (failure) {
+        case "ENOENT":
+            return "ENOENT";
+        case "ELOOP":
+            return "ELOOP";
+        case "EACCES":
+            return "EACCES";
+        case "EPERM":
+            return "EPERM";
+        case "ENOTDIR":
+            return "ENOTDIR";
+        default:
+            return "could not resolve or inspect the linked target";
+    }
+}
+
+function tightenStorageTree(dbPath: string, reportResolvedLink = false): void {
+    const { failures, rootLink } = tightenStorageTreeSync(dirname(dbPath), dbPath);
+    if (rootLink && "failure" in rootLink) {
+        log(
+            `[magic-context] storage permission tightening failures=${failures}: storage root link ${rootLink.path}: ${describeLinkedStorageFailure(rootLink.failure, rootLink.nonDirectoryTarget)}`,
+        );
+        return;
+    }
+    if (rootLink?.skipped !== undefined) {
+        if (reportResolvedLink) {
+            const { path: linkPath, target: targetPath } = rootLink;
+            log(
+                `[magic-context] linked storage folder ${linkPath} -> ${targetPath} was not made private because ${describeLinkedStorageSkip(rootLink.skipped)}. Move the store to a folder of its own so Magic Context can protect it.`,
+            );
+        }
+        return;
+    }
+    if (rootLink && reportResolvedLink) {
+        log(`[magic-context] resolved storage root link ${rootLink.path} -> ${rootLink.target}`);
+    }
     log(`[magic-context] storage permission tightening failures=${failures}`);
 }
 
@@ -194,6 +303,10 @@ export interface OpenDatabaseOptions {
     latestSupportedVersion?: number;
     /** Test/diagnostic override; production uses BOOT_SQLITE_BUSY_TIMEOUT_MS. */
     busyTimeoutMs?: number;
+    /** Pi's serving handle opts in before initialization creates cached statements. */
+    nativeTurnDeadlines?: boolean;
+    /** Test/diagnostic override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
     /** Boot-only timing sink; omitted by ordinary storage callers. */
     onBootTimings?: (timings: DatabaseBootTimings) => void;
     /** Receives the exact busy-timeout diagnostic emitted during a fresh database open. */
@@ -272,7 +385,7 @@ function migrateLegacyStorageIfNeeded(targetDbPath: string, targetDbDir: string)
     log(
         `[magic-context] migrating legacy plugin storage: ${legacyDir} -> ${targetDbDir} (legacy left in place as backup)`,
     );
-    ensureSecureStorageDir(targetDbDir);
+    ensureSecureStorageDir(targetDbDir, targetDbPath);
 
     // Fold the legacy WAL into the main DB FIRST so the copied target is one
     // crash-consistent file. Copying .db/-wal/-shm as three separate files is
@@ -286,6 +399,11 @@ function migrateLegacyStorageIfNeeded(targetDbPath: string, targetDbDir: string)
     try {
         const legacyDb = new Database(legacyDbPath);
         try {
+            // This transient legacy handle intentionally does not set
+            // checkpoint_fullfsync: its TRUNCATE is a best-effort fold before
+            // a file copy whose own durability already does not push the
+            // drive cache to stable storage, and the copied target is
+            // initialized through the usual opener, which sets the pragma.
             configureContextDatabasePragmas(legacyDb, true);
             legacyDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         } finally {
@@ -890,16 +1008,200 @@ export function formatLiveProcessMigrationRefusal(
     return `[magic-context] storage fatal: refusing to migrate ${dbPath} from upstream migration v${persistedVersion} to v${latestSupportedVersion} while ${blockers.join(", ")} still use the old plugin build. Restart the blocking harness, then retry this process.`;
 }
 
+/**
+ * Whether a store holds no tables: no table at all, or no table other than a
+ * migration ledger that has no row. SQLite's own `sqlite_` tables are ignored.
+ *
+ * This is what makes a store new for the live-process migration guard. The
+ * guard protects an older build's open connection from meeting a schema it
+ * does not know; a store with no table has no schema an older build could be
+ * using, so there is nothing to protect. The upstream migration version alone
+ * cannot tell: it also reads 0 for used stores, such as one written before the
+ * migration ledger existed, one whose ledger holds only a fork's rows (10,000
+ * and above), or one whose ledger an outside tool emptied or dropped. Every one
+ * of those holds tables, so it stays guarded.
+ *
+ * Every query names the `main` schema, so a TEMP table on a prepared connection
+ * cannot stand in for the store's own ledger or tables. Only the ledger-row
+ * query depends on it; in the two catalog queries it states intent.
+ *
+ * This reads committed state only: a table another connection has created in a
+ * write transaction that is still open is not seen. The openers therefore act
+ * on it only through `readMigrationGuardState`. The Pi and OpenCode doctors use
+ * it directly, read-only; their "New store" line describes committed state.
+ */
+export function storeHoldsNoTables(db: Database): boolean {
+    // `main.` states intent here: SQLite resolves an unqualified `sqlite_master`
+    // to the same catalog (TEMP's catalog is `sqlite_temp_master`).
+    const otherTable = db
+        .prepare(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name <> 'schema_migrations' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' LIMIT 1",
+        )
+        .get();
+    if (otherTable) return false;
+    // As above, `main.` states intent and names the same catalog.
+    const hasLedger = db
+        .prepare(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        )
+        .get();
+    if (!hasLedger) return true;
+    // Here `main.` matters: an unqualified name would find a TEMP table called
+    // schema_migrations before the store's own ledger.
+    return db.prepare("SELECT 1 FROM main.schema_migrations LIMIT 1").get() == null;
+}
+
+let newStoreReadingHookForTests: (() => void) | null = null;
+
+/**
+ * Run `hook` between the unlocked "no tables" reading and the reading under the
+ * write lock, so a test can commit another connection's write in that gap.
+ */
+export function __setNewStoreReadingHookForTests(hook: (() => void) | null): void {
+    newStoreReadingHookForTests = hook;
+}
+
+/**
+ * What the live-process migration guard must do with this store, read by this
+ * connection:
+ *
+ * - `current`: the store is at or above this build's version; no guard.
+ * - `new`: the store holds no tables, by a reading taken under the store's
+ *   write lock; it is created without the guard.
+ * - `used`: everything else; the guard checks for live hosts first.
+ */
+export interface MigrationGuardReading {
+    store: "current" | "new" | "used";
+    /** The upstream migration version the guard reports in a refusal. */
+    persistedVersion: number;
+    /**
+     * True when the reading did not stop at committed tables: the unlocked
+     * reading found none, or the store was busy before it could tell. Only such
+     * a reading may stand in for a busy repeated reading (see below); a store
+     * with committed tables keeps exactly the error handling it always had.
+     */
+    reachedNewStoreReading: boolean;
+}
+
+/**
+ * Read whether this store is current, new or used for the live-process
+ * migration guard. Every guard decision of both openers passes through here,
+ * including the asynchronous opener's repeated attempt after its process probe.
+ *
+ * Why a store that holds no tables skips the guard: the guard protects an older
+ * build's open connection from meeting a schema it does not know, and a store
+ * with no table has no schema an older build could be using. Running the guard
+ * there would protect nothing and do harm: the process probe cannot tell
+ * whether a live Pi or OpenCode process uses this store or even loaded Magic
+ * Context, so every unrelated session on the machine would refuse a first
+ * install, and two sessions starting together would refuse each other.
+ *
+ * "No tables" counts only when read while this connection holds the store's
+ * write lock. `storeHoldsNoTables` alone sees committed state, and another
+ * connection may already have created tables and written rows in a transaction
+ * it has not committed yet; if it committed after an unlocked reading said "no
+ * tables", the store would be migrated under that writer with no process check.
+ * While this connection holds the write lock no other write transaction is
+ * open, so "no tables" then means no connection has any, committed or not. A
+ * writer that was mid-transaction makes `BEGIN IMMEDIATE` wait for it; after
+ * its commit the reading sees its tables and the store is used.
+ *
+ * - The unlocked reading comes first. When it finds tables (every used store),
+ *   no lock is taken and nothing else runs: a store that holds tables takes no
+ *   additional write lock and no lock wait. It does pay the unlocked
+ *   classification read, one catalog query on the synchronous opener and two on
+ *   the asynchronous one, which reads the store once before and once after its
+ *   process probe.
+ * - The lock wait is the connection's own: the boot busy timeout at startup, or
+ *   the shorter budget the SQLite wrapper gives a write inside a transform pass.
+ * - Once a version has been read, or an eligible earlier reading supplies one,
+ *   a busy store means "used": a transient SQLite error (busy or locked) from
+ *   the unlocked reading, the lock attempt or the reading under the lock, or
+ *   from the version read of a repeated attempt whose earlier reading reached
+ *   the new-store reading. The guard then decides exactly as for any used
+ *   store, at that version. Such a busy store is never a refusal of its own
+ *   and never an open without the guard; it is not remembered, so the next open
+ *   reads again. The repeated attempt needs this too: a writer whose commit
+ *   failed while this connection waited for the lock keeps readers out until
+ *   it retries, so the version read after the process probe can be busy as
+ *   well.
+ * - A first version read that fails is rethrown unchanged, busy or not, exactly
+ *   as before this reading existed; the opener reports the store unavailable.
+ *   So is a repeated attempt's version read when the earlier reading stopped
+ *   at a current version or at committed tables: such a reading is not
+ *   eligible to supply a version.
+ * - Any other error is rethrown. On a first attempt that happens before any
+ *   process probe; the asynchronous opener's repeated attempt runs after its
+ *   probe, so an error there follows the probe.
+ * - The transaction ends with ROLLBACK. It wrote nothing, and a COMMIT on a
+ *   0-byte file would write the database's first page; ROLLBACK leaves every
+ *   file byte-identical. A failed ROLLBACK is never read as a busy store: it
+ *   escapes, so the connection is not used with the lock still held.
+ * - The lock covers this reading only and is released before anything is
+ *   created. The asynchronous opener reads on its main connection and the
+ *   migration worker then creates the store on a connection of its own. That is
+ *   intended: the reading proves the same thing whichever connection creates
+ *   afterwards. Do not hold this lock across creation or the hand-off to the
+ *   worker; the worker would then wait for a lock its own opener holds.
+ *
+ * `earlier` is the asynchronous opener's first reading, passed to its repeated
+ * attempt.
+ */
+export function readMigrationGuardState(
+    db: Database,
+    dbPath: string,
+    latestSupportedVersion: number,
+    earlier?: MigrationGuardReading,
+): MigrationGuardReading {
+    let fallbackVersion = earlier?.reachedNewStoreReading ? earlier.persistedVersion : undefined;
+    let locked = false;
+    try {
+        const persistedVersion = getPersistedSchemaVersion(db);
+        if (persistedVersion >= latestSupportedVersion) {
+            return { store: "current", persistedVersion, reachedNewStoreReading: false };
+        }
+        fallbackVersion = persistedVersion;
+        if (!storeHoldsNoTables(db)) {
+            return { store: "used", persistedVersion, reachedNewStoreReading: false };
+        }
+        newStoreReadingHookForTests?.();
+        db.exec("BEGIN IMMEDIATE");
+        locked = true;
+        return {
+            store: storeHoldsNoTables(db) ? "new" : "used",
+            persistedVersion,
+            reachedNewStoreReading: true,
+        };
+    } catch (error) {
+        if (fallbackVersion === undefined || !isTransientSqliteError(error)) throw error;
+        log(
+            `[magic-context] storage: ${dbPath} was busy while being read as a possibly new store; checking it as a used store`,
+        );
+        return { store: "used", persistedVersion: fallbackVersion, reachedNewStoreReading: true };
+    } finally {
+        if (locked) db.exec("ROLLBACK");
+    }
+}
+
 function enforceMigrationOnOpenGuard(
     db: Database,
     dbPath: string,
     dbDir: string,
     latestSupportedVersion: number,
     processes?: AsyncProcessInspection,
+    earlier?: MigrationGuardReading,
 ): boolean {
-    const persistedVersion = getPersistedSchemaVersion(db);
-    if (persistedVersion >= latestSupportedVersion) {
+    const reading = readMigrationGuardState(db, dbPath, latestSupportedVersion, earlier);
+    const persistedVersion = reading.persistedVersion;
+    if (reading.store === "current") {
         lastMigrationOnOpenRefusal = null;
+        return true;
+    }
+    if (reading.store === "new") {
+        lastMigrationOnOpenRefusal = null;
+        log(
+            `[magic-context] storage: ${dbPath} holds no tables; creating it at upstream migration v${latestSupportedVersion} without the live-process migration guard`,
+        );
         return true;
     }
     const discovery = inspectRpcServerDiscovery(dbDir, processes);
@@ -1027,6 +1329,7 @@ function finishDatabaseOpen(
         closeQuietly(db);
         return null;
     }
+    tryInstallChunkScopeRepairTriggers(db);
     // Recover any Channel-2 ceiling-nudge lease left at `claimed` by a crash
     // mid-delivery (see healWedgedChannel2Claims). Fresh opens and later
     // cached-handle reuses both run this TTL-scoped heal so long-lived
@@ -1047,12 +1350,17 @@ function finishDatabaseOpen(
     // message-time pass would also advance its shared durable cursor past rows
     // that the OpenCode process still has to fill. The rowid-map backfill reads
     // only context.db and runs in every harness.
-    if (!explicitDbPath) {
+    if (!explicitDbPath && scheduleStartupMaintenanceOnOpen) {
         const readsOpenCodeStore = harnessOwnsOpenCodeStore();
+        const state: StartupBackfills = { controller: new AbortController() };
+        startupBackfills.set(db, state);
+        const { signal } = state.controller;
         let busyRetryMs = 100;
         const runBackfills = () =>
             withoutSqliteTransformPass(() =>
                 withSqliteBackgroundWriter(() => {
+                    state.timer = undefined;
+                    if (signal.aborted) return;
                     if (readsOpenCodeStore) {
                         try {
                             runToolOwnerBackfill(db);
@@ -1062,9 +1370,9 @@ function finishDatabaseOpen(
                             );
                         }
                     }
-                    void startMessageFtsRowidMapBackfill(db)
+                    state.running = startMessageFtsRowidMapBackfill(db, signal)
                         .then(async () => {
-                            if (!readsOpenCodeStore) return;
+                            if (signal.aborted || !readsOpenCodeStore) return;
                             const { readRawSessionMessagePage, readRawSessionMessages } =
                                 await importPluginModule(
                                     () => import("../../hooks/magic-context/read-session-chunk"),
@@ -1072,20 +1380,24 @@ function finishDatabaseOpen(
                             const { startMessageTimeBackfill } = await importPluginModule(
                                 () => import("./message-time-backfill"),
                             );
+                            if (signal.aborted) return;
                             await startMessageTimeBackfill(
                                 db,
                                 Object.assign(readRawSessionMessages, {
                                     readPage: readRawSessionMessagePage,
                                 }),
+                                signal,
                             );
                         })
                         .catch((error) => {
+                            if (signal.aborted) return;
                             if (isTransientSqliteError(error)) {
                                 // Durable cursors advance only with their data. Retry the complete
                                 // chain after yielding, without sharing an interactive turn's lock-wait limit.
                                 withoutSqliteTransformPass(() => {
-                                    const timer = setTimeout(runBackfills, busyRetryMs);
-                                    timer.unref();
+                                    state.timer = setTimeout(runBackfills, busyRetryMs);
+                                    // Hosts and test doubles may hand back a timer id without unref.
+                                    state.timer.unref?.();
                                 });
                                 busyRetryMs = Math.min(30000, busyRetryMs * 2);
                                 return;
@@ -1096,8 +1408,11 @@ function finishDatabaseOpen(
                         });
                 }),
             );
-        if (bootQuietRemainingMs() > 0) scheduleAfterBootQuiet(runBackfills);
-        else runBackfills();
+        // The database handle owns these backfills. Always schedule them
+        // asynchronously, even without a startup delay, so an immediate close
+        // can cancel them before a worker opens the file.
+        state.run = runBackfills;
+        state.timer = scheduleAfterBootQuiet(runBackfills);
     }
     // Wire the persistence-backed tool-definition measurement store and
     // rehydrate the in-memory map from any prior writes. Doing this here
@@ -1107,10 +1422,10 @@ function finishDatabaseOpen(
     setToolDefinitionDatabase(db);
     loadToolDefinitionMeasurements(db);
     // When enabled, tighten the DB + WAL/SHM sidecars now that WAL mode has
-    // created them. Externally managed trusted-group storage skips this entirely.
+    // created them. storage.enforce_private_permissions=false skips mode changes.
     // SQLite creates WAL sidecars itself; the startup tree pass also covers files
-    // materialized during this open. The helper logs failure counts only.
-    tightenStorageTree(dirname(dbPath));
+    // materialized during this open. The pre-open check logs a resolved root link.
+    tightenStorageTree(dbPath);
     databases.set(dbPath, db);
     pathByDatabase.set(db, dbPath);
     persistenceByDatabase.set(db, true);
@@ -1124,6 +1439,7 @@ function finishDatabaseOpen(
 export function initializeDatabase(
     db: Database,
     busyTimeoutMs = BOOT_SQLITE_BUSY_TIMEOUT_MS,
+    platform: NodeJS.Platform = process.platform,
 ): void {
     // Keep the same finite timeout through schema creation and migrations. The
     // open paths install it before their first read; direct initializer callers
@@ -1133,7 +1449,7 @@ export function initializeDatabase(
     // or writes: it defaults to OFF, which silently breaks every ON DELETE
     // CASCADE / SET NULL declared in the schema below and in migrations.
     db.exec("PRAGMA foreign_keys=ON");
-    configureContextDatabasePragmas(db);
+    configureContextDatabasePragmas(db, false, platform);
     applySqliteTuningPragmas(db);
     db.exec(`
     CREATE TABLE IF NOT EXISTS tags (
@@ -2654,6 +2970,12 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
         return null;
     }
     if (existing) {
+        if (options?.nativeTurnDeadlines && !hasSqliteTurnDeadlineRouting(existing)) {
+            log(
+                "[magic-context] storage unavailable: native turn deadlines must be selected on the first open; restart the host",
+            );
+            return null;
+        }
         if (!enforceSchemaFence(existing, dbPath, latestSupportedVersion)) {
             return null;
         }
@@ -2673,8 +2995,8 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
         if (!explicitDbPath) {
             migrateLegacyStorageIfNeeded(dbPath, dbDir);
         }
-        ensureSecureStorageDir(dbDir);
-        tightenStorageTree(dbDir);
+        ensureSecureStorageDir(dbDir, dbPath);
+        tightenStorageTree(dbPath, true);
         if (!existsSync(dbPath) && shouldEnforcePrivateStoragePermissions()) {
             try {
                 writeStorageFileSync(dbPath, new Uint8Array(), { flag: "wx" });
@@ -2683,7 +3005,7 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
             }
         }
 
-        db = new Database(dbPath);
+        db = options?.nativeTurnDeadlines ? createSqliteTurnDatabase(dbPath) : new Database(dbPath);
         installBootBusyTimeout(db, dbPath, busyTimeoutMs, options?.onBootBusyTimeout);
         if (!enforceSchemaFence(db, dbPath, latestSupportedVersion)) {
             closeQuietly(db);
@@ -2700,7 +3022,7 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
             closeQuietly(db);
             return null;
         }
-        initializeDatabase(db, busyTimeoutMs);
+        initializeDatabase(db, busyTimeoutMs, options?.platform);
         if (options?.allowMigrations === false) {
             if (hasPendingMigrations(db)) {
                 closeQuietly(db);
@@ -2749,6 +3071,12 @@ export async function openDatabaseAsync(
     lastMigrationOnOpenRefusal = null;
     const existing = databases.get(dbPath);
     if (existing) {
+        if (options?.nativeTurnDeadlines && !hasSqliteTurnDeadlineRouting(existing)) {
+            log(
+                "[magic-context] storage unavailable: native turn deadlines must be selected on the first open; restart the host",
+            );
+            return null;
+        }
         const startedAt = performance.now();
         const accepted = enforceSchemaFence(existing, dbPath, latestSupportedVersion);
         if (accepted) {
@@ -2764,7 +3092,11 @@ export async function openDatabaseAsync(
     }
 
     const pending = pendingAsyncOpens.get(dbPath);
-    if (pending) return pending;
+    if (pending) {
+        if (!options?.nativeTurnDeadlines) return pending;
+        const opened = await pending;
+        return opened && hasSqliteTurnDeadlineRouting(opened) ? opened : null;
+    }
 
     // A worker cannot share an in-memory connection. Reject before file creation
     // or permission hardening can mistake a SQLite pseudo-path for a real file.
@@ -2785,8 +3117,8 @@ export async function openDatabaseAsync(
         let migrateStartedAt: number | null = null;
         try {
             if (!explicitDbPath) migrateLegacyStorageIfNeeded(dbPath, dbDir);
-            ensureSecureStorageDir(dbDir);
-            tightenStorageTree(dbDir);
+            ensureSecureStorageDir(dbDir, dbPath);
+            tightenStorageTree(dbPath, true);
             if (!existsSync(dbPath) && shouldEnforcePrivateStoragePermissions()) {
                 try {
                     writeStorageFileSync(dbPath, new Uint8Array(), { flag: "wx" });
@@ -2795,7 +3127,9 @@ export async function openDatabaseAsync(
                 }
             }
 
-            db = new Database(dbPath);
+            db = options?.nativeTurnDeadlines
+                ? createSqliteTurnDatabase(dbPath)
+                : new Database(dbPath);
             installBootBusyTimeout(db, dbPath, busyTimeoutMs, options?.onBootBusyTimeout);
             openMs = performance.now() - openStartedAt;
             guardStartedAt = performance.now();
@@ -2804,12 +3138,22 @@ export async function openDatabaseAsync(
                 closeQuietly(db);
                 return null;
             }
+            // Probe processes only when the guard will use them; a current
+            // store and one that holds no tables skip the guard (see
+            // readMigrationGuardState). The guard reads the store again after
+            // the probe and is given this first reading to fall back on.
+            const firstReading = readMigrationGuardState(db, dbPath, latestSupportedVersion);
             const processes =
-                getPersistedSchemaVersion(db) < latestSupportedVersion
-                    ? await inspectProcessesAsync()
-                    : undefined;
+                firstReading.store === "used" ? await inspectProcessesAsync() : undefined;
             if (
-                !enforceMigrationOnOpenGuard(db, dbPath, dbDir, latestSupportedVersion, processes)
+                !enforceMigrationOnOpenGuard(
+                    db,
+                    dbPath,
+                    dbDir,
+                    latestSupportedVersion,
+                    processes,
+                    firstReading,
+                )
             ) {
                 guardMs = performance.now() - guardStartedAt;
                 closeQuietly(db);
@@ -2837,7 +3181,7 @@ export async function openDatabaseAsync(
                     "the migration worker did not complete the pending migration; reinstall or rebuild the plugin",
                 );
             }
-            initializeDatabase(db, busyTimeoutMs);
+            initializeDatabase(db, busyTimeoutMs, options?.platform);
             if (hasPendingMigrations(db)) {
                 throw new Error(
                     "storage initialization left a pending migration; reinstall or rebuild the plugin",
@@ -2889,9 +3233,38 @@ export function getDatabasePersistenceError(db: Database | null): string | null 
     return persistenceErrorByDatabase.get(db) ?? null;
 }
 
-export function closeDatabase(): void {
+/** Join the handle's startup writers before a test exercises an uncontended transform. */
+export async function __waitForDatabaseStartupForTests(db: Database): Promise<void> {
+    const state = startupBackfills.get(db);
+    if (!state) return;
+    // Tests do not have a host boot lifecycle. Start the scheduled chain now,
+    // then join its actual worker promises rather than guessing a quiet delay.
+    if (state.timer && !state.running) {
+        clearTimeout(state.timer);
+        state.run?.();
+    }
+    await state.running;
+    if (state.timer) throw new Error("Database startup writer did not finish successfully");
+}
+
+/** Close serving handles immediately; the result joins canceled startup work before file removal. */
+export function closeDatabase(): Promise<void> {
     pendingAsyncOpens.clear();
     for (const [key, db] of databases) {
+        const state = startupBackfills.get(db);
+        if (state) {
+            clearTimeout(state.timer);
+            state.controller.abort();
+            startupBackfills.delete(db);
+            if (state.running) {
+                const closing = state.running.finally(() => {
+                    pendingDatabaseCloses.delete(closing);
+                });
+                // A new generation may open while this worker releases its own connection.
+                // Track each shutdown separately so awaiting close still joins older generations.
+                pendingDatabaseCloses.add(closing);
+            }
+        }
         try {
             // Clear all process-global prepared-statement owners before closing
             // the handle. This is required for deterministic Windows teardown:
@@ -2905,6 +3278,7 @@ export function closeDatabase(): void {
             databases.delete(key);
         }
     }
+    return Promise.all(pendingDatabaseCloses).then(() => {});
 }
 
 export type ContextDatabase = Database;

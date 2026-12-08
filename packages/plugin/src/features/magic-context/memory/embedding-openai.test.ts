@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import type { EmbeddingConfig } from "../../../config/schema/magic-context";
 import { estimateTokens } from "../../../hooks/magic-context/read-session-formatting";
 import { CHUNK_WINDOW_SAFETY_RATIO } from "../compartment-chunk-embedding";
@@ -37,6 +37,27 @@ describe("provider modelId matches canonical identity (write/read must agree)", 
             },
         },
         {
+            name: "with dimensions set (width picks a subspace)",
+            config: {
+                provider: "openai-compatible",
+                endpoint: "http://h/v1",
+                model: "qwen/qwen3-embedding-8b",
+                dimensions: 768,
+            },
+        },
+        {
+            name: "with dimensions + input_type + truncate together",
+            config: {
+                provider: "openai-compatible",
+                endpoint: "http://h/v1",
+                model: "qwen/qwen3-embedding-8b",
+                api_key: "k",
+                input_type: "passage",
+                truncate: "END",
+                dimensions: 1024,
+            },
+        },
+        {
             name: "with document prefix",
             config: {
                 provider: "openai-compatible",
@@ -63,6 +84,8 @@ describe("provider modelId matches canonical identity (write/read must agree)", 
                         ? c.config.document_prefix
                         : undefined,
                 truncate: c.config.provider === "openai-compatible" ? c.config.truncate : undefined,
+                dimensions:
+                    c.config.provider === "openai-compatible" ? c.config.dimensions : undefined,
             });
             expect(provider.modelId).toBe(getEmbeddingProviderIdentity(c.config));
         });
@@ -196,6 +219,37 @@ describe("OpenAICompatibleEmbeddingProvider request body (NVIDIA NIM fields, iss
         expect("input_type" in body).toBe(false);
         expect("truncate" in body).toBe(false);
         expect(body.input).toBeDefined();
+    });
+
+    test("sends dimensions when configured (Matryoshka output width)", async () => {
+        const provider = new OpenAICompatibleEmbeddingProvider({
+            endpoint: "http://127.0.0.1:65535",
+            model: "qwen/qwen3-embedding-8b",
+            dimensions: 768,
+        });
+        const body = await capturedBody(provider);
+        expect(body.dimensions).toBe(768);
+    });
+
+    test("omits dimensions entirely when unset (endpoint default instead)", async () => {
+        const provider = new OpenAICompatibleEmbeddingProvider({
+            endpoint: "http://127.0.0.1:65535",
+            model: "qwen/qwen3-embedding-8b",
+        });
+        const body = await capturedBody(provider);
+        expect("dimensions" in body).toBe(false);
+    });
+
+    test("ignores a non-integer / non-positive dimensions value instead of sending it", async () => {
+        for (const bad of [0, -768, 1.5, Number.NaN]) {
+            fetchSpy.mockClear();
+            const provider = new OpenAICompatibleEmbeddingProvider({
+                endpoint: "http://127.0.0.1:65535",
+                model: "qwen/qwen3-embedding-8b",
+                dimensions: bad,
+            });
+            expect("dimensions" in (await capturedBody(provider))).toBe(false);
+        }
     });
 
     test("coerces empty / whitespace-only input to a space so the provider can't 400 the batch", async () => {
@@ -448,6 +502,72 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
         expect(provider._getCircuitState()).toBe("open");
     });
 
+    test.each([
+        ["HTTP error", () => new Response("bad gateway", { status: 502 })],
+        ["empty body", () => new Response("")],
+        ["malformed JSON", () => new Response("{")],
+        ["model substitution", () => Response.json({ model: "other", data: [] })],
+        ["missing data", () => Response.json({})],
+        ["empty data", () => Response.json({ data: [] })],
+        ["invalid slots", () => Response.json({ data: [{ index: 7, embedding: [1] }] })],
+        ["missing vectors", () => Response.json({ data: [{}] })],
+        [
+            "transport error",
+            () => {
+                throw new Error("connection reset");
+            },
+        ],
+    ] as const)("timestamps delayed %s failures at request start", async (_name, response) => {
+        let now = 0;
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        fetchSpy.mockImplementation(async () => {
+            now += 30_000;
+            return response();
+        });
+        try {
+            const provider = makeProvider();
+            for (let i = 0; i < 3; i++) {
+                expect(await provider.embed("query")).toBeNull();
+                if (i < 2) {
+                    expect(
+                        (provider as unknown as { failureTimes: number[] }).failureTimes,
+                    ).toEqual([0, 30_010].slice(0, i + 1));
+                }
+                now += 10;
+            }
+            expect(provider._getCircuitState()).toBe("open");
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    test("failure window includes its boundary and expires older starts", async () => {
+        let now = 0;
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        fetchSpy.mockImplementation(async () => errorResponse());
+        try {
+            const provider = makeProvider();
+            await provider.embed("start");
+            now = 45_000;
+            await provider.embed("middle");
+            now = 90_000;
+            await provider.embed("boundary");
+            expect(provider._getCircuitState()).toBe("open");
+
+            provider._resetCircuit();
+            now = 0;
+            await provider.embed("start");
+            now = 45_000;
+            await provider.embed("middle");
+            now = 90_001;
+            await provider.embed("outside");
+            expect(provider._getCircuitState()).toBe("closed");
+            expect(provider._getFailureCount()).toBe(2);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
     test("open circuit short-circuits without issuing fetch", async () => {
         fetchSpy.mockImplementation((async () => errorResponse()) as FetchLike);
 
@@ -571,6 +691,7 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
     });
 
     test("outer caller abort doesn't count against the circuit", async () => {
+        const requested = Promise.withResolvers<void>();
         // Fetch that respects the incoming signal and throws AbortError on abort.
         fetchSpy.mockImplementation((async (_url, init) => {
             const signal = (init as RequestInit | undefined)?.signal;
@@ -581,8 +702,10 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
                         err.name = "AbortError";
                         reject(err);
                     });
+                    requested.resolve();
                 });
             }
+            requested.reject(new Error("fetch did not receive an abort signal"));
             return successResponse();
         }) as FetchLike);
 
@@ -590,14 +713,19 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
         const outerController = new AbortController();
         const outerSignal = outerController.signal;
 
-        // Schedule an outer abort — caller gave up.
-        setTimeout(() => outerController.abort(), 30);
-
-        const result = await provider.embed("hang but outer aborts", outerSignal);
-        expect(result).toBeNull();
-        // The caller's abort must NOT count as an endpoint failure. Endpoint
-        // might be perfectly healthy — caller just gave up.
-        expect(provider._getFailureCount()).toBe(0);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            const pending = provider.embed("hang but outer aborts", outerSignal);
+            await Promise.race([requested.promise, pending]);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+            outerController.abort();
+            expect(await pending).toBeNull();
+            // An endpoint can be healthy even when its caller stops waiting.
+            expect(provider._getFailureCount()).toBe(0);
+        } finally {
+            outerController.abort();
+            jest.useRealTimers();
+        }
     });
 
     test("treats 200 with empty body as a typed failure (no SyntaxError leak)", async () => {
@@ -824,20 +952,181 @@ describe("OpenAICompatibleEmbeddingProvider response ordering", () => {
         expect(vectors.map((vector) => (vector ? Array.from(vector) : null))).toEqual([[0], [1]]);
     });
 
-    test("refuses a response whose indexes cannot be trusted", async () => {
-        for (const data of [
-            [
+    test("accepts a Gemini batch with index zero omitted", async () => {
+        respondWith([
+            { embedding: [0] },
+            { index: 1, embedding: [1] },
+            { index: 2, embedding: [2] },
+        ]);
+
+        const vectors = await provider().embedBatch(["zero", "one", "two"]);
+
+        expect(vectors.map((vector) => (vector ? Array.from(vector) : null))).toEqual([
+            [0],
+            [1],
+            [2],
+        ]);
+    });
+
+    test.each([
+        {
+            name: "three inputs",
+            texts: ["zero", "one", "two"],
+            data: [{ index: 2, embedding: [2] }, { embedding: [0] }, { index: 1, embedding: [1] }],
+            expected: [[0], [1], [2]],
+        },
+        {
+            name: "two inputs",
+            texts: ["zero", "one"],
+            data: [{ index: 1, embedding: [1] }, { embedding: [0] }],
+            expected: [[0], [1]],
+        },
+    ])("places an out-of-order untagged vector at index zero ($name)", async ({
+        texts,
+        data,
+        expected,
+    }) => {
+        respondWith(data);
+
+        const vectors = await provider().embedBatch(texts);
+
+        expect(vectors.map((vector) => (vector ? Array.from(vector) : null))).toEqual(expected);
+    });
+
+    test.each([
+        {
+            name: "duplicate explicit zero",
+            data: [
                 { index: 0, embedding: [0] },
                 { index: 0, embedding: [1] },
             ],
-            [
+        },
+        {
+            name: "out-of-range index",
+            data: [
                 { index: 0, embedding: [0] },
                 { index: 5, embedding: [1] },
             ],
-            [{ index: 1, embedding: [1] }, { embedding: [0] }],
-        ]) {
-            respondWith(data);
-            expect(await provider().embedBatch(["zero", "one"])).toEqual([null, null]);
-        }
+        },
+        {
+            name: "two omitted indexes beside a tagged vector",
+            data: [{ embedding: [0] }, { index: 1, embedding: [1] }, { embedding: [2] }],
+        },
+        {
+            name: "an omitted index beside explicit zero",
+            data: [{ embedding: [0] }, { index: 0, embedding: [1] }],
+        },
+        {
+            name: "a fractional index beside an omitted index",
+            data: [{ embedding: [0] }, { index: 1.5, embedding: [1] }],
+        },
+        {
+            name: "an out-of-range index beside an omitted index",
+            data: [{ embedding: [0] }, { index: 2, embedding: [1] }],
+        },
+        {
+            name: "null is not an omitted index",
+            data: [
+                { index: null, embedding: [0] },
+                { index: 1, embedding: [1] },
+            ],
+        },
+    ])("refuses a response whose indexes cannot be trusted ($name)", async ({ data }) => {
+        respondWith(data);
+
+        const instance = provider();
+        const texts = data.map((_, index) => `input ${index}`);
+        expect(await instance.embedBatch(texts)).toEqual(texts.map(() => null));
+        expect(instance.getLastFailureReason()).toEqual({
+            class: "invalid_envelope",
+            reason: "response data[].index values were missing, duplicated or out of range",
+            retryable: false,
+        });
+    });
+});
+
+describe("OpenAICompatibleEmbeddingProvider dimensions enforcement", () => {
+    // A gateway/router that ignores `dimensions` answers with the model default
+    // width. Storing that under an identity that declares 768 mixes two vector
+    // spaces under one model_id, and cosineSimilarity returns 0 on length
+    // mismatch — recall collapses silently instead of erroring.
+    let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
+
+    beforeEach(() => {
+        fetchSpy = spyOn(globalThis, "fetch");
+    });
+    afterEach(() => {
+        fetchSpy.mockRestore();
+    });
+
+    function vectorsOfWidth(width: number, count = 1): Response {
+        const body = {
+            data: Array.from({ length: count }, () => ({
+                embedding: Array.from({ length: width }, () => 0.1),
+            })),
+        };
+        return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+        });
+    }
+
+    test("accepts a response whose width matches the requested dimensions", async () => {
+        fetchSpy.mockImplementation((async () => vectorsOfWidth(768)) as FetchLike);
+        const provider = new OpenAICompatibleEmbeddingProvider({
+            endpoint: "http://127.0.0.1:65535",
+            model: "qwen/qwen3-embedding-8b",
+            dimensions: 768,
+        });
+
+        const vector = await provider.embed("text");
+
+        expect(vector).not.toBeNull();
+        expect(vector?.length).toBe(768);
+        expect(provider.getLastFailureReason()).toBeNull();
+    });
+
+    test("rejects the whole batch when the endpoint returned another width", async () => {
+        fetchSpy.mockImplementation((async () => vectorsOfWidth(4096, 2)) as FetchLike);
+        const provider = new OpenAICompatibleEmbeddingProvider({
+            endpoint: "http://127.0.0.1:65535",
+            model: "qwen/qwen3-embedding-8b",
+            dimensions: 768,
+        });
+
+        expect(await provider.embedBatch(["zero", "one"])).toEqual([null, null]);
+        expect(provider.getLastFailureReason()).toEqual({
+            class: "invalid_envelope",
+            reason: "requested dimensions=768 but endpoint returned 4096-dim vectors; the endpoint may not support the dimensions parameter for this model",
+            retryable: false,
+        });
+    });
+
+    test("does not police width when no dimensions were requested", async () => {
+        fetchSpy.mockImplementation((async () => vectorsOfWidth(4096)) as FetchLike);
+        const provider = new OpenAICompatibleEmbeddingProvider({
+            endpoint: "http://127.0.0.1:65535",
+            model: "qwen/qwen3-embedding-8b",
+        });
+
+        const vector = await provider.embed("text");
+
+        expect(vector?.length).toBe(4096);
+        expect(provider.getLastFailureReason()).toBeNull();
+    });
+
+    test("different widths produce different model identities (no shared vector space)", () => {
+        const base = {
+            provider: "openai-compatible" as const,
+            endpoint: "http://127.0.0.1:65535",
+            model: "qwen/qwen3-embedding-8b",
+        };
+        const narrow = getEmbeddingProviderIdentity({ ...base, dimensions: 768 });
+        const wide = getEmbeddingProviderIdentity({ ...base, dimensions: 4096 });
+        const unset = getEmbeddingProviderIdentity(base);
+
+        expect(narrow).not.toBe(wide);
+        expect(narrow).not.toBe(unset);
+        expect(wide).not.toBe(unset);
     });
 });

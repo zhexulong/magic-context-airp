@@ -25,6 +25,7 @@ import {
     startCompartmentAgent,
 } from "./compartment-runner";
 import { checkCompartmentTrigger } from "./compartment-trigger";
+import { requestPendingMaterialization } from "./pending-materialization";
 import { deriveProtectedTailTokenTarget, selectPerRunCap } from "./protected-tail-boundary";
 import { setRawMessageProvider } from "./read-session-chunk";
 import { createTransform } from "./transform";
@@ -98,6 +99,36 @@ function spend(sessionId: string, latch = 0) {
     ).run(Date.now(), latch, sessionId);
 }
 
+it("the trigger can inspect eligible history after a recovery quota override", () => {
+    const sessionId = "recovery-trigger-quota";
+    history(sessionId);
+    spend(sessionId);
+    const run = (recoveryUsage?: number) =>
+        checkCompartmentTrigger(
+            db,
+            sessionId,
+            getOrCreateSessionMeta(db, sessionId),
+            { percentage: 78, inputTokens: 156_000 },
+            78,
+            80,
+            1_000,
+            undefined,
+            undefined,
+            undefined,
+            200_000,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            false,
+            recoveryUsage,
+        );
+    expect(run().shouldFire).toBe(false);
+    expect(run(95).shouldFire).toBe(true);
+    expect(loadProtectedTailMeta(db, sessionId).emergencyDrainActive).toBe(0);
+});
+
 it("review regression: a skipped low-pressure pass must end emergency catch-up before pressure rises below force", () => {
     const sessionId = "review-latch-exit";
     history(sessionId);
@@ -133,8 +164,10 @@ it("review comparison: immediate repeated starts register one run and eventually
     const held = new Promise<void>((resolve) => {
         release = resolve;
     });
+    const entered = Promise.withResolvers<void>();
     const run = mock(async (deps: Parameters<typeof compartmentRunner.runCompartmentAgent>[0]) => {
         deps.onHistorianRunStarted?.();
+        entered.resolve();
         await held;
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
     });
@@ -145,12 +178,12 @@ it("review comparison: immediate repeated starts register one run and eventually
         expect(active).toBeDefined();
         startCompartmentAgent(deps, run);
         expect(getActiveCompartmentRun(sessionId)).toBe(active);
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        expect(run).toHaveBeenCalledTimes(1);
+        await entered.promise;
     } finally {
         release();
         await active?.promise;
     }
+    expect(run).toHaveBeenCalledTimes(1);
     expect(getActiveCompartmentRun(sessionId)).toBeUndefined();
     expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(false);
 });
@@ -243,7 +276,7 @@ for (const lane of ["defer", "flush", "fold", "force"] as const) {
             "incremental",
         );
         updateSessionMeta(db, sessionId, { compartmentInProgress: true });
-        if (lane === "flush") materialize.add(sessionId);
+        if (lane === "flush") requestPendingMaterialization(materialize, sessionId, "user_flush");
         if (lane === "fold")
             models.set(sessionId, { providerID: "anthropic", modelID: "claude-opus-4-6" });
         if (lane === "force")
@@ -289,8 +322,10 @@ it("review comparison: OpenCode firing and immediately following defer pass keep
     const held = new Promise<void>((resolve) => {
         release = resolve;
     });
+    const entered = Promise.withResolvers<void>();
     const run = mock(async (deps: Parameters<typeof compartmentRunner.runCompartmentAgent>[0]) => {
         deps.onHistorianRunStarted?.();
+        entered.resolve();
         await held;
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
     });
@@ -336,7 +371,7 @@ it("review comparison: OpenCode firing and immediately following defer pass keep
         expect(getActiveCompartmentRun(sessionId)).toBe(active);
         expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(true);
         expect(second).toBe(first);
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        await entered.promise;
         expect(run).toHaveBeenCalledTimes(1);
         console.log(
             `REVIEW_OPENCODE_FIRING ${JSON.stringify({ starts: run.mock.calls.length, sameBytes: first === second, inProgress: true, digest: createHash("sha256").update(first).digest("hex") })}`,
@@ -370,6 +405,7 @@ it("review comparison: empty-tail stale intent eventually clears without a lost 
             historianChunkTokens: 20_000,
             compartmentDirectory: "/tmp",
             messages: [],
+            coveredInstructions: [],
             pendingCompartmentInjection: null,
             deferredHistoryRefreshSessions: new Set(),
             client: {} as PluginContext["client"],

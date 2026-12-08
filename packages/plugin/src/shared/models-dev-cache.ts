@@ -16,7 +16,7 @@
  *      from a persisted last-known-good file on cold start so a restart uses the
  *      real limit immediately (no 128k-default budget-collapse window).
  *
- * All cached values are bounded to a sane [20k, 3M] range on insert, so torn /
+ * Cached context and input limits are bounded to [20k, 10M] on insert, so torn /
  * unconfigured-default garbage can never be returned or persisted. The startup
  * warm retries a couple times when OpenCode's provider service isn't ready yet.
  *
@@ -33,12 +33,7 @@ import { getHarness } from "./harness";
 import { modelRefLookupOrder } from "./harness-provider-map";
 import { sessionLog } from "./logger";
 import { writeStorageFileAtomicSync } from "./storage-permissions";
-import {
-    deriveWindowGeometry,
-    getWindowOverlay,
-    resolveWindowOverlayFacts,
-    type WindowGeometryResult,
-} from "./window-geometry";
+import { deriveWindowGeometry, type WindowGeometryResult } from "./window-geometry";
 
 interface OpencodeClientLike {
     config: {
@@ -54,13 +49,93 @@ interface OpencodeClientLike {
 // REJECTED, not trusted as a "smaller real cap". A genuinely smaller real limit
 // still comes through the overflow-detection path (detectedContextLimit).
 export const MIN_SANE_LIMIT = 20_000;
-export const MAX_SANE_LIMIT = 3_000_000;
+export const MAX_SANE_LIMIT = 10_000_000;
+export const DEFAULT_CONTEXT_LIMIT = 200_000;
 
-/** True when `limit` is a plausible real prompt window — used to reject torn /
- *  unconfigured-default garbage in BOTH harnesses (OpenCode's SDK values and
- *  Pi's reported `contextWindow`). Exported so Pi applies the identical bound. */
+/** Reject implausible prompt limits from OpenCode's SDK and from usage evidence. */
 export function isSaneLimit(limit: number | undefined): limit is number {
     return typeof limit === "number" && limit >= MIN_SANE_LIMIT && limit <= MAX_SANE_LIMIT;
+}
+
+const rejectedModelLimitsSeen = new Set<string>();
+
+/** Deduplicate across catalog and provider checks, even when they have different fallbacks. */
+export function logRejectedModelLimit(
+    modelKey: string,
+    field: string,
+    value: number | undefined,
+    fallback: number | undefined,
+    kind: "window" | "output" = "window",
+): void {
+    if (typeof value !== "number") return;
+    const key = `${modelKey}|${value}`;
+    if (rejectedModelLimitsSeen.has(key)) return;
+    rejectedModelLimitsSeen.add(key);
+    if (kind === "window" && !isFinitePositive(value)) {
+        sessionLog(
+            "global",
+            `models-dev-cache: catalog gives no window for ${modelKey} (${field} ${value}); using ${fallback ?? "no usable limit"}`,
+        );
+        return;
+    }
+    sessionLog(
+        "global",
+        `models-dev-cache: rejected ${field} ${value} for ${modelKey}; using ${fallback ?? "no usable limit"} instead`,
+    );
+}
+
+type CatalogLimitIssues = Map<string, Map<string, number>>;
+let catalogLimitIssues: CatalogLimitIssues = new Map();
+let lastRefreshedLimitIssues = catalogLimitIssues;
+
+function rememberCatalogLimitIssue(
+    issues: CatalogLimitIssues,
+    modelKey: string,
+    field: string,
+    value: number | undefined,
+): void {
+    if (typeof value !== "number" || isSaneLimit(value)) return;
+    const fields = issues.get(modelKey) ?? new Map<string, number>();
+    fields.set(field, value);
+    issues.set(modelKey, fields);
+}
+
+function replaceCatalogLimitIssues(issues: CatalogLimitIssues): void {
+    let changed = issues.size !== lastRefreshedLimitIssues.size;
+    let outOfRange = 0;
+    let noWindow = 0;
+    for (const [key, fields] of issues) {
+        const previous = lastRefreshedLimitIssues.get(key);
+        if (previous?.size !== fields.size) changed = true;
+        for (const [field, value] of fields) {
+            if (isFinitePositive(value)) outOfRange++;
+            else noWindow++;
+            if (!Object.is(previous?.get(field), value)) changed = true;
+        }
+    }
+    lastRefreshedLimitIssues = catalogLimitIssues = issues;
+    if (!changed) return;
+    sessionLog(
+        "global",
+        `models-dev-cache: catalog refresh found ${outOfRange} values outside [${MIN_SANE_LIMIT}, ${MAX_SANE_LIMIT}] and ${noWindow} with no window (nonpositive or nonfinite)`,
+    );
+}
+
+/** Report catalog issues only after the active model's effective window is known. */
+export function logCatalogModelLimitIssues(
+    providerID: string,
+    modelID: string,
+    fallback: number | undefined,
+): void {
+    const key = `${providerID}/${modelID}`;
+    const exact = catalogLimitIssues.get(key);
+    const fields =
+        exact ??
+        (apiCache?.has(key)
+            ? undefined
+            : lookupMetadataWithTagFallback(catalogLimitIssues, providerID, modelID));
+    if (!fields) return;
+    for (const [field, value] of fields) logRejectedModelLimit(key, field, value, fallback);
 }
 
 export type OutputReserveConfig = number | { default: number; [modelKey: string]: number };
@@ -69,6 +144,22 @@ export interface ModelLimit {
     context?: number;
     input?: number;
     output?: number;
+}
+
+/** A catalog value too low to trust as a scheduling or admission limit. */
+export function belowFloorProducerHint(limit: ModelLimit | undefined): ModelLimit | undefined {
+    if (isSaneLimit(limit?.context) || isSaneLimit(limit?.input)) return undefined;
+    const small = (value: number | undefined): value is number =>
+        value !== undefined && Number.isInteger(value) && value > 0 && value < MIN_SANE_LIMIT;
+    const context = small(limit?.context) ? limit.context : undefined;
+    const input = small(limit?.input) ? limit.input : undefined;
+    if (context === undefined && input === undefined) return undefined;
+    const output = limit?.output;
+    return {
+        context,
+        input,
+        output: output !== undefined && Number.isInteger(output) && output > 0 ? output : undefined,
+    };
 }
 
 interface CachedModelMetadata {
@@ -86,7 +177,13 @@ interface CachedModelMetadata {
 
 // Proven-separate allowlist only. Unknown providers reserve by default because
 // wasting some input capacity is safer than a shared-window hard rejection.
-const SEPARATE_OUTPUT_QUOTA_PROVIDERS = new Set(["google", "google-antigravity"]);
+// `antigravity-cli` is Oh My Pi's driver for Google's Antigravity CLI, serving
+// the same models with the same limits as `google-antigravity`.
+const SEPARATE_OUTPUT_QUOTA_PROVIDERS = new Set([
+    "google",
+    "google-antigravity",
+    "antigravity-cli",
+]);
 const MIN_PLAUSIBLE_CONTEXT_LIMIT = 1024;
 const OUTPUT_RESERVE_CAP_RATIO = 0.25;
 let outputReserveConfig: OutputReserveConfig | undefined;
@@ -103,7 +200,15 @@ const reserveClampLogSeen = new Set<string>();
  * through to the file fallback exactly as before.
  */
 let apiCache: Map<string, CachedModelMetadata> | null = null;
+// Live catalog only. Keep an exact row that has no hint so a similarly named
+// model's tagless hint cannot replace its own metadata.
+let producerHints = new Map<string, ModelLimit | null>();
+let producerModeHints = new Map<string, ModelLimit | null>();
 let apiLoadedAt = 0;
+// An OpenCode 2 draft is evidence for that exact model's window, not a new
+// catalog snapshot or evidence about another model's capabilities.
+const v2DraftModelLimits = new Map<string, CachedModelMetadata>();
+const v2DraftModelLimitLogged = new Set<string>();
 
 // Persisted last-known-good apiCache (OpenCode). Survives restart so a cold
 // start uses the real limit instantly instead of falling to the disk file or the
@@ -136,12 +241,16 @@ function loadPersistedApiCacheOnce(): void {
               }
         >;
         const map = new Map<string, CachedModelMetadata>();
+        const issues: CatalogLimitIssues = new Map();
         for (const [key, persisted] of Object.entries(obj)) {
             const limit = typeof persisted === "number" ? persisted : persisted.limit;
             const contextLimit = typeof persisted === "number" ? undefined : persisted.contextLimit;
             const inputLimit = typeof persisted === "number" ? undefined : persisted.inputLimit;
             const outputLimit = typeof persisted === "number" ? undefined : persisted.outputLimit;
             const vision = typeof persisted === "number" ? false : persisted.vision === true;
+            rememberCatalogLimitIssue(issues, key, "persisted limit", limit);
+            rememberCatalogLimitIssue(issues, key, "persisted contextLimit", contextLimit);
+            rememberCatalogLimitIssue(issues, key, "persisted inputLimit", inputLimit);
             if (isSaneLimit(contextLimit) || isSaneLimit(limit)) {
                 map.set(key, {
                     limit: isSaneLimit(limit) ? limit : undefined,
@@ -159,6 +268,7 @@ function loadPersistedApiCacheOnce(): void {
                 `models-dev-cache: seeded ${map.size} entries from persisted cache (cold start)`,
             );
         }
+        catalogLimitIssues = issues;
     } catch {
         // No persisted cache yet, or unreadable — fall through to file/SDK.
     }
@@ -295,6 +405,7 @@ function setCachedModelMetadata(
               attachment?: unknown;
           }
         | undefined,
+    allowPartial: boolean,
 ): void {
     const contextLimit = model?.limit?.context;
     const inputLimit = model?.limit?.input;
@@ -308,18 +419,21 @@ function setCachedModelMetadata(
     // Validate the raw provider metadata before reservation. A legitimate 20K
     // context may resolve below MIN_SANE_LIMIT after carving output, but it must
     // still remain cached; the 50%/1024 usable floor protects the result.
-    if (rawLimit === undefined) return;
+    if (rawLimit === undefined && !allowPartial) return;
 
     const values = [model?.capabilities, model?.modalities, model?.input, model?.attachment];
-    const vision = values.some(
-        (value) =>
-            JSON.stringify(value ?? "")
-                .toLowerCase()
-                .includes("image") ||
-            JSON.stringify(value ?? "")
-                .toLowerCase()
-                .includes("vision"),
-    );
+    const capabilityInput =
+        getHarness() === "opencode2"
+            ? (model?.capabilities as { input?: unknown } | undefined)?.input
+            : undefined;
+    const vision = Array.isArray(capabilityInput)
+        ? capabilityInput.includes("image")
+        : allowPartial && values.every((value) => value == null)
+          ? undefined
+          : values.some((value) => {
+                const capabilities = JSON.stringify(value ?? "").toLowerCase();
+                return capabilities.includes("image") || capabilities.includes("vision");
+            });
     const value: CachedModelMetadata = {
         // Keep a sane raw fallback for old persisted-cache readers. Runtime
         // resolution below uses context/input/output so user overrides stay live.
@@ -342,6 +456,50 @@ function setCachedModelMetadata(
     }
 }
 
+function mergeUsageModelMetadata(
+    updates: Map<string, CachedModelMetadata>,
+    draftOnlyModelKey?: string,
+): void {
+    loadPersistedApiCacheOnce();
+    const merged = new Map(apiCache);
+    const refreshed = new Set<string>();
+    for (const [key, incoming] of updates) {
+        const previous = merged.get(key);
+        const draftOnly = key === draftOnlyModelKey;
+        // A listed row normally replaces all its limits. If neither context nor
+        // input passes the sanity check, keep the old entry. Losing it would
+        // expose the generic 200K default instead of the last sane window.
+        if (!draftOnly && incoming.limit === undefined) continue;
+        const contextLimit =
+            incoming.contextLimit ?? (draftOnly ? previous?.contextLimit : undefined);
+        const inputLimit = incoming.inputLimit ?? (draftOnly ? previous?.inputLimit : undefined);
+        const limit = contextLimit ?? inputLimit ?? (draftOnly ? previous?.limit : undefined);
+        if (limit === undefined) continue;
+        merged.set(key, {
+            limit,
+            contextLimit,
+            inputLimit,
+            outputLimit: incoming.outputLimit ?? (draftOnly ? previous?.outputLimit : undefined),
+            vision: incoming.vision ?? previous?.vision,
+        });
+        if (incoming.limit !== undefined) refreshed.add(key);
+    }
+    clearRefreshedV2DraftModelLimits(refreshed, merged);
+    apiCache = merged;
+}
+
+function clearRefreshedV2DraftModelLimits(
+    refreshed: ReadonlySet<string>,
+    merged: ReadonlyMap<string, CachedModelMetadata>,
+): void {
+    for (const key of v2DraftModelLimits.keys()) {
+        const tag = key.lastIndexOf(":");
+        const usesRefreshedBase =
+            !merged.has(key) && tag > key.indexOf("/") + 1 && refreshed.has(key.slice(0, tag));
+        if (refreshed.has(key) || usesRefreshedBase) v2DraftModelLimits.delete(key);
+    }
+}
+
 /**
  * Asynchronously refresh the API-layer cache from OpenCode's SDK.
  *
@@ -356,16 +514,28 @@ function setCachedModelMetadata(
  * a few times so the cache warms instead of leaving the session on the 128k
  * default until the next restart. A successful load (any providers) stops early.
  *
- * Safe to call concurrently; only overwrites the cache on success.
+ * A full catalog replaces the previous snapshot. When OpenCode 2 reads the
+ * list while recording usage, merge mode keeps unlisted models and replaces
+ * the limits for listed models. Only a row synthesized from the request
+ * because its model was not listed retains omitted limits field by field.
  */
 export async function refreshModelLimitsFromApi(
     client: OpencodeClientLike,
-    options?: { retries?: number; retryDelayMs?: number },
+    options?: {
+        retries?: number;
+        retryDelayMs?: number;
+        mode?: "merge" | "replace";
+        draftOnlyModelKey?: string;
+    },
 ): Promise<void> {
     const attempts = Math.max(1, (options?.retries ?? 0) + 1);
     const delayMs = options?.retryDelayMs ?? 1000;
     for (let attempt = 1; attempt <= attempts; attempt++) {
-        const ok = await refreshModelLimitsOnce(client);
+        const ok = await refreshModelLimitsOnce(
+            client,
+            options?.mode === "merge",
+            options?.draftOnlyModelKey,
+        );
         if (ok) return;
         if (attempt < attempts) {
             await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -408,8 +578,12 @@ export function resetAuthRewarmLatchForTest(): void {
     authRewarmDone = false;
 }
 
-/** Single SDK fetch + cache rebuild. Returns true when providers were loaded. */
-async function refreshModelLimitsOnce(client: OpencodeClientLike): Promise<boolean> {
+/** Single SDK fetch + cache update. Returns true when providers were loaded. */
+async function refreshModelLimitsOnce(
+    client: OpencodeClientLike,
+    merge = false,
+    draftOnlyModelKey?: string,
+): Promise<boolean> {
     try {
         const result = await client.config.providers();
         const data = (result as { data?: { providers?: Array<unknown> } }).data;
@@ -423,6 +597,9 @@ async function refreshModelLimitsOnce(client: OpencodeClientLike): Promise<boole
         }
 
         const map = new Map<string, CachedModelMetadata>();
+        const issues: CatalogLimitIssues = new Map();
+        const hints = new Map<string, ModelLimit | null>();
+        const modeHints = new Map<string, ModelLimit | null>();
         for (const entry of providers) {
             const p = entry as {
                 id?: string;
@@ -436,26 +613,60 @@ async function refreshModelLimitsOnce(client: OpencodeClientLike): Promise<boole
             };
             if (!p?.id || !p.models || typeof p.models !== "object") continue;
             for (const [modelId, model] of Object.entries(p.models)) {
-                setCachedModelMetadata(map, `${p.id}/${modelId}`, model);
+                const key = `${p.id}/${modelId}`;
+                rememberCatalogLimitIssue(
+                    issues,
+                    key,
+                    "catalog limit.context",
+                    model?.limit?.context,
+                );
+                rememberCatalogLimitIssue(issues, key, "catalog limit.input", model?.limit?.input);
+                setCachedModelMetadata(map, key, model, merge);
+                if (key === draftOnlyModelKey) continue;
+                const hint = belowFloorProducerHint(model?.limit) ?? null;
+                hints.set(key, hint);
+                const modes = model?.experimental?.modes;
+                if (modes && typeof modes === "object") {
+                    // A derived key cannot replace metadata from an exact catalog row.
+                    for (const mode of Object.keys(modes)) modeHints.set(`${key}-${mode}`, hint);
+                }
             }
         }
 
         const previousSize = apiCache?.size ?? null;
-        apiCache = map;
+        if (merge) {
+            mergeUsageModelMetadata(map, draftOnlyModelKey);
+        } else {
+            apiCache = map;
+            v2DraftModelLimits.clear();
+        }
+        if (merge) {
+            // A merge can keep the earlier trusted window when a new row reports an implausibly low limit.
+            for (const [key, hint] of hints)
+                producerHints.set(key, apiCache?.has(key) ? null : hint);
+            for (const [key, hint] of modeHints) {
+                producerModeHints.set(key, apiCache?.has(key) ? null : hint);
+            }
+        } else {
+            producerHints = hints;
+            producerModeHints = modeHints;
+        }
         apiLoadedAt = Date.now();
         // Persist the freshly-resolved (sane-filtered) limits so the next process
         // cold-starts with the real values instead of the 128k default.
         persistApiCache();
+        replaceCatalogLimitIssues(issues);
 
+        const size = apiCache?.size ?? 0;
         if (previousSize === null) {
             sessionLog(
                 "global",
-                `models-dev-cache: API layer loaded ${map.size} model metadata entries`,
+                `models-dev-cache: API layer loaded ${size} model metadata entries`,
             );
-        } else if (previousSize !== map.size) {
+        } else if (previousSize !== size) {
             sessionLog(
                 "global",
-                `models-dev-cache: API layer loaded ${map.size} model metadata entries (was ${previousSize})`,
+                `models-dev-cache: API layer loaded ${size} model metadata entries (was ${previousSize})`,
             );
         }
         return true;
@@ -467,6 +678,84 @@ async function refreshModelLimitsOnce(client: OpencodeClientLike): Promise<boole
         );
         return false;
     }
+}
+
+/** Supply window metadata for the selected OpenCode 2 model during a catalog failure. */
+export function useV2DraftModelLimits(
+    providerID: string,
+    modelID: string,
+    limit: ModelLimit | undefined,
+): boolean {
+    loadPersistedApiCacheOnce();
+    const key = `${providerID}/${modelID}`;
+    const cached = lookupMetadataWithTagFallback(apiCache, providerID, modelID);
+    const valid = (value: number | undefined) =>
+        isFinitePositive(value) && value <= MAX_SANE_LIMIT ? value : undefined;
+    const draft = {
+        context: valid(limit?.context),
+        input: valid(limit?.input),
+        output: valid(limit?.output),
+    };
+    const geometry = (raw: ModelLimit) =>
+        deriveWindowGeometry(providerID, modelID, raw, {
+            outputReserveOverride: resolveOutputReserve(providerID, modelID),
+            harness: "opencode",
+        })?.usableSoft;
+    const draftWindow = geometry(draft);
+    const merged: ModelLimit = {
+        context: cached?.contextLimit ?? draft.context ?? cached?.limit,
+        input: cached?.inputLimit ?? draft.input,
+        output: cached?.outputLimit ?? draft.output,
+    };
+    const window = geometry(merged);
+    // Keep authoritative values, but do not admit a turn on a stale window
+    // that is wider than the current draft can support.
+    const usable =
+        window !== undefined && window > 0 && (draftWindow === undefined || window <= draftWindow);
+    const fallback = usable ? window : undefined;
+    if (draft.context === undefined)
+        logRejectedModelLimit(key, "selected model limit.context", limit?.context, fallback);
+    if (draft.input === undefined)
+        logRejectedModelLimit(key, "selected model limit.input", limit?.input, fallback);
+    if (typeof limit?.output === "number" && limit.output > MAX_SANE_LIMIT) {
+        logRejectedModelLimit(
+            key,
+            "selected model limit.output",
+            limit.output,
+            merged.output,
+            "output",
+        );
+    }
+    if (!usable) return false;
+
+    if (
+        merged.context !== (cached?.contextLimit ?? cached?.limit) ||
+        merged.input !== cached?.inputLimit ||
+        merged.output !== cached?.outputLimit
+    ) {
+        v2DraftModelLimits.set(key, {
+            contextLimit: merged.context,
+            inputLimit: merged.input,
+            outputLimit: merged.output,
+        });
+    } else v2DraftModelLimits.delete(key);
+    if (!v2DraftModelLimitLogged.has(key)) {
+        v2DraftModelLimitLogged.add(key);
+        sessionLog(
+            "global",
+            `v2 model catalog lookup failed for ${key}; using selected model limits`,
+        );
+    }
+    return true;
+}
+
+function windowMetadata(providerID: string, modelID: string): CachedModelMetadata | undefined {
+    loadPersistedApiCacheOnce();
+    return (
+        (getHarness() === "opencode2"
+            ? v2DraftModelLimits.get(`${providerID}/${modelID}`)
+            : undefined) ?? lookupMetadataWithTagFallback(apiCache, providerID, modelID)
+    );
 }
 
 /**
@@ -498,8 +787,7 @@ export function getSdkWindowGeometry(
         harness?: "opencode" | "pi";
     },
 ): WindowGeometryResult | undefined {
-    loadPersistedApiCacheOnce();
-    const metadata = lookupMetadataWithTagFallback(apiCache, providerID, modelID);
+    const metadata = windowMetadata(providerID, modelID);
     if (!metadata) return undefined;
     const rawContext = metadata.contextLimit ?? metadata.limit;
     const promptOnlyDetected =
@@ -515,7 +803,6 @@ export function getSdkWindowGeometry(
             output: metadata.outputLimit,
         },
         {
-            overlay: resolveWindowOverlayFacts(providerID, modelID, getWindowOverlay()),
             outputReserveOverride: resolveOutputReserve(providerID, modelID),
             harness: options?.harness ?? "opencode",
             contextCap:
@@ -551,8 +838,7 @@ export function getSdkContextLimit(
             detectedLimitProvenance: options?.detectedLimitProvenance,
         })?.usableSoft;
     }
-    loadPersistedApiCacheOnce();
-    const metadata = lookupMetadataWithTagFallback(apiCache, providerID, modelID);
+    const metadata = windowMetadata(providerID, modelID);
     if (!metadata) return undefined;
     const rawContext = metadata.contextLimit ?? metadata.limit;
     const promptOnlyDetected =
@@ -602,6 +888,22 @@ export function getSdkOutputLimit(providerID: string, modelID: string): number |
     return lookupMetadataWithTagFallback(apiCache, providerID, modelID)?.outputLimit;
 }
 
+/** Read a live catalog hint. It is not persisted or used to calculate session pressure or budgets. */
+export function getSdkBelowFloorProducerHint(
+    providerID: string,
+    modelID: string,
+): ModelLimit | undefined {
+    const exact = `${providerID}/${modelID}`;
+    const hintFor = (key: string) =>
+        producerHints.has(key) ? producerHints.get(key) : producerModeHints.get(key);
+    const hint = hintFor(exact);
+    if (hint !== undefined) return hint ?? undefined;
+    const colon = modelID.lastIndexOf(":");
+    return colon > 0
+        ? (hintFor(`${providerID}/${modelID.slice(0, colon)}`) ?? undefined)
+        : undefined;
+}
+
 export function getSdkInputLimit(providerID: string, modelID: string): number | undefined {
     loadPersistedApiCacheOnce();
     if (!apiCache) return undefined;
@@ -624,11 +926,11 @@ export function getSdkInputLimit(providerID: string, modelID: string): number | 
  * Strategy: exact match first (never collapses a legitimately-tagged model),
  * then retry once with the last `:tag` segment stripped.
  */
-function lookupMetadataWithTagFallback(
-    cache: Map<string, CachedModelMetadata> | null,
+function lookupMetadataWithTagFallback<T>(
+    cache: ReadonlyMap<string, T> | null,
     providerID: string,
     modelID: string,
-): CachedModelMetadata | undefined {
+): T | undefined {
     if (!cache) return undefined;
     const exact = cache.get(`${providerID}/${modelID}`);
     if (exact) return exact;
@@ -643,6 +945,10 @@ function lookupMetadataWithTagFallback(
 /** Clear in-memory caches (for testing and the regression-recovery refetch). */
 export function clearModelsDevCache(): void {
     apiCache = null;
+    catalogLimitIssues = new Map();
+    producerHints.clear();
+    producerModeHints.clear();
+    v2DraftModelLimits.clear();
     apiLoadedAt = 0;
     persistSeedLoaded = false;
 }

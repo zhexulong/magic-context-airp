@@ -16,6 +16,8 @@ import { countTokensExactly } from "./token-count-exact";
 export interface SessionChunkLine {
     ordinal: number;
     messageId: string;
+    /** Hashes from this raw message only, never from its merged display block. */
+    commitHashes?: string[];
 }
 
 export interface ChunkBlock {
@@ -89,8 +91,20 @@ export function extractToolResultBodyTokens(parts: unknown[]): number {
     return tokens;
 }
 
+/** OpenCode and the Pi dreamer adapter mark a returned, successful result as completed. */
+export function hasCompletedToolCall(parts: unknown[]): boolean {
+    return parts.some((part) => {
+        if (part === null || typeof part !== "object") return false;
+        const p = part as Record<string, unknown>;
+        if (p.type !== "tool" || typeof p.tool !== "string") return false;
+        const state = p.state as Record<string, unknown> | null;
+        return !!state && typeof state === "object" && state.status === "completed";
+    });
+}
+
 /** Extract compact tool-call summaries from message parts.
- *  Returns lines like "TC: Fix lint errors" or "TC: read(src/index.ts)". */
+ *  Returns lines like "TC: Fix lint errors", "TC: read(src/index.ts)" or
+ *  "TC: shell(git status --short)". */
 export function extractToolCallSummaries(parts: unknown[]): string[] {
     const summaries: string[] = [];
     for (const part of parts) {
@@ -103,7 +117,8 @@ export function extractToolCallSummaries(parts: unknown[]): string[] {
         const input = state.input as Record<string, unknown> | null;
         const metadata = state.metadata as Record<string, unknown> | null;
 
-        // Prefer explicit description (bash tool always has one)
+        // Prefer the call's own description. A shell call does not always have
+        // one (Pi's bash tool takes none), so extractKeyArg falls back to its command.
         const description =
             (input && typeof input.description === "string" && input.description) ||
             (metadata && typeof metadata.description === "string" && metadata.description);
@@ -120,6 +135,13 @@ export function extractToolCallSummaries(parts: unknown[]): string[] {
     return summaries;
 }
 
+/**
+ * Longest command a `TC:` line keeps. Agents usually open a shell command with
+ * `cd <absolute path> &&`, which alone can fill the 60 characters other key
+ * arguments keep, so a command gets room for what runs after that prefix.
+ */
+const COMMAND_ARG_MAX_CHARS = 200;
+
 function extractKeyArg(_toolName: string, input: Record<string, unknown> | null): string | null {
     if (!input) return null;
     // File-oriented tools: show the path
@@ -134,6 +156,11 @@ function extractKeyArg(_toolName: string, input: Record<string, unknown> | null)
     if (typeof input.module === "string") return input.module;
     // Memory/note tools: show the action
     if (typeof input.action === "string") return input.action;
+    // Shell tools: show the command on one line. The summarizer never sees tool
+    // output, so a shell call without its command tells it nothing about the work.
+    if (typeof input.command === "string") {
+        return truncateArg(normalizeText(input.command), COMMAND_ARG_MAX_CHARS);
+    }
     return null;
 }
 
@@ -157,6 +184,7 @@ const TOKENIZER_PACKAGE_DIRS = [
 ] as const;
 let tokenizer: TokenizerLike | undefined;
 let tokenizerLoadAttempted = false;
+let tokenizerSyncAttempted = false;
 let tokenizerLoadPromise: Promise<boolean> | undefined;
 let tokenizerWarningSent = false;
 let tokenizerEncodingPath: string | undefined;
@@ -352,7 +380,8 @@ export function getTokenizerNativeMemoryStats(): TokenizerNativeMemoryStats {
     }
     return {
         loaded: tokenizer !== undefined,
-        loadAttempted: tokenizerLoadAttempted || tokenizerLoadPromise !== undefined,
+        loadAttempted:
+            tokenizerLoadAttempted || tokenizerSyncAttempted || tokenizerLoadPromise !== undefined,
         tableBytes: tokenizerSerializedTableBytes,
         tablePath: tokenizerEncodingPath ?? null,
     };
@@ -375,10 +404,16 @@ export async function preloadTokenizer(): Promise<boolean> {
 
     tokenizerLoadPromise = (async () => {
         try {
-            try {
-                tokenizer = loadTokenizer();
-            } catch {
+            if (tokenizerSyncAttempted) {
+                // The bare specifier already failed synchronously; retrying it
+                // would only repeat that failure.
                 tokenizer = await loadTokenizerFromInstalledPackage();
+            } else {
+                try {
+                    tokenizer = loadTokenizer();
+                } catch {
+                    tokenizer = await loadTokenizerFromInstalledPackage();
+                }
             }
             tokenizerLoadAttempted = true;
             return true;
@@ -395,11 +430,16 @@ export async function preloadTokenizer(): Promise<boolean> {
 
 function getTokenizer(): TokenizerLike | undefined {
     if (tokenizer || tokenizerLoadAttempted) return tokenizer;
-    tokenizerLoadAttempted = true;
+    // A failed synchronous load must not latch the process onto the heuristic:
+    // preloadTokenizer() can still import the installed package asynchronously.
+    if (tokenizerSyncAttempted) return undefined;
+    tokenizerSyncAttempted = true;
     try {
         tokenizer = loadTokenizer();
-    } catch (error) {
-        warnTokenizerFallback(error);
+    } catch {
+        // Nothing is logged here: every host preloads the tokenizer at start,
+        // the preload can still import the installed package, and a preload
+        // that gives up logs the fallback warning itself.
     }
     return tokenizer;
 }

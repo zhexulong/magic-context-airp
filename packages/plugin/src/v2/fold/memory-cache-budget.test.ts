@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { HEAD_IDS } from "../hooks/payload";
 import type { SessionContext, V2Message } from "../hooks/types";
 import type { StoreRow, V2StoreReader } from "../store-reader";
@@ -19,17 +19,6 @@ function fixture(budget: NativeFoldBudget) {
             data: { text: "literal café <recent-context>" },
         },
     ];
-    const reader = {
-        close() {},
-        hostIdentity: () => "private-store",
-        latestSequence: () => 1,
-        rowStampsThrough: () => rows.map((row) => ({ ...row, time_created: 0 })),
-        range: (sessionID: string, after: number, through: number) => {
-            reads.push([sessionID, after, through]);
-            return rows.filter((row) => row.seq > after && row.seq <= through);
-        },
-    } as unknown as V2StoreReader;
-    const replay = new NativeFoldReplay(cache, () => reader);
     const cut: StoreRow<"compaction"> = {
         id: "cut",
         session_id: "s",
@@ -37,6 +26,18 @@ function fixture(budget: NativeFoldBudget) {
         type: "compaction",
         data: { status: "completed", summary: "baseline" },
     };
+    const reader = {
+        close() {},
+        hostIdentity: () => "private-store",
+        latestSequence: () => 1,
+        latestRunningCompaction: () => ({ ...cut, data: { status: "running" } }),
+        rowStampsThrough: () => rows.map((row) => ({ ...row, time_created: 0 })),
+        range: (sessionID: string, after: number, through: number) => {
+            reads.push([sessionID, after, through]);
+            return rows.filter((row) => row.seq > after && row.seq <= through);
+        },
+    } as unknown as V2StoreReader;
+    const replay = new NativeFoldReplay(cache, () => reader);
     return { cache, replay, reader, reads, cut };
 }
 const row = (text: string): Omit<NativeRowRecord, "revision"> => ({
@@ -57,10 +58,14 @@ test("session-count LRU eviction preserves bytes and adds exactly one cold resto
             metadata: {},
         },
     ]);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     await f.cache.saveTail("other", "{}", []);
     // A warm access makes s newer than other, so pressure must evict other first.
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     await f.cache.saveTail("newest", "{}", []);
     expect(f.cache.tail("other")).toBeUndefined();
     expect(f.cache.tail("s")).toBeDefined();
@@ -68,8 +73,12 @@ test("session-count LRU eviction preserves bytes and adds exactly one cold resto
     await f.cache.saveTail("last", "{}", []);
     expect(f.cache.tail("s")).toBeUndefined();
     expect(f.cache.usage().sessions).toBe(2);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     expect(f.reads).toEqual([
         ["s", -1, 1],
         ["s", -1, 1],
@@ -79,7 +88,7 @@ test("session-count LRU eviction preserves bytes and adds exactly one cold resto
 test("per-session byte budget releases oversized rows tails admissions and replay metadata", async () => {
     const f = fixture({ maxSessions: 16, maxSessionBytes: 4_000 });
     await f.replay.observeSource("s", f.reader);
-    await f.replay.restore("s", f.cut, "p/m");
+    await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     f.replay.invalidate("s", true);
     await f.cache.supply("s", "cut", "payload");
     expect(f.replay.sourceChanged("s")).toBe(true);
@@ -89,9 +98,13 @@ test("per-session byte budget releases oversized rows tails admissions and repla
     expect(f.cache.tail("s")).toBeUndefined();
     expect(f.cache.admission("s", "cut")).toBeUndefined();
     expect(f.replay.sourceChanged("s")).toBe(false);
-    const expected = JSON.stringify(await f.replay.restore("s", f.cut, "p/m"));
+    const expected = JSON.stringify(
+        await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()),
+    );
     expect(await f.replay.canReplay("s", f.reader)).toBe(true);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     expect(f.reads).toHaveLength(2);
     expect(f.cache.usage().bytes).toBeLessThanOrEqual(4_000);
 });
@@ -107,12 +120,51 @@ test("active sessions finish before byte or LRU eviction", async () => {
     expect(f.cache.usage()).toEqual({ sessions: 0, bytes: 0 });
 });
 
+test.each([
+    "capture",
+    "supply",
+    "restore",
+] as const)("%s releases the cache pin when accounting fails", async (operation) => {
+    const { cache, cut, reader, replay } = fixture({ maxSessions: 1, maxSessionBytes: 100_000 });
+    const draft: SessionContext = {
+        sessionID: "s",
+        model: { providerID: "p", id: "m" },
+        agent: "build",
+        system: [],
+        tools: {},
+        options: {},
+        messages: [],
+    };
+    const failure = new Error("replay accounting failed");
+    const account = spyOn(cache, "accountReplay").mockImplementationOnce(() => {
+        throw failure;
+    });
+    try {
+        const result =
+            // capture and restore take the identity of the file the pass read,
+            // here the fixture's one reader, so they reach their accounting step.
+            operation === "capture"
+                ? replay.capture(draft, [], reader.hostIdentity())
+                : operation === "supply"
+                  ? replay.supply({ draft, reader, summary: "baseline" })
+                  : replay.restore("s", cut, "p/m", reader.hostIdentity());
+        await expect(result).rejects.toBe(failure);
+        expect(account).toHaveBeenCalledTimes(1);
+    } finally {
+        account.mockRestore();
+    }
+    expect(cache.tail("s")).toBeDefined();
+    await cache.saveTail("next", "{}", []);
+    expect(cache.tail("s")).toBeUndefined();
+    expect(cache.tail("next")).toBeDefined();
+});
+
 test("oversized restores remain servable without retaining a partial range", async () => {
     const f = fixture({ maxSessions: 1, maxSessionBytes: 1 });
-    const first = await f.replay.restore("s", f.cut, "p/m");
+    const first = await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     expect(first?.[0]?.id).toBe("u");
     expect(f.cache.usage()).toEqual({ sessions: 0, bytes: 0 });
-    expect(await f.replay.restore("s", f.cut, "p/m")).toEqual(first);
+    expect(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual(first);
     expect(f.reads).toHaveLength(2);
 });
 
@@ -146,7 +198,7 @@ test("an oversized optional capture cannot interrupt the incoming request", asyn
         ],
     };
     const before = JSON.stringify(draft);
-    await f.replay.capture(draft, native);
+    await f.replay.capture(draft, native, f.reader.hostIdentity());
     expect(JSON.stringify(draft)).toBe(before);
     expect(f.cache.usage()).toEqual({ sessions: 0, bytes: 0 });
 });

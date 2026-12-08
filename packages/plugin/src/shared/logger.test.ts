@@ -37,6 +37,16 @@ type HotPathScenarioResult = {
     statCalls: number;
 };
 
+type ImmediateWriteScenarioResult = {
+    afterLog: string;
+    afterForward: string;
+};
+
+type BufferedWriteScenarioResult = {
+    beforeFlush: string;
+    afterFlush: string;
+};
+
 const loggerScenario = `
 import fs from "node:fs";
 import * as path from "node:path";
@@ -74,7 +84,19 @@ if (scenario === "hot-path") {
 
 const logger = await import(loggerModuleUrl);
 
-if (scenario === "retry") {
+if (scenario === "sync-write") {
+    logger.log("synchronous log line");
+    const afterLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+    logger.writeForwardedLogLine("forwarded worker line\\n");
+    const afterForward = fs.readFileSync(logPath, "utf8");
+    console.log(JSON.stringify({ afterLog, afterForward }));
+} else if (scenario === "default-buffering") {
+    logger.log("buffered log line");
+    const beforeFlush = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+    logger.flushLogger();
+    const afterFlush = fs.readFileSync(logPath, "utf8");
+    console.log(JSON.stringify({ beforeFlush, afterFlush }));
+} else if (scenario === "retry") {
     logger.log("first buffered line");
     logger.log("second buffered line");
     logger.flushLogger();
@@ -129,6 +151,28 @@ if (scenario === "retry") {
         predecessorMode: fs.statSync(predecessorPath).mode & 0o777,
         files: fs.readdirSync(path.dirname(logPath)).filter((name) => name.startsWith("magic-context.log")).sort(),
     }));
+} else if (scenario === "stale-rotation") {
+    const maxLogBytes = 32 * 1024 * 1024;
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.writeFileSync(logPath, Buffer.alloc(maxLogBytes - 200, "o"));
+    fs.chmodSync(logPath, 0o600);
+    // This process now caches a size just under the bound.
+    logger.log("cached size");
+    logger.flushLogger();
+
+    // Another process sharing the file rotates it: the full log becomes the
+    // predecessor and the current file starts over.
+    fs.copyFileSync(logPath, logPath + ".1");
+    fs.writeFileSync(logPath, "written by the other process\\n");
+
+    // A line that crosses the bound only by this process's stale cached size.
+    logger.log("x".repeat(400));
+    logger.flushLogger();
+    console.log(JSON.stringify({
+        current: fs.readFileSync(logPath, "utf8"),
+        predecessorFirstByte: fs.readFileSync(logPath + ".1")[0],
+        predecessorSize: fs.statSync(logPath + ".1").size,
+    }));
 } else if (scenario === "hot-path") {
     for (let index = 0; index < 20; index++) {
         logger.log("hot-path-" + index);
@@ -181,7 +225,10 @@ async function runLoggerScenario<T>(
     scenario:
         | "recovery"
         | "diagnostics"
+        | "sync-write"
+        | "default-buffering"
         | "rotation"
+        | "stale-rotation"
         | "hot-path"
         | "retry"
         | "bounded"
@@ -199,6 +246,7 @@ async function runLoggerScenario<T>(
             LOGGER_MODULE_URL: new URL("./logger.ts", import.meta.url).href,
             LOGGER_SCENARIO: scenario,
             LOGGER_SCENARIO_ROOT: root,
+            MAGIC_CONTEXT_LOG_SYNC: scenario === "sync-write" ? "1" : "",
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -213,6 +261,22 @@ async function runLoggerScenario<T>(
 }
 
 describe("logger", () => {
+    test("writes local and forwarded lines immediately when sync logging is enabled", async () => {
+        const result = await runLoggerScenario<ImmediateWriteScenarioResult>("sync-write");
+
+        expect(result.afterLog).toContain("synchronous log line");
+        expect(result.afterLog).not.toContain("forwarded worker line");
+        expect(result.afterForward).toContain("synchronous log line");
+        expect(result.afterForward).toContain("forwarded worker line");
+    });
+
+    test("keeps lines buffered before the flush interval by default", async () => {
+        const result = await runLoggerScenario<BufferedWriteScenarioResult>("default-buffering");
+
+        expect(result.beforeFlush).toBe("");
+        expect(result.afterFlush).toContain("buffered log line");
+    });
+
     test("retries the whole buffered batch after a transient append failure", async () => {
         const result = await runLoggerScenario<RetryScenarioResult>("retry");
         expect(result.failed).toBe(1);
@@ -267,6 +331,21 @@ describe("logger", () => {
             expect(result.currentMode).toBe(0o600);
             expect(result.predecessorMode).toBe(0o600);
         }
+    });
+
+    test("a stale cached size does not rotate a file another process already rotated", async () => {
+        const result = await runLoggerScenario<{
+            current: string;
+            predecessorFirstByte: number;
+            predecessorSize: number;
+        }>("stale-rotation");
+
+        // The other process's full predecessor survives, and the new line joins
+        // the restarted current file instead of replacing that predecessor.
+        expect(result.predecessorFirstByte).toBe("o".charCodeAt(0));
+        expect(result.predecessorSize).toBeGreaterThan(32 * 1024 * 1024 - 1024);
+        expect(result.current).toContain("written by the other process");
+        expect(result.current).toContain("x".repeat(400));
     });
 
     test("uses cached size between periodic rotation checks", async () => {

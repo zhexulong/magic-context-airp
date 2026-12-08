@@ -14,7 +14,8 @@
  * deletes.
  */
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { spawnSync } from "node:child_process";
 import { OpenCode } from "@opencode/client";
 import { checkOpenCodeCompactionMarkerConversion } from "../../../cli/src/commands/doctor-compaction-markers";
@@ -52,6 +53,7 @@ interface Row {
 function read<T>(path: string, sql: string, ...params: unknown[]): T[] {
     const db = new Database(path, { readonly: true, fileMustExist: true });
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         return db.prepare(sql).all(...params) as T[];
     } finally {
         db.close();
@@ -98,7 +100,7 @@ function openStoreFiles(pid: number | undefined, dbPath: string): string[] {
         .map((line) => line.slice(1));
 }
 
-test("clearing kv.migration.v1-v2 deletes the rows OpenCode 2 added after the first conversion", async () => {
+hostTest("clearing kv.migration.v1-v2 deletes the rows OpenCode 2 added after the first conversion", async () => {
     const fixture = conversionFixture("issue-493-reconversion-e2e");
     const hostVersion = spawnSync(CLI, ["--version"], { encoding: "utf8" }).stdout.trim();
     console.log(`[reconversion] OpenCode 2 host: ${CLI} (${hostVersion})`);
@@ -127,7 +129,7 @@ test("clearing kv.migration.v1-v2 deletes the rows OpenCode 2 added after the fi
             logLabel: "v1-reconversion",
         });
         const sdk = await import("@opencode-ai/sdk");
-        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url }) as unknown as V1Client;
+        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch }) as unknown as V1Client;
         const sessions: string[] = [];
         for (const label of ["used-on-v2", "idle-on-v2"]) {
             const created = await client1.session.create({ query: { directory: fixture.cwd } });
@@ -176,6 +178,7 @@ test("clearing kv.migration.v1-v2 deletes the rows OpenCode 2 added after the fi
         expect(postConversionIds(fixture.openCodeDbPath, idle)).toEqual([]);
 
         const doctorDb = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
+        doctorDb.exec("PRAGMA busy_timeout = 5000");
         let report: ReturnType<typeof checkOpenCodeCompactionMarkerConversion>;
         try {
             report = checkOpenCodeCompactionMarkerConversion(doctorDb);
@@ -190,6 +193,7 @@ test("clearing kv.migration.v1-v2 deletes the rows OpenCode 2 added after the fi
         // The recipe doctor 0.43.x printed.
         const writable = new Database(fixture.openCodeDbPath);
         try {
+            writable.exec("PRAGMA busy_timeout = 5000");
             writable.prepare("DELETE FROM kv WHERE key = 'migration.v1-v2'").run();
         } finally {
             writable.close();

@@ -18,10 +18,19 @@ import type {
     HiddenCompletionExecutor,
 } from "./compartment-runner-types";
 import { BLOCK_UNTIL_DONE_PERCENTAGE } from "./compartment-trigger";
-import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import {
+    type HistorianDrainSkipReporter,
+    isHistorianDrainBudgetSpent,
+} from "./historian-drain-gate";
+import {
+    describeHistorianJoinRefusal,
+    type HistorianFailureStreak,
+    type HistorianRunProgress,
+} from "./historian-failure-report";
 import {
     type PreparedCompartmentInjection,
     prepareCompartmentInjection,
+    type RestoredBoundaryDiagnostic,
 } from "./inject-compartments";
 import {
     getRawHistoryEligibility,
@@ -30,6 +39,7 @@ import {
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
 import { primeTailRawMessageCache, withRawSessionMessageCache } from "./read-session-chunk";
+import type { RecoveryFitProjection } from "./recovery-fit";
 import { sendStatusNotification } from "./send-session-notification";
 import type { MessageLike } from "./transform-operations";
 
@@ -39,6 +49,12 @@ import type { MessageLike } from "./transform-operations";
  * later pass; the provider-sized historian timeout must never become a silent TUI wait.
  */
 export const HISTORIAN_INLINE_JOIN_BUDGET_MS = 60_000;
+
+/**
+ * The least of the inline join budget a recovery pass must have left to start
+ * one more chained historian run (see chainRecoveryRuns).
+ */
+export const CHAINED_RECOVERY_RUN_MIN_BUDGET_MS = 15_000;
 
 export function resolveHistorianInlineJoinBudget(configuredTimeoutMs?: number): number {
     const requested = configuredTimeoutMs ?? HISTORIAN_INLINE_JOIN_BUDGET_MS;
@@ -50,7 +66,13 @@ export function historianJoinFailClosedMessage(input: {
     budgetMs: number | null;
     finalWireEstimate?: { tokens: number; trusted: boolean };
     contextLimitTokens: number;
-    lastHistorianError?: string | null;
+    /** The run the pass waited for, read when the refusal is written. */
+    joinedRun?: HistorianRunProgress;
+    /** The session's streak of failed historian runs; none when omitted. */
+    failures?: HistorianFailureStreak;
+    /** The usage that put the pass in the 95% band, as a percentage of the window. */
+    usagePercentage?: number;
+    now?: number;
 }): string | null {
     if (!input.timedOut) return null;
     const estimate = input.finalWireEstimate;
@@ -64,16 +86,23 @@ export function historianJoinFailClosedMessage(input: {
     ) {
         return null;
     }
-    const budgetMs = input.budgetMs ?? HISTORIAN_INLINE_JOIN_BUDGET_MS;
-    const seconds = budgetMs / 1000;
-    const reason =
-        input.lastHistorianError?.replace(/\s+/g, " ").trim() ||
-        "background historian is still running";
-    return `historian did not complete within ${seconds} s: ${reason}`;
+    return describeHistorianJoinRefusal({
+        waitedMs: input.budgetMs ?? HISTORIAN_INLINE_JOIN_BUDGET_MS,
+        usagePercentage: input.usagePercentage,
+        run: input.joinedRun,
+        failures: input.failures ?? {
+            count: 0,
+            lastError: null,
+            lastFailureAt: null,
+            since: null,
+        },
+        now: input.now,
+    });
 }
 
 interface RunCompartmentPhaseArgs {
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
+    isHistorianInstanceDisposed?: () => boolean;
     compactionMarkerStrategy?: HiddenCompartmentRunnerDeps["compactionMarkerStrategy"];
     canRunCompartments: boolean;
     fullFeatureMode: boolean;
@@ -87,6 +116,8 @@ interface RunCompartmentPhaseArgs {
     boundaryContextLimit: number;
     boundaryExecuteThresholdPercentage: number;
     boundaryUsage: ContextUsage;
+    drainBudgetUsagePercentage?: number;
+    reportDrainSkip?: HistorianDrainSkipReporter;
     boundaryUsageSource: "live" | "persisted" | "provisional-zero" | "manual-none";
     client?: PluginContext["client"];
     db: ContextDatabase;
@@ -94,6 +125,8 @@ interface RunCompartmentPhaseArgs {
     resolvedSessionId: string;
     historianChunkTokens: number;
     historyBudgetTokens?: number;
+    /** User-level output language for historian prose; undefined keeps the model's mirroring behavior. */
+    language?: string;
     historianTimeoutMs?: number;
     historianModel?: ModelInput;
     historianContextLimit?: number;
@@ -101,6 +134,12 @@ interface RunCompartmentPhaseArgs {
     fallbackModels?: readonly ModelInput[];
     compartmentDirectory: string;
     messages: MessageLike[];
+    /**
+     * The pass's list of covered id-less instruction rows set aside by the history
+     * trim. A re-preparation after a historian join cuts again and must add to the
+     * same list, so the rows it cuts are served or dropped like the first cut's.
+     */
+    coveredInstructions: MessageLike[];
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
     fallbackModelId?: string;
     ensureProjectRegistered?: (directory: string, db: ContextDatabase) => Promise<void>;
@@ -114,8 +153,11 @@ interface RunCompartmentPhaseArgs {
     skipAwaitForThisPass?: boolean;
     /** When true, extract user behavior observations from historian output */
     experimentalUserMemories?: boolean;
+    /** False when the dreamer is not runnable; the historian then skips user observations. */
+    userObservationsRequested?: boolean;
     /** When true, inject wall-clock dates on compartments in <session-history>. */
     experimentalTemporalAwareness?: boolean;
+    restoredBoundaryDiagnostic?: RestoredBoundaryDiagnostic;
     /** When true, run a second editor pass after historian to clean U: lines. */
     historianTwoPass?: boolean;
     historianExpandTools?: Record<string, string | false>;
@@ -134,6 +176,22 @@ interface RunCompartmentPhaseArgs {
      * snapshot has no runnable window.
      */
     preResolvedBoundarySnapshot?: ProtectedTailBoundarySnapshot;
+    /**
+     * Supplied only on a pass in overflow or model-shrink recovery: counts the
+     * request a fold on this pass would send after the publications joined so
+     * far, with the line it must stay under. A blocking join then keeps the
+     * historian running on the next eligible chunk while the request does not
+     * fit (see chainRecoveryRuns).
+     */
+    projectRecoveryRequest?: () => RecoveryFitProjection | undefined;
+    /** The host's protected-tail resolver, for the chunks a recovery chain reads. */
+    resolveRecoveryBoundary?: (emergencyTailScale?: 0.5 | 0.25) => ProtectedTailBoundarySnapshot;
+}
+
+/** How long one join may wait, and the whole budget it belongs to (for refusal messages). */
+interface InlineJoinWindow {
+    timeoutMs: number;
+    budgetMs: number;
 }
 
 /**
@@ -157,6 +215,8 @@ export function runCompartmentPhase(
             contextLimit: args.boundaryContextLimit,
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
             usagePercentage: args.boundaryUsage.percentage,
+            recoveryUsagePercentage: args.drainBudgetUsagePercentage,
+            reportSkip: args.reportDrainSkip,
         })
     ) {
         if (args.sessionMeta.compartmentInProgress) {
@@ -214,6 +274,18 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
     rebuiltHistoryThisPass: boolean;
     historianJoinTimedOut: boolean;
     historianJoinBudgetMs: number | null;
+    /** The run whose join timed out, if one did; its fields stay live after the pass. */
+    historianJoinedRun: ActiveCompartmentRun | undefined;
+    /** Historian runs a recovery pass started after its first join (see chainRecoveryRuns). */
+    chainedRecoveryRuns: number;
+    /**
+     * On a recovery pass, whether the historian can still summarize older
+     * history after this pass's joins (see recoveryHistoryRemainsAfterJoins).
+     * False on any other pass.
+     */
+    recoveryHistoryRemains: boolean;
+    recoveryChainExhausted: boolean;
+    recoveryHistoryExhausted: boolean;
 }> {
     let pendingCompartmentInjection = args.pendingCompartmentInjection;
     let compartmentInProgress = args.sessionMeta.compartmentInProgress;
@@ -222,6 +294,10 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
     let rebuiltHistoryThisPass = false;
     let historianJoinTimedOut = false;
     let historianJoinBudgetMs: number | null = null;
+    let historianJoinedRun: ActiveCompartmentRun | undefined;
+    let chainedRecoveryRuns = 0;
+    let recoveryChainExhausted = false;
+    let recoveryHistoryExhausted = false;
     const historianRunnable = args.historianRunnable !== false;
 
     // Compaction-off mode (issue #266): the historian/compartment phase is
@@ -246,6 +322,11 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             rebuiltHistoryThisPass,
             historianJoinTimedOut,
             historianJoinBudgetMs,
+            historianJoinedRun,
+            chainedRecoveryRuns,
+            recoveryHistoryRemains: false,
+            recoveryChainExhausted,
+            recoveryHistoryExhausted,
         };
     }
     let rawEligibility: ReturnType<typeof getRawHistoryEligibility> | null =
@@ -283,6 +364,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             usage: args.boundaryUsage,
             usageSource: args.boundaryUsageSource,
             emergencyTailScale,
+            recovery: args.projectRecoveryRequest !== undefined,
         });
     }
 
@@ -312,10 +394,24 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
     async function awaitCompartmentRun(
         activeRun: ActiveCompartmentRun,
         reason: string,
+        join: InlineJoinWindow = fullInlineJoinWindow(),
     ): Promise<"completed" | "timed_out"> {
+        // Let a just-completed run settle before deciding whether its exhausted
+        // foreground budget should leave this pass on the background-only path.
+        await Promise.resolve();
+        if (activeRun.inlineJoinTimedOutBudgetMs !== undefined && !activeRun.settled) {
+            historianJoinTimedOut = true;
+            historianJoinBudgetMs = activeRun.inlineJoinTimedOutBudgetMs;
+            historianJoinedRun = activeRun;
+            sessionLog(
+                args.sessionId,
+                "transform: compartment inline join budget already exhausted for this run — not waiting again",
+            );
+            return "timed_out";
+        }
         sessionLog(args.sessionId, reason);
-        const timeoutMs = resolveHistorianInlineJoinBudget(args.historianTimeoutMs);
-        historianJoinBudgetMs = timeoutMs;
+        const timeoutMs = join.timeoutMs;
+        historianJoinBudgetMs = join.budgetMs;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<"timeout">((resolve) => {
             timer = setTimeout(() => resolve("timeout"), timeoutMs);
@@ -327,40 +423,262 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             if (timer !== undefined) clearTimeout(timer);
         }
         if (result === "timeout") {
+            activeRun.inlineJoinTimedOutBudgetMs = join.budgetMs;
             historianJoinTimedOut = true;
+            historianJoinedRun = activeRun;
             sessionLog(
                 args.sessionId,
                 `transform: compartment await timed out after ${timeoutMs}ms — proceeding without waiting`,
             );
             return "timed_out";
         }
+        justAwaitedPublication = justAwaitedPublication || activeRun.published;
+        published = published || activeRun.published;
+        return "completed";
+    }
+
+    /** Re-prepare the history injection once the blocking join has finished. */
+    function refreshCompartmentCoverage(): void {
         sessionLog(
             args.sessionId,
             "transform: compartment agent completed, refreshing compartment coverage",
         );
-        justAwaitedPublication = activeRun.published;
-        published = published || activeRun.published;
         const historyReprepareShouldBust =
-            activeRun.published && args.deferredHistoryRefreshSessions.has(args.sessionId);
+            published && args.deferredHistoryRefreshSessions.has(args.sessionId);
         pendingCompartmentInjection = prepareCompartmentInjection(
             args.db,
             args.resolvedSessionId,
             args.messages,
             historyReprepareShouldBust,
+            args.coveredInstructions,
             args.projectPath,
             args.injectionBudgetTokens,
             args.experimentalTemporalAwareness,
+            undefined,
+            args.restoredBoundaryDiagnostic,
         );
         if (historyReprepareShouldBust) {
             rebuiltHistoryThisPass = true;
         }
-        return "completed";
     }
 
-    if (!historianRunnable && args.sessionMeta.compartmentInProgress) {
+    function fullInlineJoinWindow(): InlineJoinWindow {
+        const budgetMs = resolveHistorianInlineJoinBudget(args.historianTimeoutMs);
+        return { timeoutMs: budgetMs, budgetMs };
+    }
+
+    function historianRunDeps(
+        boundarySnapshot: ProtectedTailBoundarySnapshot | undefined,
+        recoveryTriggerReason: "recovery_chain" | "emergency_95",
+    ): Parameters<typeof startCompartmentAgent>[0] {
+        return {
+            client: args.client,
+            hiddenCompletionExecutor: args.hiddenCompletionExecutor,
+            isHistorianInstanceDisposed: args.isHistorianInstanceDisposed,
+            compactionMarkerStrategy: args.compactionMarkerStrategy,
+            db: args.db,
+            sessionId: args.sessionId,
+            historianChunkTokens: args.historianChunkTokens,
+            boundarySnapshot,
+            drainBudgetUsagePercentage: args.drainBudgetUsagePercentage,
+            reportDrainSkip:
+                recoveryTriggerReason === "emergency_95" ? args.reportDrainSkip : undefined,
+            recoveryTriggerReason,
+            currentContextLimit: args.boundaryContextLimit,
+            historyBudgetTokens: args.historyBudgetTokens,
+            language: args.language,
+            historianTimeoutMs: args.historianTimeoutMs,
+            model: args.historianModel,
+            historianContextLimit: args.historianContextLimit,
+            historianMaxOutputTokens: args.historianMaxOutputTokens,
+            fallbackModels: args.fallbackModels,
+            directory: args.compartmentDirectory,
+            fallbackModelId: args.fallbackModelId,
+            ensureProjectRegistered: args.ensureProjectRegistered,
+            getNotificationParams: args.getNotificationParams,
+            experimentalUserMemories: args.experimentalUserMemories,
+            userObservationsRequested: args.userObservationsRequested,
+            historianTwoPass: args.historianTwoPass,
+            historianExpandTools: args.historianExpandTools,
+            memoryEnabled: args.memoryEnabled,
+            memoryInjectionBudgetTokens: args.injectionBudgetTokens,
+            memoryProjectPath: args.projectPath ?? null,
+            autoPromote: args.autoPromote,
+            onCompartmentStatePublished: args.onCompartmentStatePublished,
+            preserveInjectionCacheUntilConsumed: true,
+        };
+    }
+
+    /**
+     * The next eligible chunk after the publications this pass has already
+     * joined. The boundary read at the start of the pass predates them, so it
+     * is resolved again from the stored compartments.
+     */
+    function resolveNextRecoveryBoundary(): ProtectedTailBoundarySnapshot | null {
+        rawEligibility = null;
+        cachedBoundarySnapshot = null;
+        if (!hasNewRawHistoryForCompartment()) return null;
+        const resolve = args.resolveRecoveryBoundary ?? resolveBoundarySnapshot;
+        let snapshot = { ...resolve(), recovery: true };
+        if (!hasRunnableCompartmentWindow(snapshot)) {
+            snapshot = {
+                ...resolve(
+                    args.contextUsage.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE ? 0.25 : 0.5,
+                ),
+                recovery: true,
+            };
+        }
+        cachedBoundarySnapshot = snapshot;
+        return hasRunnableCompartmentWindow(snapshot) ? snapshot : null;
+    }
+
+    /**
+     * Overflow or model-shrink recovery: one historian run can leave the request
+     * far over the window (after a switch to a much smaller model each run
+     * summarizes one chunk). While the request a fold would now send is still
+     * over the line, keep the historian running on the next eligible chunk,
+     * inside the same inline join budget the first run had. Stops when the
+     * request fits, a run publishes nothing, no eligible history is left, the
+     * historian's drain budget (the tokens of raw history it may summarize per
+     * time window, see isHistorianDrainBudgetSpent) is spent, or the inline
+     * join budget runs out. The fold happens once, after this returns.
+     */
+    async function chainRecoveryRuns(
+        firstRun: ActiveCompartmentRun,
+        project: () => RecoveryFitProjection | undefined,
+        deadline: number,
+        budgetMs: number,
+    ): Promise<"timed_out" | "stopped"> {
+        let lastRun = firstRun;
+        // A chained run started with little budget left would most likely
+        // outlive it, and a pass whose join times out is refused. Start one only
+        // with at least this much of the budget left: 15 s of the default 60 s
+        // budget, and a quarter of a shorter configured one.
+        const minimumRunBudgetMs = Math.min(CHAINED_RECOVERY_RUN_MIN_BUDGET_MS, budgetMs / 4);
+        for (;;) {
+            if (!lastRun.published) {
+                sessionLog(
+                    args.sessionId,
+                    `transform: recovery chain stops: the last historian run published nothing (${chainedRecoveryRuns} chained runs)`,
+                );
+                return "stopped";
+            }
+            let fit: RecoveryFitProjection | undefined;
+            try {
+                fit = project();
+            } catch (error) {
+                sessionLog(
+                    args.sessionId,
+                    "transform: recovery chain stops: the request could not be counted:",
+                    error,
+                );
+                return "stopped";
+            }
+            if (!fit) return "stopped";
+            if (Number.isFinite(fit.tokens) && fit.tokens <= fit.lineTokens) {
+                sessionLog(
+                    args.sessionId,
+                    `transform: recovery chain done: the request is about ${fit.tokens} tokens, under the 95% line ${fit.lineTokens} (${chainedRecoveryRuns} chained runs)`,
+                );
+                return "stopped";
+            }
+            const remainingMs = deadline - Date.now();
+            if (remainingMs < minimumRunBudgetMs) {
+                sessionLog(
+                    args.sessionId,
+                    `transform: recovery chain stops: ${Math.max(0, remainingMs)}ms of the ${budgetMs}ms inline join budget is left, under the ${minimumRunBudgetMs}ms a chained run needs; the request is still about ${fit.tokens} tokens, over the 95% line ${fit.lineTokens}`,
+                );
+                return "stopped";
+            }
+            const boundary = resolveNextRecoveryBoundary();
+            if (!boundary) {
+                recoveryChainExhausted = true;
+                sessionLog(
+                    args.sessionId,
+                    `transform: recovery chain stops: no eligible history before the protected tail; the request is still about ${fit.tokens} tokens, over the 95% line ${fit.lineTokens}`,
+                );
+                return "stopped";
+            }
+            if (
+                isHistorianDrainBudgetSpent({
+                    db: args.db,
+                    sessionId: args.sessionId,
+                    contextLimit: args.boundaryContextLimit,
+                    executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
+                    usagePercentage: args.boundaryUsage.percentage,
+                    recoveryUsagePercentage: args.drainBudgetUsagePercentage,
+                })
+            ) {
+                sessionLog(
+                    args.sessionId,
+                    `transform: recovery chain stops: the historian's drain budget is spent; the request is still about ${fit.tokens} tokens, over the 95% line ${fit.lineTokens}`,
+                );
+                return "stopped";
+            }
+            startCompartmentAgent(historianRunDeps(boundary, "recovery_chain"));
+            const nextRun = getActiveCompartmentRun(args.sessionId);
+            if (!nextRun || nextRun === lastRun) {
+                sessionLog(
+                    args.sessionId,
+                    "transform: recovery chain stops: the next historian run did not start",
+                );
+                return "stopped";
+            }
+            chainedRecoveryRuns += 1;
+            const result = await awaitCompartmentRun(
+                nextRun,
+                `transform: recovery request still about ${fit.tokens} tokens, over the 95% line ${fit.lineTokens}; blocking for historian run ${chainedRecoveryRuns + 1} on the next chunk`,
+                { timeoutMs: remainingMs, budgetMs },
+            );
+            if (result === "timed_out") return "timed_out";
+            lastRun = nextRun;
+        }
+    }
+
+    /**
+     * On a recovery pass, after the joins: whether the historian can still
+     * summarize older history, because a run is still active or the next
+     * eligible chunk could start one. The transform's final check holds a
+     * recovery request to the 95% line only while it can; with nothing left to
+     * summarize, the line could never be reached.
+     */
+    function recoveryHistoryRemainsAfterJoins(): boolean {
+        if (!historianRunnable || !args.canRunCompartments) return false;
+        if (getActiveCompartmentRun(args.sessionId)) return true;
+        if (!args.client && !args.hiddenCompletionExecutor) return false;
+        try {
+            if (resolveNextRecoveryBoundary() === null) {
+                recoveryHistoryExhausted = true;
+                return false;
+            }
+        } catch (error) {
+            // Unknown: keep the 95% line, which the next turn checks again.
+            sessionLog(
+                args.sessionId,
+                "transform: recovery history check failed; keeping the 95% line:",
+                error,
+            );
+            return true;
+        }
+        return !isHistorianDrainBudgetSpent({
+            db: args.db,
+            sessionId: args.sessionId,
+            contextLimit: args.boundaryContextLimit,
+            executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
+            usagePercentage: args.boundaryUsage.percentage,
+            recoveryUsagePercentage: args.drainBudgetUsagePercentage,
+        });
+    }
+
+    // A saved flag cannot publish a summary without an executor or a live run.
+    if (
+        (!historianRunnable ||
+            (!args.canRunCompartments && !getActiveCompartmentRun(args.sessionId))) &&
+        args.sessionMeta.compartmentInProgress
+    ) {
         sessionLog(
             args.sessionId,
-            "transform: historian disabled; clearing stale compartmentInProgress flag",
+            "transform: historian unavailable; clearing stale compartmentInProgress flag",
         );
         updateSessionMeta(args.db, args.sessionId, { compartmentInProgress: false });
         compartmentInProgress = false;
@@ -392,13 +710,17 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                 {
                     client: args.client,
                     hiddenCompletionExecutor: args.hiddenCompletionExecutor,
+                    isHistorianInstanceDisposed: args.isHistorianInstanceDisposed,
                     compactionMarkerStrategy: args.compactionMarkerStrategy,
                     db: args.db,
                     sessionId: args.sessionId,
                     historianChunkTokens: args.historianChunkTokens,
                     boundarySnapshot: args.preResolvedBoundarySnapshot,
+                    drainBudgetUsagePercentage: args.drainBudgetUsagePercentage,
+                    reportDrainSkip: args.reportDrainSkip,
                     currentContextLimit: args.boundaryContextLimit,
                     historyBudgetTokens: args.historyBudgetTokens,
+                    language: args.language,
                     historianTimeoutMs: args.historianTimeoutMs,
                     model: args.historianModel,
                     historianContextLimit: args.historianContextLimit,
@@ -409,9 +731,12 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     ensureProjectRegistered: args.ensureProjectRegistered,
                     getNotificationParams: args.getNotificationParams,
                     experimentalUserMemories: args.experimentalUserMemories,
+                    userObservationsRequested: args.userObservationsRequested,
                     historianTwoPass: args.historianTwoPass,
                     historianExpandTools: args.historianExpandTools,
                     memoryEnabled: args.memoryEnabled,
+                    memoryInjectionBudgetTokens: args.injectionBudgetTokens,
+                    memoryProjectPath: args.projectPath ?? null,
                     autoPromote: args.autoPromote,
                     onCompartmentStatePublished: args.onCompartmentStatePublished,
                     preserveInjectionCacheUntilConsumed: true,
@@ -453,33 +778,9 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                 args.sessionId,
                 `transform: 95% reached (${args.contextUsage.percentage.toFixed(1)}%), force-starting compartment agent and blocking`,
             );
-            startCompartmentAgent({
-                client: args.client,
-                hiddenCompletionExecutor: args.hiddenCompletionExecutor,
-                compactionMarkerStrategy: args.compactionMarkerStrategy,
-                db: args.db,
-                sessionId: args.sessionId,
-                historianChunkTokens: args.historianChunkTokens,
-                boundarySnapshot: getBoundarySnapshotForCompartment() ?? undefined,
-                currentContextLimit: args.boundaryContextLimit,
-                historyBudgetTokens: args.historyBudgetTokens,
-                historianTimeoutMs: args.historianTimeoutMs,
-                model: args.historianModel,
-                historianContextLimit: args.historianContextLimit,
-                historianMaxOutputTokens: args.historianMaxOutputTokens,
-                fallbackModels: args.fallbackModels,
-                directory: args.compartmentDirectory,
-                fallbackModelId: args.fallbackModelId,
-                ensureProjectRegistered: args.ensureProjectRegistered,
-                getNotificationParams: args.getNotificationParams,
-                experimentalUserMemories: args.experimentalUserMemories,
-                historianTwoPass: args.historianTwoPass,
-                historianExpandTools: args.historianExpandTools,
-                memoryEnabled: args.memoryEnabled,
-                autoPromote: args.autoPromote,
-                onCompartmentStatePublished: args.onCompartmentStatePublished,
-                preserveInjectionCacheUntilConsumed: true,
-            });
+            startCompartmentAgent(
+                historianRunDeps(getBoundarySnapshotForCompartment() ?? undefined, "emergency_95"),
+            );
             activeRun = getActiveCompartmentRun(args.sessionId);
         } else if (!activeRun && hasEligibleHistoryForCompartment()) {
             sessionLog(
@@ -515,13 +816,28 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     ),
                 );
             }
+            const join = fullInlineJoinWindow();
+            const joinDeadline = Date.now() + join.budgetMs;
             const awaitResult = await awaitCompartmentRun(
                 activeRun,
                 `transform: blocking at ${args.contextUsage.percentage.toFixed(1)}% until compartment agent completes`,
+                join,
             );
             if (awaitResult === "completed") {
                 awaitedCompartmentRun = true;
                 compartmentInProgress = false;
+                if (args.projectRecoveryRequest) {
+                    const chain = await chainRecoveryRuns(
+                        activeRun,
+                        args.projectRecoveryRequest,
+                        joinDeadline,
+                        join.budgetMs,
+                    );
+                    // A chained run that outlived the budget keeps running in
+                    // the background, so the rest of this pass sees one active.
+                    if (chain === "timed_out") compartmentInProgress = true;
+                }
+                refreshCompartmentCoverage();
             } else {
                 // Timeout: historian is still running in the background.
                 // Keep compartmentInProgress = true so future passes know the run is active.
@@ -529,7 +845,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                 // The background run will publish when done, and the next pass picks it up.
                 sessionLog(
                     args.sessionId,
-                    "transform: proceeding after 95% timeout — historian still running in background",
+                    "transform: historian join timed out — reclaim and final fit checks continue; historian keeps running in the background",
                 );
             }
         }
@@ -537,6 +853,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
 
     // v2: no independent compressor — deterministic decay-tier rendering keeps
     // the history block within budget at render time, with no LLM pass.
+    const recoveryHistoryRemains =
+        args.projectRecoveryRequest !== undefined && recoveryHistoryRemainsAfterJoins();
     return {
         pendingCompartmentInjection,
         awaitedCompartmentRun,
@@ -546,5 +864,10 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         rebuiltHistoryThisPass,
         historianJoinTimedOut,
         historianJoinBudgetMs,
+        historianJoinedRun,
+        chainedRecoveryRuns,
+        recoveryHistoryRemains,
+        recoveryChainExhausted,
+        recoveryHistoryExhausted,
     };
 }

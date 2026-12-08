@@ -154,7 +154,6 @@ export interface SessionMessageRow {
   timestamp_ms: number;
   role: string;
   text_preview: string;
-  raw_json: unknown;
 }
 
 export interface PiCompactionEntry {
@@ -208,6 +207,8 @@ export interface ProjectCard {
   memory_count: number;
   workspace_name: string | null;
   last_activity_ms: number;
+  /** The home directory, which can never join a workspace. */
+  is_home_project: boolean;
 }
 
 export interface Compartment {
@@ -504,6 +505,15 @@ export interface DbCacheEvent {
    *  segmenting/scaling the timeline (see normalizeEstimatedContextLimits). */
   context_limit_estimated: boolean;
   is_drop: boolean;
+  /** True when Magic Context manages this session's context, so a drop
+   *  (`is_drop`) is Magic Context's own reclaim. False when Magic Context
+   *  does not manage the session, so a drop there is not its doing. Not the
+   *  same as `SessionCacheStats.managed`,
+   *  which only decides whether the Cache list shows the session by default. */
+  context_reduced_by_mc: boolean;
+  /** On a drop, whether the request actually sent got smaller than the
+   *  previous step's. Null unless the source recorded both request sizes. */
+  drop_request_size: "not_smaller" | "smaller" | null;
   /** True when the row sums several provider requests (a whole Broca run)
    *  rather than describing one. `hit_ratio` is then the run's total cached
    *  share and `severity` is "aggregate"; it is never a STABLE/BUST verdict. */
@@ -556,6 +566,12 @@ export interface ModelCatalogs {
   pi: string[];
   omp: string[];
   opencodeError?: string | null;
+  opencodeEnrichment?: string;
+}
+
+export interface OpencodeEnrichment {
+  models: string[];
+  variants: Record<string, string[]>;
 }
 
 export interface ProjectConfigEntry {

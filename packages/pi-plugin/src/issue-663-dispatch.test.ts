@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import type { PiContextBudget } from "./pi-context-budget";
 import {
 	clearPiContextReceipt,
+	PiContextSupersededError,
+	piBlockedDispatches,
 	registerPiGuardedContext,
-} from "./pi-context-refusal";
+} from "./__tests__/dispatch-probe";
+import type { PiContextBudget } from "./pi-context-budget";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { fakeContext, userMessage } from "./test-utils.test";
 
@@ -29,8 +31,8 @@ function harness(handler: Parameters<typeof registerPiGuardedContext>[1]) {
 	return {
 		ctx,
 		refusals,
-		get aborts() {
-			return aborts;
+		get stops() {
+			return aborts + piBlockedDispatches(ctx);
 		},
 		emit: (name: string, event: unknown = {}) => {
 			const handler = handlers.get(name);
@@ -58,7 +60,7 @@ test("issue 663: a late first agent_start preserves the completed pass and its c
 	budget.elapsed = () => 32000;
 	h.emit("before_provider_request", payload);
 	expect(h.refusals).toEqual([]);
-	expect(h.aborts).toBe(0);
+	expect(h.stops).toBe(0);
 	expect(budget.completed).toBe(true);
 });
 
@@ -76,8 +78,10 @@ test("issue 663: a late first agent_start preserves in-flight writer ownership",
 	h.emit("agent_start");
 	finish();
 	await work;
-	h.emit("before_provider_request", payload);
-	expect(h.aborts).toBe(0);
+	h.emit("before_provider_request", {
+		payload: { messages: conversation.messages },
+	});
+	expect(h.stops).toBe(0);
 	expect(h.refusals).toEqual([]);
 });
 
@@ -88,9 +92,11 @@ test("issue 663: context before the next start cannot reuse an ended operation",
 	h.emit("agent_end");
 	await h.emit("context", conversation);
 	h.emit("agent_start");
-	h.emit("before_provider_request", payload);
+	h.emit("before_provider_request", {
+		payload: { messages: conversation.messages },
+	});
 	expect(h.refusals).toEqual([]);
-	expect(h.aborts).toBe(0);
+	expect(h.stops).toBe(0);
 });
 
 test("issue 663: another start or cache eviction cannot borrow a previous receipt", async () => {
@@ -100,12 +106,12 @@ test("issue 663: another start or cache eviction cannot borrow a previous receip
 	h.emit("agent_start");
 	h.emit("before_provider_request", payload);
 	expect(h.refusals.at(-1)).toContain("no context pass ran for this operation");
-	expect(h.aborts).toBe(1);
+	expect(h.stops).toBe(1);
 	await h.emit("context", conversation);
 	clearPiContextReceipt("dispatch-663");
 	h.emit("before_provider_request", payload);
 	expect(h.refusals.at(-1)).toContain("no context pass ran for this operation");
-	expect(h.aborts).toBe(2);
+	expect(h.stops).toBe(2);
 });
 
 test("issue 663: no-pass conversation and unknown bodies stay refused", () => {
@@ -121,7 +127,7 @@ test("issue 663: no-pass conversation and unknown bodies stay refused", () => {
 		expect(h.refusals.at(-1)).toContain(
 			"no context pass ran for this operation",
 		);
-		expect(h.aborts).toBe(1);
+		expect(h.stops).toBe(1);
 	}
 });
 
@@ -134,7 +140,81 @@ test("issue 663: a pass without a result has a distinct receipt refusal", async 
 		"context pass ran without a managed context receipt",
 	);
 	expect(h.refusals.at(-1)).not.toContain("no context pass ran");
-	expect(h.aborts).toBe(1);
+	expect(h.stops).toBe(1);
+});
+
+test("issue 663: ended run refusal preserves its ownership origin and preparation stage", async () => {
+	let budget!: PiContextBudget;
+	const h = harness(async (_event, _ctx, pass) => {
+		budget = pass;
+		pass.stage = "final publication";
+		return { messages: [userMessage("managed history", 1)] };
+	});
+	h.emit("agent_start");
+	await h.emit("context", conversation);
+	h.emit("agent_end");
+	budget.elapsed = () => 115468;
+	h.emit("before_provider_request", payload);
+	expect(h.stops).toBe(1);
+	expect(h.refusals).toHaveLength(1);
+	expect(h.refusals[0]).toContain(
+		"stage=provider dispatch (origin=agent_end; context stage=final publication)",
+	);
+	expect(h.refusals[0]).toContain("elapsed=115468ms");
+	expect(h.refusals[0]).toContain("recovery=no managed result; refused");
+	expect(h.refusals[0]).toContain(
+		"the run that owned the latest context pass has ended; no managed result for this request",
+	);
+	expect(h.refusals[0]).not.toContain("superseded context result");
+	expect(h.refusals[0]).not.toContain("before writer admission");
+});
+
+test("issue 663: completed managed pass stays admitted when its writer owner guard reports supersession", async () => {
+	let superseded = false;
+	let ownerChecks = 0;
+	const managed = [userMessage("managed history", 1)];
+	const h = harness(async (_event, _ctx, budget) => {
+		const owner = budget.assertOwner;
+		budget.stage = "tagging";
+		budget.assertOwner = () => {
+			ownerChecks++;
+			owner();
+			if (superseded)
+				throw new PiContextSupersededError(
+					"Pi context pass superseded by a newer context generation",
+					"context generation",
+				);
+		};
+		return { messages: managed };
+	});
+	h.emit("agent_start");
+	expect(await h.emit("context", conversation)).toEqual({ messages: managed });
+	const preparationChecks = ownerChecks;
+	const bytes = JSON.stringify(payload);
+	superseded = true;
+	h.emit("before_provider_request", payload);
+	expect(ownerChecks).toBe(preparationChecks);
+	expect(JSON.stringify(payload)).toBe(bytes);
+	expect(h.stops).toBe(0);
+	expect(h.refusals).toEqual([]);
+});
+
+test("issue 663: completed retry keeps managed bytes and the original clock after 115 seconds", async () => {
+	let budget!: PiContextBudget;
+	const h = harness(async (_event, _ctx, pass) => {
+		budget = pass;
+		return { messages: [userMessage("managed history", 1)] };
+	});
+	h.emit("agent_start");
+	await h.emit("context", conversation);
+	const bytes = JSON.stringify(payload);
+	h.emit("before_provider_request", payload);
+	budget.elapsed = () => 115468;
+	h.emit("before_provider_request", payload);
+	expect(JSON.stringify(payload)).toBe(bytes);
+	expect(budget.elapsed()).toBe(115468);
+	expect(h.stops).toBe(0);
+	expect(h.refusals).toEqual([]);
 });
 
 const advisorPayload = {
@@ -180,11 +260,11 @@ test("issue 663: an identified advisor request needs no main pass and grants no 
 		},
 	])
 		h.emit("before_provider_request", { payload: body });
-	expect(h.aborts).toBe(0);
+	expect(h.stops).toBe(0);
 	expect(h.refusals).toEqual([]);
 	h.emit("agent_start");
 	h.emit("before_provider_request", payload);
-	expect(h.aborts).toBe(1);
+	expect(h.stops).toBe(1);
 	expect(h.refusals.at(-1)).toContain("no context pass ran for this operation");
 });
 
@@ -247,7 +327,7 @@ test("issue 663: advisor-looking user text and incomplete envelopes cannot bypas
 	]) {
 		const h = harness(async (event) => ({ messages: event.messages }));
 		h.emit("before_provider_request", { payload: body });
-		expect(h.aborts).toBe(1);
+		expect(h.stops).toBe(1);
 	}
 });
 
@@ -269,10 +349,10 @@ test("issue 663: raw auto-learn capture cannot borrow a completed conversation r
 			],
 		},
 	});
-	expect(h.aborts).toBe(1);
-	expect(h.refusals.at(-1)).toContain(
-		"no context pass ran for OMP auto-learn capture; raw conversation refused",
-	);
+	expect(h.stops).toBe(1);
+	// The capture is no turn of this session: it is refused without a
+	// turn-refused entry.
+	expect(h.refusals).toEqual([]);
 });
 
 test("issue 663: ordinary context and dispatch preserve managed bytes", async () => {
@@ -298,7 +378,7 @@ test("issue 663: ordinary context and dispatch preserve managed bytes", async ()
 			tools: [],
 		},
 	});
-	expect(h.aborts).toBe(0);
+	expect(h.stops).toBe(0);
 });
 
 test("issue 663: Responses auto-learn capture cannot borrow a completed receipt", async () => {
@@ -326,8 +406,8 @@ test("issue 663: Responses auto-learn capture cannot borrow a completed receipt"
 			],
 		},
 	});
-	expect(h.aborts).toBe(1);
-	expect(h.refusals.at(-1)).toContain(
-		"no context pass ran for OMP auto-learn capture; raw conversation refused",
-	);
+	expect(h.stops).toBe(1);
+	// The capture is no turn of this session: it is refused without a
+	// turn-refused entry.
+	expect(h.refusals).toEqual([]);
 });

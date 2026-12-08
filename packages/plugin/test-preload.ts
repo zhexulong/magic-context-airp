@@ -19,7 +19,7 @@
 // current or future, isolated or not — to read production storage or user-tier
 // config. Tests that set their own XDG_DATA_HOME or XDG_CONFIG_HOME still work
 // because they override the preload root per test.
-import { afterAll } from "bun:test";
+import { afterAll, afterEach } from "bun:test";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -27,12 +27,22 @@ import {
     installTestTempDirCleanup,
     sweepStaleTestTempDirs,
 } from "./src/shared/test-temp-dir";
+import { __setLocalEmbeddingPoolingTestFallback } from "./src/features/magic-context/memory/local-embedding-pooling";
+import { resetReusableWorkersForTests } from "./src/shared/reusable-worker";
+
+// Pooled threads and idle timers must not outlive the test that created them.
+afterEach(resetReusableWorkersForTests);
 
 // Retry cleanup from interrupted earlier runs before creating this process's root.
 // `bun test --parallel` launches separate worker processes, so include the PID to
 // keep each live storage root visibly process-scoped.
 sweepStaleTestTempDirs();
-installTestTempDirCleanup(afterAll);
+installTestTempDirCleanup((cleanup) =>
+    afterAll(async () => {
+        await resetReusableWorkersForTests();
+        cleanup();
+    }),
+);
 const { dir: isolatedDataHome } = createTestTempDir("mc-plugin-test-xdg-pid-", `${process.pid}-`);
 
 // MAGIC_CONTEXT_TEST_DATA_DIR is the BULLETPROOF guard: resolveDatabasePath()
@@ -52,22 +62,38 @@ process.env.XDG_DATA_HOME = isolatedDataHome;
 // developer's embedding destination or credentials from the real user tier.
 process.env.XDG_CONFIG_HOME = isolatedDataHome;
 
+// Provider tests use fake model IDs; treat those fixtures as legacy mean models
+// unless a test explicitly installs declared pooling metadata.
+__setLocalEmbeddingPoolingTestFallback({
+    status: "ready",
+    pooling: "mean",
+    normalize: true,
+    declared: false,
+    reason: "test fixture has no sentence-transformers pooling metadata",
+});
+
 afterAll(() => {
     const packageDir = process.cwd();
     const violations: string[] = [];
-    const scan = (directory: string): void => {
+    // The cwd's top-level `target/` holds build output and, on build servers,
+    // other tasks' scratch copies of the source tree with their own test data.
+    // None of it is this run's storage, so a store there is not a leak. Without
+    // this skip a run from the repository root fails on another task's files.
+    // `node_modules/` is skipped at every depth below.
+    const scan = (directory: string, top: boolean): void => {
         for (const entry of readdirSync(directory, { withFileTypes: true })) {
             const path = join(directory, entry.name);
             if (entry.isDirectory()) {
                 if (entry.name === "node_modules" || entry.name === ".git") continue;
+                if (top && entry.name === "target") continue;
                 if (entry.name === "undefined") violations.push(path);
-                scan(path);
+                scan(path, false);
             } else if (entry.isFile() && entry.name === "context.db") {
                 violations.push(path);
             }
         }
     };
-    scan(packageDir);
+    scan(packageDir, true);
     if (violations.length > 0) {
         throw new Error(`Test storage leaked into the package directory:\n${violations.join("\n")}`);
     }

@@ -8,10 +8,13 @@ import {
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import { applyCheckpointFullfsyncPragma } from "@magic-context/core/shared/sqlite-context-pragmas";
 import {
     ensureStorageDirectorySync,
     writeStorageFileSync,
 } from "@magic-context/core/shared/storage-permissions";
+import { hasHelpFlag, helpHint, renderHelp } from "../lib/cli-help";
+import { commandTokens } from "../lib/cli-options";
 import {
     getPersistedSchemaVersion,
     openExistingContextDatabase,
@@ -56,6 +59,8 @@ export function inspectGitFtsMap(db: Database): GitFtsMapInventory {
 interface Options {
     repair?: boolean;
     backupRoot?: string;
+    /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
 }
 interface Dependencies {
     storageDir: string;
@@ -163,6 +168,12 @@ export function runDoctorGitFtsMap(
             throw new Error(
                 "Unexpected map schema; update the plugin/CLI before repairing, without converting or retokenizing FTS",
             );
+        // The raw opener above deliberately skips the shared policy (it must
+        // not mint the store UUID or enforce the mutation floor before backup).
+        // The repair still checkpoints when it commits, so it takes only the
+        // macOS checkpoint pragma here; journal mode, synchronous and the busy
+        // timeouts stay exactly as they were.
+        applyCheckpointFullfsyncPragma(db, false, options.platform ?? process.platform);
         db.exec("PRAGMA busy_timeout=5000");
         db.exec("BEGIN IMMEDIATE");
         contextLocked = true;
@@ -236,19 +247,18 @@ export function runDoctorGitFtsMap(
 }
 
 export function runDoctorGitFtsMapCli(args: string[]): number {
-    if (args.includes("--help") || args.includes("-h")) {
-        console.log(
-            "Usage: magic-context doctor git-fts-map [--repair] [--backup-root <dir>]\nRead-only inventory diagnosis by default. --repair requires all hosts stopped and backs up both stores before rewriting only the map. Never rebuilds FTS or advances a schema ledger.",
-        );
+    if (hasHelpFlag(args)) {
+        console.log(renderHelp("doctor git-fts-map"));
         return 0;
     }
     const options: Options = {};
-    for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--repair") options.repair = true;
-        else if (args[i] === "--backup-root" && args[i + 1] && !args[i + 1]?.startsWith("--"))
-            options.backupRoot = args[++i];
+    for (const token of commandTokens("doctor git-fts-map", args)) {
+        if (token.kind === "option" && token.name === "--repair") options.repair = true;
+        else if (token.kind === "option" && token.name === "--backup-root" && token.value)
+            options.backupRoot = token.value;
         else {
-            console.error(`Unknown/incomplete git-fts-map option: ${args[i]}`);
+            console.error(`Unknown/incomplete git-fts-map option: ${token.raw}`);
+            console.error(helpHint("doctor git-fts-map"));
             return 2;
         }
     }

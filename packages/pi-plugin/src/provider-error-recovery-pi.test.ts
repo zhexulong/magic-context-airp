@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import {
 	clearThinkingBindingRecoveryIf,
 	getMergedReasoningStrippedIds,
@@ -14,6 +15,7 @@ import {
 	applyPiProactiveThinkingStrip,
 	applyPiThinkingBindingRecovery,
 	handlePiProviderFailure,
+	PiThinkingBindingRecoveryRefusal,
 } from "./provider-error-recovery-pi";
 import { createTestDb } from "./test-utils.test";
 
@@ -47,8 +49,8 @@ function fableMessages() {
 	];
 }
 
-// Captured 400 body, identical for Claude Fable 5.1 and Claude Opus 5.5
-// (docs/reports/anthropic-thinking-binding.md section 2).
+// The thinking-signature error identifies positions in the provider's messages
+// array, not the host's message ids, so it cannot name an offending host row.
 const LIVE_BINDING_400_BODY = {
 	type: "error",
 	error: {
@@ -96,6 +98,138 @@ function multiAssistantCompletedMessages(): unknown[] {
 }
 
 describe("Pi provider failure recovery", () => {
+	it.each([
+		["200k window", 200_000, 168_000, 0, 168_000],
+		["1M window", 1_000_000, 968_000, 350_000, 318_000],
+		["400k window", 400_000, 368_000, 350_000, 318_000],
+	])("only lowers the Pi window from a cold-request message: %s", (_name, contextWindow, before, stored, after) => {
+		const database = db();
+		const sessionId = "pi-cold-request";
+		const model = {
+			provider: "openai",
+			id: "mock-model",
+			contextWindow,
+			maxTokens: 32_000,
+		};
+		const currentUsableWindow = () =>
+			resolvePiUsableContextLimit({
+				model,
+				detectedContextLimit: getOverflowState(
+					database,
+					sessionId,
+					"openai/mock-model",
+				).detectedContextLimit,
+			});
+		expect(currentUsableWindow()).toBe(before);
+		const result = handlePiProviderFailure({
+			db: database,
+			sessionId,
+			message: {
+				role: "assistant",
+				provider: "openai",
+				model: "mock-model",
+				errorMessage:
+					"This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
+			},
+			resolveCurrentUsableWindow: currentUsableWindow,
+		});
+		expect(result).toMatchObject({ kind: "overflow", source: "magic-context" });
+		expect(
+			getOverflowState(database, sessionId, "openai/mock-model"),
+		).toMatchObject({
+			needsEmergencyRecovery: true,
+			detectedContextLimit: stored,
+			detectedContextLimitProvenance: stored ? "prompt_only" : "unknown",
+		});
+		expect(currentUsableWindow()).toBe(after);
+		expect(
+			database
+				.prepare(
+					"SELECT last_input_tokens FROM session_meta WHERE session_id = ?",
+				)
+				.get(sessionId),
+		).toMatchObject({ last_input_tokens: 0 });
+	});
+
+	it("shows the overflow hint only for recovery armed on a primary session", () => {
+		const database = db();
+		const notices: string[] = [];
+		const overflow = "This model's maximum context length is 60000 tokens.";
+		const attempt = (
+			sessionId: string,
+			errorMessage: string,
+			hostOverflow = false,
+			hasUI = true,
+			compactionOff = false,
+		) => {
+			const notification = hasUI
+				? { notifyOverflow: (text: string) => notices.push(text) }
+				: {};
+			return handlePiProviderFailure({
+				db: database,
+				sessionId,
+				message: { role: "assistant", errorMessage },
+				hostOverflowCheck: () => hostOverflow,
+				compactionOff,
+				...notification,
+			});
+		};
+		expect(attempt("pi-hint-provider", overflow)).toMatchObject({
+			kind: "overflow",
+			source: "magic-context",
+		});
+		expect(
+			attempt("pi-hint-host", "Host-specific overflow", true),
+		).toMatchObject({ kind: "overflow", source: "host" });
+		expect(
+			getOverflowState(database, "pi-hint-host").needsEmergencyRecovery,
+		).toBe(true);
+		updateSessionMeta(database, "pi-hint-child", { isSubagent: true });
+		attempt("pi-hint-child", overflow);
+		attempt("pi-hint-headless", overflow, false, false);
+		attempt("pi-hint-off", overflow, false, true, true);
+		attempt("pi-hint-other", "Provider unavailable");
+		attempt(
+			"pi-hint-rate",
+			JSON.stringify({ statusCode: 429, message: overflow }),
+		);
+		expect(notices).toEqual(
+			Array(2).fill(
+				"The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+			),
+		);
+	});
+
+	it("refuses an incomplete strip identity set before leaving a signed middle gap", () => {
+		const database = db();
+		const sessionId = "pi-binding-unmapped-strip";
+		const messages = multiAssistantCompletedMessages();
+		const original = structuredClone(messages);
+		handlePiProviderFailure({
+			db: database,
+			sessionId,
+			message: {
+				role: "assistant",
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				errorMessage: `400 ${JSON.stringify(LIVE_BINDING_400_BODY)}`,
+			},
+			report: () => {},
+		});
+		expect(() =>
+			applyPiThinkingBindingRecovery({
+				db: database,
+				sessionId,
+				messages,
+				entryIds: ["u1", "a1", "u2", undefined, "u3", "a3", "tr3", "u4"],
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+			}),
+		).toThrow(PiThinkingBindingRecoveryRefusal);
+		expect(messages).toEqual(original);
+		expect(getMergedReasoningStrippedIds(database, sessionId).size).toBe(0);
+	});
+
 	it("arms message_end binding recovery and re-serves stripped bytes after restart", () => {
 		const database = db();
 		const sessionId = "pi-fable-binding-recovery";
@@ -437,8 +571,13 @@ describe("Pi proactive strip of thinking on busting passes", () => {
 	for (const [provider, model] of [
 		["google-vertex-anthropic", "claude-sonnet-5-5@20260930"],
 		["amazon-bedrock", "anthropic.claude-opus-5-5-v1:0"],
+		// Fable 5.2 and Mythos 5.1/5.2 bind thinking to the prefix like Fable 5.1.
+		["anthropic", "claude-fable-5-2"],
+		["amazon-bedrock", "us.anthropic.claude-fable-5-2-v1:0"],
+		["anthropic", "claude-mythos-5-1"],
+		["google-vertex-anthropic", "claude-mythos-5-2@20261109"],
 	]) {
-		it(`recovers a binding 400 via ${provider}`, () => {
+		it(`recovers a binding 400 via ${provider}/${model}`, () => {
 			const database = db();
 			const sessionId = `pi-cloud-recovery-${provider}`;
 			expect(
@@ -471,7 +610,7 @@ describe("Pi proactive strip of thinking on busting passes", () => {
 			]);
 		});
 
-		it(`strips on rebuild and replays byte-identically via ${provider}`, () => {
+		it(`strips on rebuild and replays byte-identically via ${provider}/${model}`, () => {
 			const database = db();
 			const sessionId = `pi-cloud-${provider}`;
 			const first = session();

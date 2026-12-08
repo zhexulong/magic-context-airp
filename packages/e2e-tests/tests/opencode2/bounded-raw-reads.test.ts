@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,10 +25,9 @@ function decodeCounterObserver() {
 const key = Symbol.for(${JSON.stringify(V2_STORE_READER_DEBUG_COUNTER_KEY)});
 export default { id: "bounded-reader-observer", async setup(context) {
     globalThis[key] = { decodedRows: 0, operations: {} };
-    await context.session.hook("context", async draft => {
-        // The adapter schedules reconciliation with a zero-delay timer. Yielding to
-        // the timer queue captures its first page before its setImmediate continuation.
-        await new Promise(resolve => setTimeout(resolve, 0));
+    await context.session.hook("context", draft => {
+        // Snapshot when the managed context hook hands back the draft. The
+        // background index walk is not part of building this provider request.
         appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
             sessionID: draft.sessionID,
             counters: globalThis[key],
@@ -67,7 +66,7 @@ test("a compartment-heavy first OpenCode 2 pass decodes at most four raw-message
 		});
 		await waitForPluginActive(client, host.cwd);
 
-		const store = new Database(
+		const store = openTestDb(
 			gaDatabasePath(host.env.XDG_DATA_HOME!, "latest", host.env),
 		);
 		try {
@@ -108,7 +107,7 @@ test("a compartment-heavy first OpenCode 2 pass decodes at most four raw-message
 			store.close();
 		}
 
-		const contextStore = new Database(
+		const contextStore = openTestDb(
 			join(host.env.XDG_DATA_HOME!, "cortexkit", "magic-context", "context.db"),
 		);
 		try {
