@@ -630,6 +630,15 @@ export function isReunionGreeting(text: string): boolean {
 	);
 }
 
+const REUNION_ARRIVAL_FACT = /(?:^|\n)-\s*她到了(?:[·\s]|$)/u;
+
+function isArrivalOpener(intentText: string, rawText?: string): boolean {
+	if (intentText.trim().length > 0 || typeof rawText !== "string") return false;
+	if (rawText.includes("<execution-result>")) return false;
+	const facts = /<world-facts>([\s\S]*?)<\/world-facts>/iu.exec(rawText);
+	return facts !== null && REUNION_ARRIVAL_FACT.test(facts[1] ?? "");
+}
+
 function reunionAlreadyVoiced(db: Database, sessionId: string): boolean {
 	return getAutoSearchHintDecisions(db, sessionId).some(
 		(decision) =>
@@ -653,6 +662,7 @@ function composeReunionGreetingRecall(
 		sessionId: string;
 		projectPath: string;
 		intentText: string;
+		rawText?: string;
 		/**
 		 * Whether this session has already answered a user message through the auto-search lanes.
 		 *
@@ -665,17 +675,27 @@ function composeReunionGreetingRecall(
 		visibleMemoryIds?: Set<number> | null;
 	}>,
 ): ReunionOutcome {
-	if (!isReunionGreeting(args.intentText))
+	if (
+		!isReunionGreeting(args.intentText) &&
+		!isArrivalOpener(args.intentText, args.rawText)
+	)
 		return { kind: "skipped", reason: "not_a_greeting" };
 	if (args.hasPriorDecision) return { kind: "skipped", reason: "not_first_turn" };
 	if (reunionAlreadyVoiced(args.db, args.sessionId))
 		return { kind: "skipped", reason: "already_voiced" };
-	const anchor = recallReunionMemory(args.db, args.projectPath, REUNION_MIN_IMPORTANCE);
-	if (anchor === null) return { kind: "skipped", reason: "no_anchor" };
-	// Already in front of her: speaking it again is the repetition this lane exists to avoid.
-	if (args.visibleMemoryIds?.has(anchor.id) === true)
-		return { kind: "skipped", reason: "already_visible" };
-	return { kind: "recall", payload: `\n\n${buildReunionRecallBlock(anchor)}`, memories: 1 };
+	const reunionPick = recallReunionMemory(
+		args.db,
+		args.projectPath,
+		REUNION_MIN_IMPORTANCE,
+		args.visibleMemoryIds,
+	);
+	if (reunionPick.allVisible) return { kind: "skipped", reason: "already_visible" };
+	if (reunionPick.anchor === null) return { kind: "skipped", reason: "no_anchor" };
+	return {
+		kind: "recall",
+		payload: `\n\n${buildReunionRecallBlock(reunionPick.anchor)}`,
+		memories: 1,
+	};
 }
 
 /**
@@ -1127,6 +1147,7 @@ export async function runAutoSearchHintForPi(args: {
 							sessionId,
 							projectPath: options.projectPath,
 							intentText,
+							rawText: rawPartsText,
 							hasPriorDecision,
 							visibleMemoryIds: options.visibleMemoryIds,
 						});

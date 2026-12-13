@@ -524,8 +524,10 @@ export function recallReunionMemory(
     db: Database,
     projectPath: string,
     minImportance: number,
-): Memory | null {
-    const row = db
+    visibleIds?: ReadonlySet<number> | null,
+): { anchor: Memory | null; allVisible: boolean } {
+    const limit = (visibleIds?.size ?? 0) + 1;
+    const rows = db
         .prepare(
             `SELECT ${getMemorySelectColumns(db)} FROM memories
               WHERE project_path = ?
@@ -535,10 +537,14 @@ export function recallReunionMemory(
                 AND importance >= ?
                 AND instr(content, '<') = 0
               ORDER BY importance DESC, updated_at DESC, id ASC
-              LIMIT 1`,
+              LIMIT ?`,
         )
-        .get(projectPath, Date.now(), minImportance) as Memory | undefined;
-    return row !== undefined && isMemoryRow(row) ? toMemory(row) : null;
+        .all(projectPath, Date.now(), minImportance, limit) as unknown[];
+    const memories = rows.filter(isMemoryRow).map(toMemory);
+    if (memories.length === 0) return { anchor: null, allVisible: false };
+    const unseen = memories.find((memory) => visibleIds?.has(memory.id) !== true);
+    if (unseen === undefined) return { anchor: null, allVisible: true };
+    return { anchor: unseen, allVisible: false };
 }
 
 export function searchMemoriesFTSUnion(

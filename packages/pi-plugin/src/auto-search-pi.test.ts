@@ -2148,4 +2148,94 @@ describe("reunion-greeting recall", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("opens a protected reunion anchor on first-turn companion_arrival without waiting for player words", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-arrival`;
+		const sid = sessionId("arrival");
+		seedReunionPool(db, projectPath);
+		const arrivalBatch = [
+			"<world-state>",
+			"世界（revision 1，刚刚更新）",
+			"06:10（清晨）；1年第4天 春季；天气：晴天；位置: 农舍",
+			"</world-state>",
+			"<world-facts>",
+			"- 她到了",
+			"</world-facts>",
+		].join("\n");
+		try {
+			const first = [userMessage(arrivalBatch, 1)];
+			await deliver(db, sid, projectPath, first, ["entry-arrival-1"]);
+			const firstText = textOf(first[0]);
+			expect(firstText).toContain(ANCHOR);
+			expect(firstText).toContain(DIRECTION);
+			expect(firstText).not.toContain(TRIVIA);
+			expect(firstText).not.toContain(EPISODE);
+
+			const laterPlayer = [
+				...first,
+				assistantMessage("早啊，昨晚我还惦记着那件事呢。", 2),
+				userMessage("早安", 3),
+			];
+			await deliver(db, sid, projectPath, laterPlayer, [
+				"entry-arrival-1",
+				"entry-arrival-2",
+				"entry-arrival-3",
+			]);
+			expect(textOf(laterPlayer[2])).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not mistake non-arrival world_facts for a reunion opening", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-non-arrival`;
+		const sid = sessionId("non-arrival");
+		seedReunionPool(db, projectPath);
+		const idleBatch = [
+			"<world-state>",
+			"世界（revision 5，刚刚更新）",
+			"10:20（上午）；1年第4天 春季；天气：晴天；位置: 农场",
+			"</world-state>",
+			"<world-facts>",
+			"- 又过了一个时辰",
+			"</world-facts>",
+		].join("\n");
+		try {
+			const msg = [userMessage(idleBatch, 1)];
+			await deliver(db, sid, projectPath, msg, ["entry-idle-1"]);
+			expect(textOf(msg[0])).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("skips visible top anchors to recall an off-prefix protected reunion anchor", async () => {
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-offprefix`;
+		const sid = sessionId("offprefix");
+		const visibleRow = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "已经在常驻前排里的一条高分准则。",
+			importance: 95,
+		});
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: ANCHOR,
+			importance: 88,
+		});
+		const msg = [userMessage("早安", 1)];
+		try {
+			await deliver(db, sid, projectPath, msg, ["entry-offprefix-1"], {
+				visibleMemoryIds: new Set([visibleRow.id]),
+			});
+			expect(textOf(msg[0])).toContain(ANCHOR);
+			expect(textOf(msg[0])).toContain(DIRECTION);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });
