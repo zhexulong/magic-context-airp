@@ -82,6 +82,8 @@ Examples that may be Semantic Memory only after clear confirmation:
 - “You call me 阿星, and only on rainy days.” (an agreed name: the agreement is the standing fact, not the afternoon it was made)
 - “You taught me the first line of 虫儿飞, and we agreed that song is ours.” (a taught song)
 - “We keep the little stone by the door because you said it is lucky.” (a shared ritual the player asked for)
+- “You leave the strawberries by the farm kegs for me to brew instead of shipping them.” (a confirmed daily farm routine)
+- “You told me rainy days are for staying indoors and resting rather than pushing through chores.” (a confirmed everyday living preference)
 
 Examples that must never be promoted, however confidently the player said them:
 
