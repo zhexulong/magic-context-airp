@@ -355,6 +355,7 @@ export function buildReflectPrompt(args: {
     projectIdentity: string;
     memoryDomain: MemoryDomain;
     memories: readonly ReflectPromptMemory[];
+    openNotes?: readonly string[];
 }): string {
     const categories = factCategoriesForDomain(args.memoryDomain);
     const kept = args.memories.filter((memory) => memory.kind !== "session_dialogue");
@@ -367,12 +368,21 @@ export function buildReflectPrompt(args: {
         dialogue.length > 0
             ? `\n\n### Recent conversation (not yet saved to memory)\n${dialogue.map((line) => `- ${line.content}`).join("\n")}`
             : "";
+    const openNotes = args.openNotes ?? [];
+    const notesSection =
+        args.memoryDomain === "ongoing-interaction" && openNotes.length > 0
+            ? `\n\n### Unresolved hooks currently carried across sessions\n${openNotes.map((line) => `- ${line}`).join("\n")}`
+            : "";
+    const noteOutputGuidance =
+        args.memoryDomain === "ongoing-interaction"
+            ? `\nIf this conversation leaves at most ONE unresolved emotional thread or unfulfilled agreement for next time, or resolves one listed above, you may also include:\n<notes>\n  <note action="open">one brief unresolved thread in your own voice (omit if none)</note>\n  <note action="close" match="short substring from the resolved hook above"/>\n</notes>`
+            : "";
     return `## Task: Reflection
 
 **Project:** ${args.projectIdentity}
 
 ### What you already keep
-${memoryList}${dialogueSection}
+${memoryList}${dialogueSection}${notesSection}
 
 ### Categories you may use
 ${categories.join(", ")}
@@ -382,7 +392,7 @@ Read the material above as your own memory of this relationship and write only t
 Return only (plain prose without quotation marks, "..." / “...” / '...'):
 <learnings>
   <learning route="memory" category="${categories[0] ?? ""}">one durable line, in your own voice</learning>
-</learnings>
+</learnings>${noteOutputGuidance}
 An empty <learnings></learnings> block is a valid answer.`;
 }
 

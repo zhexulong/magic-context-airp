@@ -53,6 +53,7 @@ import {
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
+import { getOngoingNotes, voiceNote } from "@magic-context/core/features/magic-context/storage-notes";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type {
@@ -596,7 +597,7 @@ type ReunionSkipReason =
 
 type ReunionOutcome =
 	| Readonly<{ kind: "skipped"; reason: ReunionSkipReason }>
-	| Readonly<{ kind: "recall"; payload: string; memories: number }>;
+	| Readonly<{ kind: "recall"; payload: string; memories: number; voicedOngoingNoteId?: number }>;
 
 /**
  * Whether this session already spoke its one reunion line, read from the durable decision log.
@@ -690,7 +691,23 @@ function composeReunionGreetingRecall(
 		args.visibleMemoryIds,
 	);
 	if (reunionPick.allVisible) return { kind: "skipped", reason: "already_visible" };
-	if (reunionPick.anchor === null) return { kind: "skipped", reason: "no_anchor" };
+	if (reunionPick.anchor === null) {
+		const unvoiced = getOngoingNotes(args.db, args.projectPath).filter(
+			(note) => note.voicedSessionId !== args.sessionId,
+		);
+		const pickedNote = unvoiced.length > 0 ? unvoiced[unvoiced.length - 1] : undefined;
+		if (pickedNote === undefined) return { kind: "skipped", reason: "no_anchor" };
+		return {
+			kind: "recall",
+			payload: `\n\n${buildReunionRecallBlock({
+				id: pickedNote.id,
+				category: "ONGOING_NOTE",
+				content: pickedNote.content,
+			})}`,
+			memories: 1,
+			voicedOngoingNoteId: pickedNote.id,
+		};
+	}
 	return {
 		kind: "recall",
 		payload: `\n\n${buildReunionRecallBlock(reunionPick.anchor)}`,
@@ -1171,6 +1188,12 @@ export async function runAutoSearchHintForPi(args: {
 							if (!outcome.ok) return messages;
 							if (outcome.decision.decision === "hint") {
 								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+									if (reunion.voicedOngoingNoteId !== undefined) {
+										voiceNote(db, reunion.voicedOngoingNoteId, {
+											projectPath: options.projectPath,
+											sessionId,
+										});
+									}
 									emitMemoryRecallObservation(sessionId, {
 										messageId: userMsgId,
 										mode: "reunion_greeting",

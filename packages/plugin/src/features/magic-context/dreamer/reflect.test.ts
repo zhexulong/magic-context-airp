@@ -8,7 +8,8 @@ import { getMemoriesByProject, insertMemory } from "../memory";
 import { isOngoingInteractionDurableFactAdmissible } from "../memory/ongoing-interaction-admission";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
-import { parseReflectLearnings, readReflectWindow } from "./reflect";
+import { parseReflectLearnings, parseReflectNoteActions, readReflectWindow } from "./reflect";
+import { addNote, getOngoingNotes } from "../storage-notes";
 import { createDreamTaskExecutor } from "./task-executor";
 import { buildReflectPrompt, REFLECT_SYSTEM_PROMPT } from "./task-prompts";
 import { leaseKeyFor } from "./task-registry";
@@ -62,8 +63,12 @@ async function runReflect(args: {
     answer: string;
     memoryDomain?: "coding-project" | "ongoing-interaction";
     seed?: string;
+    seedOngoingNotes?: readonly string[];
 }) {
     db = freshDb();
+    for (const content of args.seedOngoingNotes ?? []) {
+        addNote(db, "ongoing", { projectPath: PROJECT, content });
+    }
     // Two seeds, for two different reasons: the reflection's input is the project's compartment stream - the
     // long-term narrative this product keeps - while the memory insert keeps the fixture's project visible to
     // the promotion-side bookkeeping the assertions below read (owner ruling (a), 2026-10-15).
@@ -198,6 +203,7 @@ describe("createDreamTaskExecutor — reflect", () => {
 
     test("refuses a coding category in the companion runtime's domain", async () => {
         const { outcome, db: database } = await runReflect({
+            seedOngoingNotes: ["修旧木箱的承诺"],
             answer: `<learnings>
                 <learning route="memory" category="PROJECT_RULES">Verify a tool is callable before claiming support.</learning>
             </learnings>`,
@@ -444,6 +450,7 @@ describe("reflection refuses a story installed by one joke", () => {
 
     test("the standing anchors a night's conversation left behind are written", async () => {
         const { outcome, db: database } = await runReflect({
+            seedOngoingNotes: ["修旧木箱的承诺"],
             answer: `<learnings>
                 <learning route="memory" category="SEMANTIC_MEMORY">You taught me the first line of 虫儿飞, and we agreed that song is ours.</learning>
                 <learning route="memory" category="INTERACTION_EPISODE">We agreed to open the cellar rooms another day.</learning>
@@ -478,6 +485,7 @@ describe("a companion standing fact is born in the protect band, whichever door 
 
     test("reflection writes a companion semantic memory at the protect floor", async () => {
         const { outcome, db: database } = await runReflect({
+            seedOngoingNotes: ["修旧木箱的承诺"],
             answer: `<learnings>
                 <learning route="memory" category="SEMANTIC_MEMORY">${ANCHOR_LINE}</learning>
             </learnings>`,
@@ -491,6 +499,7 @@ describe("a companion standing fact is born in the protect band, whichever door 
 
     test("reflection keeps the coding default for a coding-domain row", async () => {
         const { outcome, db: database } = await runReflect({
+            seedOngoingNotes: ["修旧木箱的承诺"],
             answer: `<learnings>
                 <learning route="memory" category="ARCHITECTURE">${CODING_LINE}</learning>
             </learnings>`,
@@ -521,6 +530,7 @@ describe("reflection's door does not share the historian allow-list", () => {
 
     test("reflection still writes it", async () => {
         const { outcome, db: database } = await runReflect({
+            seedOngoingNotes: ["修旧木箱的承诺"],
             answer: `<learnings>
                 <learning route="memory" category="SEMANTIC_MEMORY">${anchorAdmissionRefuses}</learning>
             </learnings>`,
@@ -529,5 +539,50 @@ describe("reflection's door does not share the historian allow-list", () => {
         expect(getMemoriesByProject(database, PROJECT).map((memory) => memory.content)).toContain(
             anchorAdmissionRefuses,
         );
+    });
+});
+
+describe("reflect ongoing-note hooks open and close unresolved threads across sessions", () => {
+    test("parseReflectNoteActions ignores coding-project domain and bounds open notes in ongoing-interaction", () => {
+        const raw = `<learnings></learnings>
+<notes>
+  <note action="open">昨晚答应一起去挑茶具还没去成，还挂在心上</note>
+  <note action="open">第二条多余的待办钩子</note>
+  <note action="close" match="修理栅栏"/>
+</notes>`;
+        expect(parseReflectNoteActions(raw, "coding-project")).toEqual([]);
+        expect(parseReflectNoteActions(raw, "ongoing-interaction")).toEqual([
+            { action: "open", content: "昨晚答应一起去挑茶具还没去成，还挂在心上" },
+            { action: "close", match: "修理栅栏" },
+        ]);
+    });
+
+    test("runReflectTask writes one open ongoing note and dismisses resolved ongoing note", async () => {
+        const { outcome, db: database } = await runReflect({
+            seedOngoingNotes: ["修旧木箱的承诺"],
+            answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">一起忙完会习惯泡热茶缓一缓。</learning>
+            </learnings>
+            <notes>
+                <note action="open">前两天那句玩笑还没找机会当面搭回去</note>
+                <note action="close" match="旧木箱"/>
+            </notes>`,
+        });
+        expect(outcome.status).toBe("completed");
+        const active = getOngoingNotes(database, PROJECT).map((n) => n.content);
+        expect(active).toContain("前两天那句玩笑还没找机会当面搭回去");
+        expect(active).not.toContain("修旧木箱的承诺");
+    });
+
+    test("reflect prompt lists active ongoing notes so reflection can resolve them cleanly", async () => {
+        db = freshDb();
+        addNote(db, "ongoing", { projectPath: PROJECT, content: "记得问问手腕还酸不酸" });
+        const prompt = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: [{ category: "INTERACTION_EPISODE", kind: "session_dialogue", content: "早啊" }],
+            openNotes: getOngoingNotes(db, PROJECT).map((n) => n.content),
+        });
+        expect(prompt).toContain("记得问问手腕还酸不酸");
     });
 });

@@ -2238,4 +2238,28 @@ describe("reunion-greeting recall", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("surfaces one unvoiced ongoing note at reunion when no protected semantic anchor matches, and marks it voiced", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:reunion-${String(Date.now())}-ongoing-note`;
+		const sid = sessionId("ongoing-note");
+		const written = addNote(db, "ongoing", {
+			projectPath,
+			content: "昨晚约好今天早起一块去海边吹风",
+		});
+		const msg = [userMessage("早啊", 1)];
+		try {
+			await deliver(db, sid, projectPath, msg, ["entry-ongoing-1"]);
+			const deliveredText = textOf(msg[0]);
+			expect(deliveredText).toContain("ONGOING_NOTE");
+			expect(deliveredText).toContain("昨晚约好今天早起一块去海边吹风");
+			expect(deliveredText).toContain(DIRECTION);
+			const [after] = getOngoingNotes(db, projectPath);
+			expect(after?.id).toBe(written.id);
+			expect(after?.voicedSessionId).toBe(sid);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });

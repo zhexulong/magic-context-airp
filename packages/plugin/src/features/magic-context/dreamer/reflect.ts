@@ -24,6 +24,7 @@ import {
     validateRetrospectiveLearningText,
 } from "./retrospective-learnings";
 import { getTaskScheduleState } from "./storage-task-schedule";
+import { addNote, dismissNote, getOngoingNotes } from "../storage-notes";
 import {
     buildReflectPrompt,
     REFLECT_SYSTEM_PROMPT,
@@ -194,6 +195,78 @@ export function parseReflectLearnings(
     );
 }
 
+export type ReflectNoteAction =
+    | Readonly<{ action: "open"; content: string }>
+    | Readonly<{ action: "close"; match: string }>;
+
+/**
+ * Parse optional `<notes>` instructions for cross-session unresolved emotional/relational threads.
+ * Restricted to `ongoing-interaction`; other domains never create or dismiss companion notes here.
+ */
+export function parseReflectNoteActions(
+    text: string,
+    memoryDomain: MemoryDomain,
+): ReflectNoteAction[] {
+    if (memoryDomain !== "ongoing-interaction") return [];
+    const blockMatch = /<notes\b[^>]*>([\s\S]*?)<\/notes>/i.exec(text);
+    if (!blockMatch) return [];
+    const actions: ReflectNoteAction[] = [];
+    let opened = 0;
+    const tagRe = /<note\b([^>]*?)(?:\/>|>([\s\S]*?)<\/note>)/gi;
+    for (const match of blockMatch[1].matchAll(tagRe)) {
+        const attrs = match[1] ?? "";
+        const body = (match[2] ?? "").replace(/\s+/gu, " ").trim();
+        const actionAttr = /\baction\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
+        if (
+            actionAttr === "open" &&
+            opened === 0 &&
+            body.length > 0 &&
+            !refusesCrossStoryWorldviewTakeover(body)
+        ) {
+            actions.push({ action: "open", content: body });
+            opened += 1;
+        } else if (actionAttr === "close") {
+            const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? body;
+            if (matchAttr.length > 0) actions.push({ action: "close", match: matchAttr });
+        }
+    }
+    return actions;
+}
+
+type ReflectParsedAnswer = Readonly<{
+    learnings: ParsedRetrospectiveLearning[];
+    noteActions: ReflectNoteAction[];
+}>;
+
+function parseReflectResponse(text: string, memoryDomain: MemoryDomain): ReflectParsedAnswer {
+    return {
+        learnings: parseReflectLearnings(text, memoryDomain),
+        noteActions: parseReflectNoteActions(text, memoryDomain),
+    };
+}
+
+function applyReflectNoteActions(
+    db: Database,
+    projectIdentity: string,
+    actions: readonly ReflectNoteAction[],
+): void {
+    if (actions.length === 0) return;
+    const active = getOngoingNotes(db, projectIdentity);
+    for (const item of actions) {
+        if (item.action === "close") {
+            const hit = active.find(
+                (note) => note.content.includes(item.match) || String(note.id) === item.match,
+            );
+            if (hit) dismissNote(db, hit.id, { projectPath: projectIdentity });
+        } else if (item.action === "open") {
+            const duplicate = active.some((note) => note.content === item.content);
+            if (!duplicate) {
+                addNote(db, "ongoing", { projectPath: projectIdentity, content: item.content });
+            }
+        }
+    }
+}
+
 export interface ReflectTaskArgs {
     db: Database;
     /** Filesystem-relative identity of the project the reflection writes under. */
@@ -231,10 +304,16 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         return result;
     }
 
+    const openNotes =
+        args.memoryDomain === "ongoing-interaction"
+            ? getOngoingNotes(args.db, args.projectIdentity).map((note) => note.content)
+            : [];
+
     const prompt = buildReflectPrompt({
         projectIdentity: args.projectIdentity,
         memoryDomain: args.memoryDomain,
         memories,
+        openNotes,
     });
 
     let agentSessionId: string | null = null;
@@ -277,7 +356,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
 
     try {
         const remainingBudgetMs = Math.max(0, args.deadline - Date.now());
-        let learnings: ParsedRetrospectiveLearning[];
+        let parsedAnswer: ReflectParsedAnswer;
         if (args.hiddenCompletionExecutor) {
             const run = await runHiddenSingleShotPrompt({
                 executor: args.hiddenCompletionExecutor,
@@ -294,11 +373,11 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                 timeoutMs: remainingBudgetMs,
                 signal: abortController.signal,
                 metadata: { task: "reflect" },
-                parse: (text) => parseReflectLearnings(text, args.memoryDomain),
+                parse: (text) => parseReflectResponse(text, args.memoryDomain),
             });
             promptSettled = true;
             recordInvocation({ status: "completed", messages: run.completion.messages });
-            learnings = run.validated;
+            parsedAnswer = run.validated;
         } else {
             const client = args.client;
             if (!client) {
@@ -351,7 +430,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                         });
                     },
                     validateOutput: (messages) =>
-                        parseReflectLearnings(
+                        parseReflectResponse(
                             extractLatestAssistantText(messages) ?? "",
                             args.memoryDomain,
                         ),
@@ -359,9 +438,10 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
             );
             promptSettled = true;
             recordInvocation({ status: "completed", messages: reflectRun.output });
-            learnings = reflectRun.validated;
+            parsedAnswer = reflectRun.validated;
         }
 
+        const learnings = parsedAnswer.learnings;
         result.learnings = learnings.length;
         const sourceSessionId = "reflect";
         let rejectedReasons: string[] = [];
@@ -396,8 +476,8 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                 args.db,
                 args.holderId,
                 args.leaseKey,
-                (): ReturnType<typeof applyRetrospectiveLearnings> =>
-                    applyRetrospectiveLearnings({
+                (): ReturnType<typeof applyRetrospectiveLearnings> => {
+                    const memoryApply = applyRetrospectiveLearnings({
                         db: args.db,
                         projectIdentity: args.projectIdentity,
                         sourceSessionId,
@@ -407,7 +487,12 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                         userMemoryCollectionEnabled: false,
                         source: "reflect",
                         memoryDomain: args.memoryDomain,
-                    }),
+                    });
+                    if (args.memoryDomain === "ongoing-interaction") {
+                        applyReflectNoteActions(args.db, args.projectIdentity, parsedAnswer.noteActions);
+                    }
+                    return memoryApply;
+                },
             );
             result.memoryWritten = applied.memoryWritten;
             result.rejected += applied.rejected.length;
