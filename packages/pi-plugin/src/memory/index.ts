@@ -6,6 +6,12 @@ export {
 } from "../gamebuddy-player-memory-crud-facade";
 
 export {
+	recordGameBuddyInteractionEpisode,
+	type RecordGameBuddyInteractionEpisodeInput,
+	type RecordGameBuddyInteractionEpisodeResult,
+} from "../gamebuddy-experience-episode";
+
+export {
 	assertMemoryProfileMatch,
 	createGameBuddyPlayerMemoryReadProjection,
 	type GameBuddyPlayerChapterView,
