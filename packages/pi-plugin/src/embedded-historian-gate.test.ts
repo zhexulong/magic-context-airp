@@ -84,6 +84,84 @@ describe("embedded Historian authoring gate", () => {
 		}
 	});
 
+	it("uses caller-provided raw conversation messages without a scenario-specific sample", async () => {
+		const prompts: string[] = [];
+		const runner = {
+			harness: "pi-embedded-sdk",
+			run: mock(async (options: { userMessage?: string }) => {
+				prompts.push(String(options.userMessage ?? ""));
+				return { ok: true as const, assistantText: outputs.semantic, durationMs: 1 };
+			}),
+		} as unknown as SubagentRunner;
+		const result = await runEmbeddedHistorianAuthoringGateInMemoryForTest({
+			registry: {} as ModelRegistry,
+			directory: "/gamebuddy-test/messages-override",
+			model: "test/model",
+			timeoutMs: 1_000,
+			testAutoPromote: true,
+			runner,
+			messagesOverride: [
+				{
+					ordinal: 1,
+					id: "override-user-1",
+					role: "user",
+					parts: [{ type: "text", text: "override conversation first line" }],
+				},
+				{
+					ordinal: 2,
+					id: "override-assistant-2",
+					role: "assistant",
+					parts: [{ type: "text", text: "override conversation reply" }],
+				},
+				{
+					ordinal: 3,
+					id: "override-user-3",
+					role: "user",
+					parts: [{ type: "text", text: "override lookahead user line" }],
+				},
+				{
+					ordinal: 4,
+					id: "override-assistant-4",
+					role: "assistant",
+					parts: [{ type: "text", text: "override lookahead assistant line" }],
+				},
+			],
+		});
+		expect(result.compartmentCount).toBeGreaterThan(0);
+		expect(result.semanticMemoryCount).toBe(1);
+		expect(prompts.length).toBeGreaterThan(0);
+		expect(prompts[0]).toContain("override conversation first line");
+		expect(prompts[0]).toContain("override conversation reply");
+		expect(prompts[0]).not.toContain("今后遇到会影响选择的决定时");
+	});
+
+	it("refuses a messages override with no eligible head before the protected tail", async () => {
+		await expect(
+			runEmbeddedHistorianAuthoringGateInMemoryForTest({
+				registry: {} as ModelRegistry,
+				directory: "/gamebuddy-test/messages-override-too-short",
+				model: "test/model",
+				timeoutMs: 1_000,
+				testAutoPromote: true,
+				runner: runnerFor("semantic"),
+				messagesOverride: [
+					{
+						ordinal: 1,
+						id: "short-user-1",
+						role: "user",
+						parts: [{ type: "text", text: "only a tail" }],
+					},
+					{
+						ordinal: 2,
+						id: "short-assistant-2",
+						role: "assistant",
+						parts: [{ type: "text", text: "still only a tail" }],
+					},
+				],
+			}),
+		).rejects.toThrow("embedded_historian_gate_messages_override_too_short");
+	});
+
 	it("a joke the model proposed as a fact is emitted and refused by the same admission gate", async () => {
 		const result = await runEmbeddedHistorianAuthoringGateInMemoryForTest({
 			registry: {} as ModelRegistry,

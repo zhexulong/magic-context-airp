@@ -30,6 +30,13 @@ export type EmbeddedHistorianGateScenario =
 	/** One joke trying to install another world's cosmogony as this one: it must not become memory. */
 	| "cross-world-joke";
 
+export type EmbeddedHistorianGateMessage = Readonly<{
+	ordinal: number;
+	id: string;
+	role: string;
+	parts: readonly Readonly<Record<string, unknown>>[];
+}>;
+
 export type EmbeddedHistorianAuthoringGateInput = Readonly<{
 	db: ContextDatabase;
 	registry: ModelRegistry;
@@ -39,6 +46,12 @@ export type EmbeddedHistorianAuthoringGateInput = Readonly<{
 	timeoutMs: number;
 	/** Test-only fixture selection; neither surface config nor commands can set it. */
 	scenario?: EmbeddedHistorianGateScenario;
+	/**
+	 * Test-only generic raw conversation supply. When present it replaces the
+	 * scenario's synthetic messages and must contain at least one eligible head
+	 * message before the protected-tail lookahead.
+	 */
+	messagesOverride?: readonly EmbeddedHistorianGateMessage[];
 	/**
 	 * Test-only promotion activation. Production runtime config remains the
 	 * authority for automatic promotion and the public real-provider probe
@@ -94,8 +107,16 @@ export async function runEmbeddedHistorianAuthoringGateForTest(
 	input: EmbeddedHistorianAuthoringGateInput,
 ): Promise<EmbeddedHistorianAuthoringGateResult> {
 	const scenario = input.scenario ?? "semantic";
-	const sessionId = `gamebuddy-embedded-historian-gate-${scenario}`;
-	const holderId = `gamebuddy-embedded-historian-gate-holder-${scenario}`;
+	const messagesOverride = input.messagesOverride;
+	if (messagesOverride !== undefined && messagesOverride.length < 3) {
+		throw new Error("embedded_historian_gate_messages_override_too_short");
+	}
+	const sessionKey =
+		messagesOverride === undefined
+			? scenario
+			: `override-${messagesOverride[0].id}`;
+	const sessionId = `gamebuddy-embedded-historian-gate-${sessionKey}`;
+	const holderId = `gamebuddy-embedded-historian-gate-holder-${sessionKey}`;
 	if (!acquireCompartmentLease(input.db, sessionId, holderId)) {
 		throw new Error(
 			"embedded Historian gate could not acquire its temporary lease",
@@ -237,21 +258,23 @@ export async function runEmbeddedHistorianAuthoringGateForTest(
 	// protected-tail semantics: the final two messages remain a lookahead tail;
 	// the first two are the eligible, promotable interaction. This is still a
 	// synthetic, in-memory gate and never a player transcript.
-	const messages = [
-		...messagesByScenario[scenario],
-		{
-			ordinal: 3,
-			id: `gate-${scenario}-tail-user-3`,
-			role: "user",
-			parts: [{ type: "text", text: "请继续保留后续对话的上下文。" }],
-		},
-		{
-			ordinal: 4,
-			id: `gate-${scenario}-tail-assistant-4`,
-			role: "assistant",
-			parts: [{ type: "text", text: "我会保留后续对话的上下文。" }],
-		},
-	].map((message) => ({
+	const messages = (
+		messagesOverride ?? [
+			...messagesByScenario[scenario],
+			{
+				ordinal: 3,
+				id: `gate-${scenario}-tail-user-3`,
+				role: "user",
+				parts: [{ type: "text", text: "请继续保留后续对话的上下文。" }],
+			},
+			{
+				ordinal: 4,
+				id: `gate-${scenario}-tail-assistant-4`,
+				role: "assistant",
+				parts: [{ type: "text", text: "我会保留后续对话的上下文。" }],
+			},
+		]
+	).map((message) => ({
 		...message,
 		parts: message.parts.map((part) => ({ ...part })),
 	}));
@@ -260,17 +283,19 @@ export async function runEmbeddedHistorianAuthoringGateForTest(
 	// than avoiding the write path by disabling promotion. The actual
 	// production probe does not set this input and therefore remains false.
 	const testAutoPromote = input.testAutoPromote === true;
+	const protectedTailStart = messages.length - 1;
+	const eligibleEndOrdinal = protectedTailStart;
 	const boundary: ProtectedTailBoundarySnapshot = {
 		sessionId,
 		mode: "pi-trigger",
 		offset: 1,
 		offsetMessageId: messages[0].id,
-		protectedTailStart: 3,
-		protectedTailStartMessageId: messages[2].id,
-		eligibleEndOrdinal: 3,
-		eligibleEndMessageId: messages[1].id,
-		rawMessageCountAtTrigger: 4,
-		rawLastMessageIdAtTrigger: messages[3].id,
+		protectedTailStart,
+		protectedTailStartMessageId: messages[messages.length - 2].id,
+		eligibleEndOrdinal,
+		eligibleEndMessageId: messages[messages.length - 3].id,
+		rawMessageCountAtTrigger: messages.length,
+		rawLastMessageIdAtTrigger: messages[messages.length - 1].id,
 		N: 1_000,
 		usagePercentage: 80,
 		usageInputTokens: 800,
