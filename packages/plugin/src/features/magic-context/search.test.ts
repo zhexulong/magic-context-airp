@@ -939,6 +939,61 @@ describe("unifiedSearch", () => {
         ).toBe(false);
     });
 
+    it("searches active ongoing notes across sessions inside the continuity while isolating projectPath, dismissed status, and date bounds", async () => {
+        const insideOngoing = addNote(db, "ongoing", {
+            content: "ongoing continuity needle inside range",
+            projectPath: "git:continuity-a",
+        });
+        const outsideDateOngoing = addNote(db, "ongoing", {
+            content: "ongoing continuity needle outside range",
+            projectPath: "git:continuity-a",
+        });
+        const dismissedOngoing = addNote(db, "ongoing", {
+            content: "ongoing continuity needle dismissed",
+            projectPath: "git:continuity-a",
+        });
+        const otherProjectOngoing = addNote(db, "ongoing", {
+            content: "ongoing continuity needle other continuity",
+            projectPath: "git:continuity-b",
+        });
+
+        db.prepare("UPDATE notes SET created_at = ? WHERE id = ?").run(3_000, insideOngoing.id);
+        db.prepare("UPDATE notes SET created_at = ? WHERE id = ?").run(
+            1_000,
+            outsideDateOngoing.id,
+        );
+        db.prepare("UPDATE notes SET created_at = ? WHERE id = ?").run(3_000, dismissedOngoing.id);
+        db.prepare("UPDATE notes SET created_at = ? WHERE id = ?").run(
+            3_000,
+            otherProjectOngoing.id,
+        );
+        dismissNote(db, dismissedOngoing.id, {
+            sessionId: "ses-reader",
+            projectPath: "git:continuity-a",
+        });
+
+        const hits = await unifiedSearch(
+            db,
+            "ses-reader",
+            "git:continuity-a",
+            "ongoing continuity needle",
+            {
+                sources: ["note"],
+                limit: 20,
+                memoryEnabled: true,
+                embeddingEnabled: false,
+                gitCommitsEnabled: false,
+                from: 2_000,
+                to: 4_000,
+            },
+        );
+        const noteIds = hits.filter((hit) => hit.source === "note").map((hit) => hit.noteId);
+        expect(noteIds).toContain(insideOngoing.id);
+        expect(noteIds).not.toContain(outsideDateOngoing.id);
+        expect(noteIds).not.toContain(dismissedOngoing.id);
+        expect(noteIds).not.toContain(otherProjectOngoing.id);
+    });
+
     it("filters compartment chunks by indexed boundary-time overlap", async () => {
         rawMessagesBySession.set("ses-dated-compartment", [
             {

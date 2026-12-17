@@ -1576,7 +1576,8 @@ function searchMessages(args: {
                 sessionId: args.sessionId,
                 query: args.query,
                 // The lane's own cutoff: a message above it is the live tail the model can still read directly.
-                maxOrdinal: args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null,
+                maxOrdinal:
+                    args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null,
                 limit: args.limit,
                 dateRange: args.dateRange,
                 sessionFirst,
@@ -1922,11 +1923,13 @@ function searchNotes(args: {
             type: "session",
             status: NOTE_SEARCHABLE_STATUSES,
         }),
-        ...getNotes(args.db, {
-            projectPath: args.projectPath,
-            type: "smart",
-            status: NOTE_SEARCHABLE_STATUSES,
-        }),
+        ...(["smart", "ongoing"] as const).flatMap((type) =>
+            getNotes(args.db, {
+                projectPath: args.projectPath,
+                type,
+                status: NOTE_SEARCHABLE_STATUSES,
+            }),
+        ),
     ].filter((note) => timestampIsInRange(note.createdAt, args.dateRange));
     if (notes.length === 0) {
         return [];
