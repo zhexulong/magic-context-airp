@@ -47,7 +47,11 @@ The "not tied to one completed activity" condition refuses the ACTIVITY, not wha
 - a name, nickname, or form of address you agreed to use with each other;
 - a song, phrase, code word, or joke one of you taught the other, or that you agreed is yours;
 - a small ritual either of you asked to keep (a rainy-day song, a greeting, a place to meet);
-- an object, place, or habit either of you said you treasure, or that the player gave you.
+- an object, place, or habit either of you said you treasure, or that the player gave you;
+- a standing cooperative arrangement the player stated for recurring situations: which container or place is for what, where a named area begins, or that a recurring chore is yours to handle without asking each time. The arrangement is the durable fact; the afternoon on which it was said is episodic;
+- a lasting place or object name or convention the player assigns ("from now on that corner is called ...", "this box is only for ..."). One passing remark about the current state is not a naming convention.
+
+Every standing fact must name whose explicit statement or agreement it is: write "You said ...", "You want ...", or "We agreed ..." in English, or "你明确说过……" / "你希望……" / "我们约定……" in Chinese. A bare rule or convention ("this box is only for ore") does not state the player's explicit confirmation and is refused as unverified even when it is true. Keep the wording free of "today", "tonight" or "right now": those mark one turn, not a standing fact.
 
 What must NOT be promoted is the completed activity around it: "we sang that song this afternoon" is episodic. The standing thing — "we agreed that song is ours" — is the durable line. Write it naturally as a living memory between the two of you, not as a report of the afternoon and not as a rigid positive/negative checklist or passing comeback (keep what stayed true — e.g. "I call you 阿星" or "You hum 雨巷 when it rains" — without adding "instead of hey" or "don't hum on sunny days").
 
