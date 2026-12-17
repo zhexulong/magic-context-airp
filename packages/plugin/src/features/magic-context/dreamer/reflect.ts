@@ -261,8 +261,17 @@ export function applyReflectNoteActions(
     context?: Readonly<{ saveId?: string | null; totalDays?: number | null }>,
 ): void {
     if (actions.length === 0) return;
-    const saveId = context?.saveId ?? null;
-    const totalDays = context?.totalDays ?? null;
+    const saveId =
+        context?.saveId !== undefined
+            ? context.saveId
+            : process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+    const envTotalDays = Number(process.env.GAMEBUDDY_TOTAL_DAYS);
+    const totalDays =
+        context?.totalDays !== undefined
+            ? context.totalDays
+            : Number.isFinite(envTotalDays) && envTotalDays > 0
+              ? Math.trunc(envTotalDays)
+              : null;
     const active = getOngoingNotes(db, projectIdentity, {
         ...(saveId === null ? { saveId: null } : { saveId }),
     });

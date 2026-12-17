@@ -8,7 +8,12 @@ import { getMemoriesByProject, insertMemory } from "../memory";
 import { isOngoingInteractionDurableFactAdmissible } from "../memory/ongoing-interaction-admission";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
-import { parseReflectLearnings, parseReflectNoteActions, readReflectWindow } from "./reflect";
+import {
+    applyReflectNoteActions,
+    parseReflectLearnings,
+    parseReflectNoteActions,
+    readReflectWindow,
+} from "./reflect";
 import { addNote, getOngoingNotes } from "../storage-notes";
 import { createDreamTaskExecutor } from "./task-executor";
 import { buildReflectPrompt, REFLECT_SYSTEM_PROMPT } from "./task-prompts";
@@ -594,5 +599,45 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
             openNotes: getOngoingNotes(db, PROJECT).map((n) => n.content),
         });
         expect(prompt).toContain("记得问问手腕还酸不酸");
+    });
+
+    test("applyReflectNoteActions inherits GAMEBUDDY_SAVE_ID and GAMEBUDDY_TOTAL_DAYS when context is omitted", () => {
+        const database = freshDb();
+        const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
+        const prevTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+        process.env.GAMEBUDDY_SAVE_ID = "save_reflect_env";
+        process.env.GAMEBUDDY_TOTAL_DAYS = "4";
+        try {
+            applyReflectNoteActions(
+                database,
+                PROJECT,
+                [
+                    {
+                        action: "open",
+                        content: "昨晚一起看海风吹得耳朵凉",
+                        ongoingKind: "aftermath",
+                    },
+                ],
+            );
+        } finally {
+            if (prevSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+            else process.env.GAMEBUDDY_SAVE_ID = prevSaveId;
+            if (prevTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+            else process.env.GAMEBUDDY_TOTAL_DAYS = prevTotalDays;
+        }
+        const notes = getOngoingNotes(database, PROJECT, {
+            saveId: "save_reflect_env",
+            currentTotalDays: 4,
+        });
+        expect(notes).toHaveLength(1);
+        expect(notes[0]?.ongoingKind).toBe("aftermath");
+        expect(notes[0]?.saveId).toBe("save_reflect_env");
+        expect(notes[0]?.writtenAtTotalDays).toBe(4);
+        expect(
+            getOngoingNotes(database, PROJECT, {
+                saveId: "other_save",
+                currentTotalDays: 4,
+            }),
+        ).toHaveLength(0);
     });
 });
