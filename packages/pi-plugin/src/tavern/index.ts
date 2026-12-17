@@ -15,6 +15,7 @@ export {
 	type GameBuddyAuthoredVolatileSourceCandidate,
 	type GameBuddyAuthoredVolatileSourceRef,
 	type GameBuddyChatContextScope,
+	type GameBuddyVolatileSourcePosition,
 	materializeGameBuddyAuthoredStableCatalog,
 	validateGameBuddyAuthoredStableCatalog,
 } from "../gamebuddy-stable-context-source";

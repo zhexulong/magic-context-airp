@@ -2589,6 +2589,121 @@ describe("registerPiContextHandler", () => {
 		}
 	});
 
+	it("places keyword-triggered volatile worldbook entries at turn tail instead of m[1], keeping m[0] and m[1] byte-identical across keyword flips", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-volatile-tail-cache-stability";
+		const scope = {
+			continuityId: "continuity-volatile-tail",
+			sessionId,
+			surface: "tavern" as const,
+			threadId: "thread-volatile-tail",
+			profile: {
+				profileId: "profile-volatile-tail",
+				revision: 1,
+				canonicalHash: "b".repeat(64),
+			},
+		};
+		const canonical = (value: unknown): string =>
+			Array.isArray(value)
+				? `[${value.map(canonical).join(",")}]`
+				: value && typeof value === "object"
+					? `{${Object.keys(value as object)
+							.sort()
+							.map(
+								(key) =>
+									`${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`,
+							)
+							.join(",")}}`
+					: JSON.stringify(value);
+		const stableContent = "Always-on farm backdrop.";
+		const volatileRainContent = "Rain waters all tilled crops automatically.";
+		const CLOSING = "答一句家常话。";
+		const body = {
+			version: "gamebuddy-authored-context-catalog/v2" as const,
+			scope,
+			stableSources: [
+				{
+					sourceId: "worldbook",
+					kind: "lorebook_constant" as const,
+					revision: "1",
+					content: stableContent,
+					canonicalHash: createHash("sha256").update(stableContent).digest("hex"),
+					budgetTokens: 8,
+					totalOrderKey: "0001",
+					provenance: "test/context-handler",
+				},
+			],
+			volatileSources: [
+				{
+					sourceId: "worldbook_entry_rain",
+					kind: "lorebook_entry" as const,
+					revision: "1",
+					content: volatileRainContent,
+					canonicalHash: createHash("sha256")
+						.update(volatileRainContent)
+						.digest("hex"),
+					budgetTokens: 12,
+					totalOrderKey: "0002",
+					provenance: "test/context-handler",
+					selectionKeys: ["下雨"],
+				},
+			],
+		};
+		const catalog = {
+			...body,
+			canonicalHash: createHash("sha256").update(canonical(body)).digest("hex"),
+			postHistoryInstructions: CLOSING,
+		};
+		const capability = publishGameBuddyAuthoredStableCatalog(scope, catalog);
+		try {
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, {
+				db,
+				injection: { injectionBudgetTokens: 10_000 },
+			});
+			const handler = fake.handlers.get("context") as (
+				event: { messages: never[] },
+				ctx: never,
+			) => Promise<{ messages: never[] }>;
+			const runTurn = async (turnId: string, prompt: string, ts: number) => {
+				capability.materializeVolatileForTurn(turnId, prompt, "");
+				const messages = [userMessage(prompt, ts)];
+				try {
+					return await handler(
+						{ messages: messages as never[] },
+						fakeContext(sessionId, process.cwd(), [`entry-${ts}`], messages) as never,
+					);
+				} finally {
+					capability.clearVolatileForTurn(turnId);
+				}
+			};
+
+			const quiet = await runTurn("turn-quiet", "今天去矿洞", 1);
+			const quietM0 = textOf(quiet.messages[0] as never);
+			const quietM1 = textOf(quiet.messages[1] as never);
+			expect(quietM0).toContain(stableContent);
+			expect(quietM1).not.toContain("<gamebuddy-volatile-context>");
+			expect(JSON.stringify(quiet.messages)).not.toContain(volatileRainContent);
+
+			const rainy = await runTurn("turn-rain", "外面下雨了，水壶不用装水吧", 2);
+			const rainyMessages = rainy.messages as unknown[];
+			expect(textOf(rainyMessages[0] as never)).toBe(quietM0);
+			expect(textOf(rainyMessages[1] as never)).toBe(quietM1);
+			expect(textOf(rainyMessages[1] as never)).not.toContain(
+				"<gamebuddy-volatile-context>",
+			);
+			const volatileTail = textOf(rainyMessages.at(-2) as never);
+			const closingTail = textOf(rainyMessages.at(-1) as never);
+			expect(volatileTail).toContain("<gamebuddy-volatile-context>");
+			expect(volatileTail).toContain(volatileRainContent);
+			expect(closingTail).toContain(CLOSING);
+		} finally {
+			await capability.clear();
+			clearContextHandlerSession(sessionId, db);
+			closeQuietly(db);
+		}
+	});
+
 	it("awaits only the requested session's in-flight historian", async () => {
 		let resolveA!: () => void;
 		let resolveB!: () => void;

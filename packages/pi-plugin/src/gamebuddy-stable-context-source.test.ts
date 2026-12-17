@@ -283,6 +283,43 @@ describe("GameBuddy authored stable catalog", () => {
 		expect(validated.volatileSources[0]?.secondaryKeys).toEqual(["night", "tea"]);
 		expect(validated.volatileSources[0]?.selectiveLogic).toBe(0);
 	});
+
+	it("validates and preserves optional SillyTavern position and depth on volatile candidates", () => {
+		const volatileSource = {
+			sourceId: "entry-depth-0",
+			kind: "lorebook_entry" as const,
+			revision: "1",
+			content: "Depth zero tail entry",
+			canonicalHash: hash("Depth zero tail entry"),
+			budgetTokens: 12,
+			totalOrderKey: "0010",
+			provenance: "test",
+			selectionKeys: ["rain"],
+			position: "at_depth" as const,
+			depth: 0,
+		};
+		const body = {
+			version: GAMEBUDDY_AUTHORED_CONTEXT_CATALOG_VERSION,
+			scope,
+			stableSources: catalog().stableSources,
+			volatileSources: [volatileSource],
+		};
+		const c = { ...body, canonicalHash: hash(canonical(body)) };
+		const validated = validateGameBuddyAuthoredStableCatalog(c, scope);
+		expect(validated.volatileSources[0]?.position).toBe("at_depth");
+		expect(validated.volatileSources[0]?.depth).toBe(0);
+
+		const badDepth = {
+			...body,
+			volatileSources: [{ ...volatileSource, depth: -1 }],
+		};
+		expect(() =>
+			validateGameBuddyAuthoredStableCatalog(
+				{ ...badDepth, canonicalHash: hash(canonical(badDepth)) },
+				scope,
+			),
+		).toThrow(/volatile depth must be 0..999/u);
+	});
 });
 
 describe("GameBuddy card closing direction (post_history_instructions)", () => {

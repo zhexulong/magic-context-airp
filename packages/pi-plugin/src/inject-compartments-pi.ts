@@ -127,10 +127,9 @@ import {
 	logSlowWriteTransaction,
 	WriteTransactionSteps,
 } from "@magic-context/core/shared/write-transaction-timing";
-import {
-	type GameBuddyStableContextMaterialization,
-	type GameBuddyStableContextSourceRecord,
-	renderGameBuddyVolatileContextBlock,
+import type {
+	GameBuddyStableContextMaterialization,
+	GameBuddyStableContextSourceRecord,
 } from "./gamebuddy-stable-context-source";
 import { planPiHistoryCut } from "./pi-history-cut";
 import {
@@ -2371,13 +2370,6 @@ function renderM1PiWithMetadata(
 	compartmentsOverride?: readonly PiCompartment[],
 ): RenderM1PiResult {
 	const sections: string[] = [];
-	if (state.volatileContext?.volatileSources.length) {
-		sections.push(
-			renderGameBuddyVolatileContextBlock(
-				state.volatileContext.volatileSources,
-			),
-		);
-	}
 	const workspace = resolveWorkspaceRenderContextPi(state, db);
 
 	const memPath = memoryProjectPath(state);

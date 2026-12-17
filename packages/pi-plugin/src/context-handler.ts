@@ -598,7 +598,10 @@ import {
 	piCachedToolSurvivor,
 } from "./pi-tool-identity";
 import { loadPiToolWireSchema } from "./pi-tool-wire-schema";
-import { appendPostHistoryInstructions } from "./post-history-instructions-pi";
+import {
+	appendPostHistoryInstructions,
+	appendVolatileContextTail,
+} from "./post-history-instructions-pi";
 import {
 	applyPiProactiveThinkingStrip,
 	applyPiThinkingBindingRecovery,
@@ -774,7 +777,6 @@ function isPiHardCacheExpired(
 
 let injectM0M1PiForRun = injectM0M1Pi;
 const publishedStableContextHashBySession = new Map<string, string | null>();
-const publishedVolatileContextHashBySession = new Map<string, string>();
 let resolvePiEffectiveSystemStateForRun = resolvePiEffectiveSystemState;
 let persistReasoningWatermarkForRun = updateSessionMeta;
 let persistStableIdSchemeForRun = updateSessionMeta;
@@ -8679,6 +8681,21 @@ export function registerPiContextHandler(
 			// This request is returned: its rich rows' bytes are what the next pass
 			// compares with.
 			richTextFinish?.record();
+			// Keyword-triggered volatile worldbook entries ride at their SillyTavern depth at the
+			// turn tail (default depth 0, right before preset depth-0 / closing direction), never
+			// in m[1], so keyword toggles preserve 100% of the cached transcript prefix.
+			const authoredVolatileContextTail =
+				__gamebuddyReadAuthoredVolatileMaterialization(sessionId);
+			if (
+				appendVolatileContextTail(
+					outputMessages,
+					authoredVolatileContextTail?.volatileSources,
+				)
+			)
+				sessionLog(
+					sessionId,
+					`injected ${authoredVolatileContextTail?.volatileSources.length ?? 0} volatile worldbook source(s) at turn tail`,
+				);
 			// The Host assembles its preset segments here, at the last exit and for the reason the
 			// closing direction below records: the prefix, the fold, the cache keys, the tail-hygiene
 			// baseline, the LKG snapshot and the token accounting have all measured the transcript by
@@ -11609,14 +11626,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const volatileContext = __gamebuddyReadAuthoredVolatileMaterialization(
 		args.sessionId,
 	);
-	const volatileHash =
-		volatileContext?.volatileSources
-			.map((source) => `${source.sourceId}:${source.canonicalHash}`)
-			.join("|") ?? "";
-	const priorVolatileHash =
-		publishedVolatileContextHashBySession.get(args.sessionId) ?? "";
-	const volatilePublicationChanged =
-		args.injection !== undefined && volatileHash !== priorVolatileHash;
 	const stableHash = stableContext?.snapshotCanonicalHash ?? null;
 	const priorStableHash = publishedStableContextHashBySession.get(
 		args.sessionId,
@@ -11637,7 +11646,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			"gamebuddy_authored_context_publication_changed",
 		);
 		publishedStableContextHashBySession.set(args.sessionId, stableHash);
-		publishedVolatileContextHashBySession.delete(args.sessionId);
 		injectionPassSnapshot = createPiM0M1PassSnapshot({
 			db: args.db,
 			sessionId: args.sessionId,
@@ -11727,8 +11735,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	if (
 		protectedSignedPrefix &&
 		!firstRenderBust &&
-		piM0State &&
-		!volatilePublicationChanged
+		piM0State
 	) {
 		piM0State.preparedPrefix = prepareCachedM0M1PiReplay(
 			piM0State,
@@ -14210,16 +14217,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				// (the prior behavior, masked by the now-removed cache clear) would
 				// replay stale m[1]. Mirrors OpenCode's isCacheBustingPass gate.
 				isCacheBustingPass ||
-					(stablePublicationChanged && stableContext !== undefined) ||
-					volatilePublicationChanged,
+					(stablePublicationChanged && stableContext !== undefined),
 				injectionPassSnapshot,
 				true,
 			);
-			if (volatileHash.length > 0) {
-				publishedVolatileContextHashBySession.set(args.sessionId, volatileHash);
-			} else {
-				publishedVolatileContextHashBySession.delete(args.sessionId);
-			}
 			injectionResult = preFoldInjectionResult?.m0Materialized
 				? {
 						...wireInjectionResult,
@@ -15539,7 +15540,6 @@ export function clearContextHandlerSession(
 		clearM0M1PiCache(db, sessionId, "gamebuddy_stable_context_session_cleared");
 	}
 	publishedStableContextHashBySession.delete(sessionId);
-	publishedVolatileContextHashBySession.delete(sessionId);
 	__gamebuddyClearAuthoredMaterialization(sessionId);
 	clearPiMuralProcessCache(sessionId);
 	resetPiUnplacedCutLog(sessionId);

@@ -1,4 +1,8 @@
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import {
+	type GameBuddyAuthoredVolatileSource,
+	renderGameBuddyVolatileContextBlock,
+} from "./gamebuddy-stable-context-source";
 
 type PiWireMessage = ContextEvent["messages"][number];
 
@@ -94,5 +98,99 @@ export function appendPostHistoryInstructions(
 			{ type: "text", text: renderPostHistoryInstructions(instructions) },
 		],
 	} as PiWireMessage);
+	return true;
+}
+
+function messageTextOf(message: PiWireMessage | undefined): string {
+	if (!message || typeof message !== "object") return "";
+	const raw = (message as { content?: unknown }).content;
+	if (typeof raw === "string") return raw;
+	if (!Array.isArray(raw)) return "";
+	return raw
+		.map((part) =>
+			part &&
+			typeof part === "object" &&
+			(part as { type?: unknown }).type === "text" &&
+			typeof (part as { text?: unknown }).text === "string"
+				? (part as { text: string }).text
+				: "",
+		)
+		.join("");
+}
+
+function prefixProtectedFloor(messages: readonly PiWireMessage[]): number {
+	let idx = 0;
+	while (idx < messages.length && (messages[idx]?.role as string) === "system")
+		idx += 1;
+	// Never splice ahead of Magic Context's synthetic m[0]/m[1] prefix messages.
+	for (let synth = 0; synth < 2 && idx < messages.length; synth += 1) {
+		const msg = messages[idx];
+		if (msg?.role !== "user") break;
+		const txt = messageTextOf(msg);
+		if (
+			txt.includes("<session-history") ||
+			txt.includes("<knowledge-updates") ||
+			txt === "No new session history since the summary."
+		) {
+			idx += 1;
+		} else {
+			break;
+		}
+	}
+	return idx;
+}
+
+/**
+ * Inject triggered keyword-gated worldbook entries at SillyTavern-compatible depth at the
+ * turn tail instead of inside `m[1]`, keeping `m[0]` and `m[1]` prefix-cache invariant across
+ * per-turn keyword fluctuations. Entries with `position: "at_depth"` and `depth > 0` splice
+ * `depth` messages from the end (never ahead of `m[0]/m[1]` or inside a `toolCall->toolResult`
+ * pair); all other entries (`depth: 0` or `before_char`/`after_char` volatile) append at the
+ * turn tail immediately before `post_history_instructions`.
+ */
+export function appendVolatileContextTail(
+	messages: PiWireMessage[],
+	sources: readonly GameBuddyAuthoredVolatileSource[] | undefined,
+): boolean {
+	if (!sources || sources.length === 0) return false;
+	const buckets = new Map<number, GameBuddyAuthoredVolatileSource[]>();
+	for (const source of sources) {
+		const depth =
+			source.position === "at_depth" && typeof source.depth === "number"
+				? Math.max(0, Math.min(999, Math.trunc(source.depth)))
+				: 0;
+		const bucket = buckets.get(depth);
+		if (bucket) bucket.push(source);
+		else buckets.set(depth, [source]);
+	}
+	// Process non-zero depths ascending (smallest index delta -> largest index delta) relative to
+	// the original end so deeper insertions never shift shallower insertion offsets, then push depth 0 last.
+	const nonZeroDepths = [...buckets.keys()]
+		.filter((d) => d > 0)
+		.sort((a, b) => a - b);
+	const originalEnd = messages.length;
+	const floor = prefixProtectedFloor(messages);
+	for (const depth of nonZeroDepths) {
+		const block = renderGameBuddyVolatileContextBlock(buckets.get(depth)!);
+		if (!block) continue;
+		let insertAt = Math.max(floor, originalEnd - depth);
+		while (insertAt < messages.length && messages[insertAt]?.role === "toolResult") {
+			insertAt += 1;
+		}
+		messages.splice(insertAt, 0, {
+			role: "user",
+			content: [{ type: "text", text: block }],
+		} as PiWireMessage);
+	}
+	const depthZero = buckets.get(0);
+	if (depthZero && depthZero.length > 0) {
+		const block = renderGameBuddyVolatileContextBlock(depthZero);
+		if (block) {
+			messages.push({
+				role: "user",
+				content: [{ type: "text", text: block }],
+			} as PiWireMessage);
+		}
+	}
 	return true;
 }

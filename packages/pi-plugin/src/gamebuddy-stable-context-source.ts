@@ -27,6 +27,10 @@ export type GameBuddyAuthoredStableSource = Readonly<{
 	totalOrderKey: string;
 	provenance: string;
 }>;
+export type GameBuddyVolatileSourcePosition =
+	| "before_char"
+	| "after_char"
+	| "at_depth";
 export type GameBuddyAuthoredVolatileSource = Readonly<{
 	sourceId: string;
 	kind: "lorebook_entry";
@@ -39,6 +43,8 @@ export type GameBuddyAuthoredVolatileSource = Readonly<{
 	selectionKeys: readonly string[];
 	secondaryKeys?: readonly string[];
 	selectiveLogic?: 0 | 1 | 2 | 3;
+	position?: GameBuddyVolatileSourcePosition;
+	depth?: number;
 }>;
 export type GameBuddyAuthoredStableCatalog = Readonly<{
 	version: "gamebuddy-authored-context-catalog/v2";
@@ -164,6 +170,11 @@ const freeze = <T>(v: T): T => {
 	return v;
 };
 
+const volatilePositions = new Set<GameBuddyVolatileSourcePosition>([
+	"before_char",
+	"after_char",
+	"at_depth",
+]);
 export const MAX_AUTHORED_VOLATILE_SOURCES = 128;
 export const MAX_AUTHORED_VOLATILE_BUDGET_TOKENS = 32768;
 
@@ -315,6 +326,22 @@ export function validateGameBuddyAuthoredStableCatalog(
 				"invalid_catalog",
 				"volatile selectiveLogic must be 0, 1, 2, or 3",
 			);
+		if (
+			r.position !== undefined &&
+			(typeof r.position !== "string" ||
+				!volatilePositions.has(r.position as GameBuddyVolatileSourcePosition))
+		)
+			return fail(
+				"invalid_catalog",
+				"volatile position must be before_char, after_char, or at_depth",
+			);
+		if (
+			r.depth !== undefined &&
+			(!Number.isSafeInteger(r.depth) ||
+				(r.depth as number) < 0 ||
+				(r.depth as number) > 999)
+		)
+			return fail("invalid_catalog", "volatile depth must be 0..999");
 		return freeze({
 			sourceId: text(r.sourceId, "volatile.sourceId"),
 			kind: "lorebook_entry" as const,
@@ -331,6 +358,10 @@ export function validateGameBuddyAuthoredStableCatalog(
 			...(r.selectiveLogic === undefined
 				? {}
 				: { selectiveLogic: r.selectiveLogic as 0 | 1 | 2 | 3 }),
+			...(r.position === undefined
+				? {}
+				: { position: r.position as GameBuddyVolatileSourcePosition }),
+			...(r.depth === undefined ? {} : { depth: r.depth as number }),
 		});
 	});
 	const totalVolatileBudget = volatileSources.reduce(
