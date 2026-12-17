@@ -32,6 +32,7 @@ import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	clearAutoSearchForPiSession,
+	isGreetingSmallTalkStatement,
 	isReunionGreeting,
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
@@ -1793,7 +1794,43 @@ describe("scene-cue recall: the observation", () => {
 		}
 	});
 
-	it("does not re-inject a memory that is already in front of her", async () => {
+	it("recalls a cue held by one of two rows, while a cue shared by both stays generic", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-tiny`;
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "星辰浆果留着进量子发酵罐酿，别直接卖。",
+		});
+		insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "今天下午修好了三把锄头。",
+		});
+		const sid = `ses-scene-tiny-${String(Date.now())}`;
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sid, (observation) =>
+			observations.push(observation),
+		);
+		const messages = [userMessage(sceneFrame(["星辰浆果"]), 1)];
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages,
+				entryIds: ["entry-tiny-1"],
+				decisions: [],
+				options: { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const },
+			});
+			unregister();
+			expect(textOf(messages[0])).toContain("<memory-recall>");
+			expect(observations[0]?.memoryIds).toEqual([1]);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("re-surfaces an m[0]-visible habit at the scene in the tail", async () => {
 		const db = createTestDb();
 		const projectPath = `git:scene-cue-${String(Date.now())}-visible`;
 		seedScenePool(db, projectPath);
@@ -1801,7 +1838,7 @@ describe("scene-cue recall: the observation", () => {
 			...baseOptions,
 			projectPath,
 			memoryDomain: "ongoing-interaction" as const,
-			// The habit is already materialized into `m[0]` this turn, so the tail must not state it again.
+			// m[0] is the stable prefix; the scene tail is the decision anchor and still names the habit.
 			visibleMemoryIds: new Set([1]),
 		};
 		const observations: MemoryRecallObservation[] = [];
@@ -1820,8 +1857,9 @@ describe("scene-cue recall: the observation", () => {
 			});
 			unregister();
 
-			expect(textOf(messages[0])).not.toContain("<memory-recall>");
-			expect(observations[0]?.skipReason).toBe("already_visible");
+			expect(textOf(messages[0])).toContain("<memory-recall>");
+			expect(observations[0]?.skipReason).toBeUndefined();
+			expect(observations[0]?.memoryIds).toEqual([1]);
 		} finally {
 			closeQuietly(db);
 		}
@@ -2147,5 +2185,19 @@ describe("reunion-greeting recall", () => {
 		} finally {
 			closeQuietly(db);
 		}
+	});
+});
+
+
+describe("greeting small talk does not swallow the scene-cue lane", () => {
+	it("classifies a greeting followed by a weather statement as small talk, not an ongoing-interaction request", () => {
+		expect(isGreetingSmallTalkStatement("早呀，今天天气不错。")).toBe(true);
+		expect(
+			isGreetingSmallTalkStatement("早呀，今天天气不错。 [发话位置(tick 11942)] 在 FarmHouse (9,9) 面朝东 (10,9)（与你不同图）"),
+		).toBe(true);
+		expect(isGreetingSmallTalkStatement("早，今天风挺舒服的。")).toBe(true);
+		expect(isGreetingSmallTalkStatement("早啊，昨晚睡得还行吗？")).toBe(false);
+		expect(isGreetingSmallTalkStatement("早啊，把草莓收了吧")).toBe(false);
+		expect(isGreetingSmallTalkStatement("北边那个红色箱子只放种子")).toBe(false);
 	});
 });
