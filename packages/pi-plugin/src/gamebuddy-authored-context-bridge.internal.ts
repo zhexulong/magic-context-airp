@@ -84,6 +84,9 @@ function mintCapability(
 						Object.freeze({
 							...source,
 							selectionKeys: Object.freeze(source.selectionKeys),
+							...(source.secondaryKeys === undefined
+								? {}
+								: { secondaryKeys: Object.freeze(source.secondaryKeys) }),
 						}),
 					),
 				),
@@ -100,7 +103,14 @@ function mintCapability(
 				({ content: _, budgetTokens: __, provenance: ___, ...ref }) => ref,
 			);
 			const expectedVolatile = entry.materialization.volatileSources.map(
-				({ content: _, budgetTokens: __, selectionKeys: ___, ...ref }) => ref,
+				({
+					content: _,
+					budgetTokens: __,
+					selectionKeys: ___,
+					secondaryKeys: _sk,
+					selectiveLogic: _sl,
+					...ref
+				}) => ref,
 			);
 			if (
 				refs.length !== expected.length ||
@@ -141,15 +151,36 @@ function mintCapability(
 			const corpus = `${acceptedPlayerText}\n${boundedVisibleTail}`
 				.normalize("NFC")
 				.toLocaleLowerCase();
+			const keyMatches = (key: string) => {
+				const trimmed = key.normalize("NFC").trim().toLocaleLowerCase();
+				return trimmed.length > 0 && corpus.includes(trimmed);
+			};
 			const refs = entry.materialization.volatileSources
-				.filter((source) =>
-					source.selectionKeys.some((key) => {
-						const trimmed = key.normalize("NFC").trim().toLocaleLowerCase();
-						return trimmed.length > 0 && corpus.includes(trimmed);
-					}),
-				)
-				.map(({ content: _, budgetTokens: __, selectionKeys: ___, ...ref }) =>
-					Object.freeze(ref),
+				.filter((source) => {
+					if (!source.selectionKeys.some(keyMatches)) return false;
+					if (
+						source.secondaryKeys === undefined ||
+						source.secondaryKeys.length === 0
+					)
+						return true;
+					const secondaryMatches = source.secondaryKeys.map(keyMatches);
+					const anySecondary = secondaryMatches.some(Boolean);
+					const allSecondary = secondaryMatches.every(Boolean);
+					const logic = source.selectiveLogic ?? 0;
+					if (logic === 0) return anySecondary;
+					if (logic === 1) return !allSecondary;
+					if (logic === 2) return !anySecondary;
+					return allSecondary;
+				})
+				.map(
+					({
+						content: _,
+						budgetTokens: __,
+						selectionKeys: ___,
+						secondaryKeys: _sk,
+						selectiveLogic: _sl,
+						...ref
+					}) => Object.freeze(ref),
 				);
 			const result = Object.freeze({
 				refs: Object.freeze(refs),

@@ -257,6 +257,32 @@ describe("GameBuddy authored stable catalog", () => {
 			"volatile candidates exceed total budgetTokens limit",
 		);
 	});
+
+	it("preserves optional secondaryKeys and selectiveLogic through validation and hashing", () => {
+		const volatileSource = {
+			sourceId: "entry-layered-1",
+			kind: "lorebook_entry" as const,
+			revision: "1",
+			content: "Deep layered memory",
+			canonicalHash: hash("Deep layered memory"),
+			budgetTokens: 20,
+			totalOrderKey: "0010",
+			provenance: "test",
+			selectionKeys: ["rain"],
+			secondaryKeys: ["night", "tea"],
+			selectiveLogic: 0 as const,
+		};
+		const body = {
+			version: GAMEBUDDY_AUTHORED_CONTEXT_CATALOG_VERSION,
+			scope,
+			stableSources: catalog().stableSources,
+			volatileSources: [volatileSource],
+		};
+		const c = { ...body, canonicalHash: hash(canonical(body)) };
+		const validated = validateGameBuddyAuthoredStableCatalog(c, scope);
+		expect(validated.volatileSources[0]?.secondaryKeys).toEqual(["night", "tea"]);
+		expect(validated.volatileSources[0]?.selectiveLogic).toBe(0);
+	});
 });
 
 describe("GameBuddy card closing direction (post_history_instructions)", () => {

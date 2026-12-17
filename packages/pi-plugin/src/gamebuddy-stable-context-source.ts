@@ -37,6 +37,8 @@ export type GameBuddyAuthoredVolatileSource = Readonly<{
 	totalOrderKey: string;
 	provenance: string;
 	selectionKeys: readonly string[];
+	secondaryKeys?: readonly string[];
+	selectiveLogic?: 0 | 1 | 2 | 3;
 }>;
 export type GameBuddyAuthoredStableCatalog = Readonly<{
 	version: "gamebuddy-authored-context-catalog/v2";
@@ -287,6 +289,32 @@ export function validateGameBuddyAuthoredStableCatalog(
 				"invalid_catalog",
 				"volatile selection keys must be non-empty strings",
 			);
+		if (
+			r.secondaryKeys !== undefined &&
+			(!Array.isArray(r.secondaryKeys) ||
+				r.secondaryKeys.length === 0 ||
+				r.secondaryKeys.some(
+					(key) => typeof key !== "string" || key.trim().length === 0,
+				))
+		)
+			return fail(
+				"invalid_catalog",
+				"volatile secondary keys must be non-empty strings",
+			);
+		if (
+			r.selectiveLogic !== undefined &&
+			!(
+				typeof r.selectiveLogic === "number" &&
+				(r.selectiveLogic === 0 ||
+					r.selectiveLogic === 1 ||
+					r.selectiveLogic === 2 ||
+					r.selectiveLogic === 3)
+			)
+		)
+			return fail(
+				"invalid_catalog",
+				"volatile selectiveLogic must be 0, 1, 2, or 3",
+			);
 		return freeze({
 			sourceId: text(r.sourceId, "volatile.sourceId"),
 			kind: "lorebook_entry" as const,
@@ -297,6 +325,12 @@ export function validateGameBuddyAuthoredStableCatalog(
 			totalOrderKey: text(r.totalOrderKey, "volatile.totalOrderKey"),
 			provenance: text(r.provenance, "volatile.provenance"),
 			selectionKeys: r.selectionKeys as string[],
+			...(r.secondaryKeys === undefined
+				? {}
+				: { secondaryKeys: r.secondaryKeys as string[] }),
+			...(r.selectiveLogic === undefined
+				? {}
+				: { selectiveLogic: r.selectiveLogic as 0 | 1 | 2 | 3 }),
 		});
 	});
 	const totalVolatileBudget = volatileSources.reduce(
