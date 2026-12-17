@@ -226,7 +226,10 @@ export function peekNoteNudgeText(
     // THIS session are only CONSTRAINTS - the third row of the domain's state
     // machine, and the reason a resumed session stops bringing a topic up while
     // still not doing the forbidden thing.
-    const ongoingNotes = projectIdentity ? getOngoingNotes(db, projectIdentity) : [];
+    const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+    const ongoingNotes = projectIdentity
+        ? getOngoingNotes(db, projectIdentity, { saveId: activeSaveId })
+        : [];
     const unvoicedOngoing = ongoingNotes.filter((note) => note.voicedSessionId !== sessionId);
     const voicedOngoing = ongoingNotes.filter((note) => note.voicedSessionId === sessionId);
     const standingConstraints = renderStandingConstraints(voicedOngoing);

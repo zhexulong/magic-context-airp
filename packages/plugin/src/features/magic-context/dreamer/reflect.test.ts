@@ -552,8 +552,18 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
 </notes>`;
         expect(parseReflectNoteActions(raw, "coding-project")).toEqual([]);
         expect(parseReflectNoteActions(raw, "ongoing-interaction")).toEqual([
-            { action: "open", content: "昨晚答应一起去挑茶具还没去成，还挂在心上" },
+            { action: "open", content: "昨晚答应一起去挑茶具还没去成，还挂在心上", ongoingKind: "personal_thought" },
             { action: "close", match: "修理栅栏" },
+        ]);
+        const twoKindRaw = `<notes>
+  <note action="open" kind="aftermath">昨晚雨里忙到太晚，今天早上话还有点懒得搭</note>
+  <note action="open" kind="aftermath">第二条余波应被丢弃</note>
+  <note action="open" kind="personal_thought">想趁晴天去河边捡两块顺眼的扁石头</note>
+  <note action="open" kind="personal_thought">第二条个人念头应被丢弃</note>
+</notes>`;
+        expect(parseReflectNoteActions(twoKindRaw, "ongoing-interaction")).toEqual([
+            { action: "open", content: "昨晚雨里忙到太晚，今天早上话还有点懒得搭", ongoingKind: "aftermath" },
+            { action: "open", content: "想趁晴天去河边捡两块顺眼的扁石头", ongoingKind: "personal_thought" },
         ]);
     });
 

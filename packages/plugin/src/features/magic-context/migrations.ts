@@ -3385,6 +3385,15 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             ensureColumn(db, "notes", "voiced_session_id", "TEXT");
         },
     },
+    {
+        version: 10_006,
+        description: "bounded ongoing note kind, save isolation, and world-day rollback fence",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "ongoing_kind", "TEXT");
+            ensureColumn(db, "notes", "save_id", "TEXT");
+            ensureColumn(db, "notes", "written_at_total_days", "INTEGER");
+        },
+    },
 ];
 
 /** Everything that applies to this build: upstream's lane, then the fork's. */

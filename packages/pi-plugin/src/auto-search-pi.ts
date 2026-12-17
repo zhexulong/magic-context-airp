@@ -631,7 +631,7 @@ export function isReunionGreeting(text: string): boolean {
 	);
 }
 
-const REUNION_ARRIVAL_FACT = /(?:^|\n)-\s*她到了(?:[·\s]|$)/u;
+const REUNION_ARRIVAL_FACT = /(?:^|\n)-\s*(?:她到了|久别重逢|离开多日)(?:[·\s]|$)/u;
 
 function isArrivalOpener(intentText: string, rawText?: string): boolean {
 	if (intentText.trim().length > 0 || typeof rawText !== "string") return false;
@@ -692,7 +692,8 @@ function composeReunionGreetingRecall(
 	);
 	if (reunionPick.allVisible) return { kind: "skipped", reason: "already_visible" };
 	if (reunionPick.anchor === null) {
-		const unvoiced = getOngoingNotes(args.db, args.projectPath).filter(
+		const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+		const unvoiced = getOngoingNotes(args.db, args.projectPath, { saveId: activeSaveId }).filter(
 			(note) => note.voicedSessionId !== args.sessionId,
 		);
 		const pickedNote = unvoiced.length > 0 ? unvoiced[unvoiced.length - 1] : undefined;

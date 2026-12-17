@@ -12,6 +12,13 @@ export {
 } from "../gamebuddy-experience-episode";
 
 export {
+	listGameBuddyOngoingNotes,
+	pruneGameBuddyOngoingNotes,
+	recordGameBuddyOngoingNote,
+	type GameBuddyOngoingNoteView,
+} from "../gamebuddy-ongoing-notes";
+
+export {
 	assertMemoryProfileMatch,
 	createGameBuddyPlayerMemoryReadProjection,
 	type GameBuddyPlayerChapterView,

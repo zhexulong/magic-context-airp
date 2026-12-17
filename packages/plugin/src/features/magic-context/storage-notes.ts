@@ -9,6 +9,7 @@ import { managedAuthorityNoteRow } from "./migrations";
  * pool only when it is dismissed.
  */
 export type NoteType = "session" | "smart" | "ongoing";
+export type OngoingNoteKind = "aftermath" | "personal_thought";
 export type NoteStatus = "active" | "pending" | "ready" | "dismissed";
 export type NoteCheckStatus = "uncompiled" | "compiled" | "failing" | "fallback" | "parked";
 export type ConditionCompileStatus = "compiled" | "plain" | "refused";
@@ -57,6 +58,15 @@ export interface Note {
      * surfaces it again with no clock involved.
      */
     voicedSessionId: string | null;
+    ongoingKind: OngoingNoteKind | null;
+    saveId: string | null;
+    writtenAtTotalDays: number | null;
+}
+
+export interface GetOngoingNotesOptions {
+    status?: NoteStatus | NoteStatus[];
+    saveId?: string | null;
+    currentTotalDays?: number | null;
 }
 
 export interface GetNotesOptions {
@@ -126,6 +136,9 @@ interface NoteRow {
     check_last_liveness_at?: number | null;
     policy_version?: number | null;
     voiced_session_id?: string | null;
+    ongoing_kind?: string | null;
+    save_id?: string | null;
+    written_at_total_days?: number | null;
 }
 
 interface SessionNoteInput {
@@ -139,6 +152,9 @@ interface OngoingNoteInput {
     projectPath: string;
     content: string;
     anchorOrdinal?: number | null;
+    ongoingKind?: OngoingNoteKind | null;
+    saveId?: string | null;
+    writtenAtTotalDays?: number | null;
 }
 
 interface SmartNoteInput {
@@ -154,6 +170,7 @@ interface SmartNoteInput {
 }
 
 const NOTE_TYPES = new Set<NoteType>(["session", "smart", "ongoing"]);
+const ONGOING_NOTE_KINDS = new Set<OngoingNoteKind>(["aftermath", "personal_thought"]);
 const NOTE_STATUSES = new Set<NoteStatus>(["active", "pending", "ready", "dismissed"]);
 const NOTE_CHECK_STATUSES = new Set<NoteCheckStatus>([
     "uncompiled",
@@ -240,6 +257,13 @@ function toNote(row: NoteRow): Note {
         checkLastLivenessAt: toNullableNumber(row.check_last_liveness_at),
         policyVersion: toNullableNumber(row.policy_version),
         voicedSessionId: toNullableString(row.voiced_session_id),
+        ongoingKind:
+            typeof row.ongoing_kind === "string" &&
+            ONGOING_NOTE_KINDS.has(row.ongoing_kind as OngoingNoteKind)
+                ? (row.ongoing_kind as OngoingNoteKind)
+                : null,
+        saveId: toNullableString(row.save_id),
+        writtenAtTotalDays: toNullableNumber(row.written_at_total_days),
     };
 }
 
@@ -397,18 +421,42 @@ export function addNote(
                       (options as SessionNoteInput).anchorOrdinal ?? null,
                   )
             : type === "ongoing"
-              ? db
-                    .prepare(
-                        "INSERT INTO notes (type, status, content, project_path, created_at, updated_at, harness, anchor_ordinal) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?) RETURNING *",
-                    )
-                    .get(
-                        options.content,
-                        (options as OngoingNoteInput).projectPath,
-                        now,
-                        now,
-                        getHarness(),
-                        (options as OngoingNoteInput).anchorOrdinal ?? null,
-                    )
+              ? (() => {
+                    const ongoing = options as OngoingNoteInput;
+                    const kind = ongoing.ongoingKind ?? null;
+                    const saveId = ongoing.saveId ?? null;
+                    const writtenAtTotalDays = ongoing.writtenAtTotalDays ?? null;
+                    if (kind !== null) {
+                        const existingSameKind = getOngoingNotes(db, ongoing.projectPath, {
+                            status: "active",
+                            ...(saveId === null ? {} : { saveId }),
+                        }).filter(
+                            (n) =>
+                                n.ongoingKind === kind &&
+                                (n.saveId ?? null) === saveId,
+                        );
+                        for (const prior of existingSameKind) {
+                            db.prepare(
+                                "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
+                            ).run(now, prior.id);
+                        }
+                    }
+                    return db
+                        .prepare(
+                            "INSERT INTO notes (type, status, content, project_path, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                        )
+                        .get(
+                            options.content,
+                            ongoing.projectPath,
+                            now,
+                            now,
+                            getHarness(),
+                            ongoing.anchorOrdinal ?? null,
+                            kind,
+                            saveId,
+                            writtenAtTotalDays,
+                        );
+                })()
               : db
                     .prepare(
                         "INSERT INTO notes (type, status, content, session_id, project_path, surface_condition, compiled_provider, compiled_config, compiled_at, compile_status, created_at, updated_at, harness, anchor_ordinal) VALUES ('smart', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
@@ -444,8 +492,65 @@ export function getSessionNotes(db: Database, sessionId: string): Note[] {
  * comes from `project_path`; a note in it is never addressed by `session_id`,
  * which is why a later session - a different `piSessionId` - still sees it.
  */
-export function getOngoingNotes(db: Database, projectPath: string, status?: NoteStatus): Note[] {
-    return getNotes(db, { projectPath, type: "ongoing", status: status ?? "active" });
+export function getOngoingNotes(
+    db: Database,
+    projectPath: string,
+    statusOrOptions?: NoteStatus | GetOngoingNotesOptions,
+): Note[] {
+    const opts: GetOngoingNotesOptions =
+        typeof statusOrOptions === "string"
+            ? { status: statusOrOptions }
+            : (statusOrOptions ?? {});
+    const rows = getNotes(db, { projectPath, type: "ongoing", status: opts.status ?? "active" });
+    return rows.filter((note) => {
+        if (opts.saveId === null && note.saveId !== null) return false;
+        if (typeof opts.saveId === "string" && note.saveId !== null && note.saveId !== opts.saveId) {
+            return false;
+        }
+        if (
+            typeof opts.currentTotalDays === "number" &&
+            typeof note.writtenAtTotalDays === "number" &&
+            note.writtenAtTotalDays > opts.currentTotalDays
+        ) {
+            return false;
+        }
+        return true;
+    });
+}
+
+/**
+ * Bounded drain for game-scoped ongoing notes:
+ * - aftermath expires after 1 game day (or on a later day once voiced in a session)
+ * - personal_thought expires after 3 game days
+ */
+export function pruneOngoingNotes(
+    db: Database,
+    projectPath: string,
+    options: Readonly<{ saveId?: string | null; currentTotalDays: number }>,
+): number {
+    const now = Date.now();
+    const active = getOngoingNotes(db, projectPath, { status: "active" });
+    let dismissed = 0;
+    const stmt = db.prepare(
+        "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
+    );
+    for (const note of active) {
+        if (typeof options.saveId === "string" && note.saveId !== null && note.saveId !== options.saveId) {
+            continue;
+        }
+        if (options.saveId === null && note.saveId !== null) continue;
+        if (typeof note.writtenAtTotalDays !== "number") continue;
+        if (note.writtenAtTotalDays > options.currentTotalDays) continue;
+        const ageDays = options.currentTotalDays - note.writtenAtTotalDays;
+        const expiredAftermath =
+            note.ongoingKind === "aftermath" &&
+            (ageDays > 1 || (ageDays >= 1 && note.voicedSessionId !== null));
+        const expiredThought = note.ongoingKind === "personal_thought" && ageDays > 3;
+        if (expiredAftermath || expiredThought) {
+            dismissed += stmt.run(now, note.id).changes;
+        }
+    }
+    return dismissed;
 }
 
 /**

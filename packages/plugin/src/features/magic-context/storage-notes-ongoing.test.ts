@@ -24,6 +24,7 @@ import {
     getNotes,
     getOngoingNotes,
     getSessionNotes,
+    pruneOngoingNotes,
     voiceNote,
 } from "./storage-notes";
 
@@ -169,5 +170,61 @@ describe("migration v10005", () => {
         // Replaying the same migration is a no-op rather than "duplicate column name".
         db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_005);
         expect(() => runMigrations(db)).not.toThrow();
+    });
+});
+
+describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pruning", () => {
+    it("isolates save-scoped ongoing notes from other saves and pure Chat, and prunes aftermath/personal_thought TTLs", () => {
+        const db = openDb();
+        const afterD2 = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚一起喝姜茶避雨",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        const thoughtD2 = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "想抽空去南森河边看看莉亚木雕",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "另一存档的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_b",
+            writtenAtTotalDays: 2,
+        });
+
+        // Pure Chat (saveId: null) sees neither save_a nor save_b game notes.
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: null })).toEqual([]);
+
+        // Reading at day 3 sees day 2 save_a aftermath + personal_thought only.
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 }).map((n) => n.id),
+        ).toEqual([afterD2.id, thoughtD2.id]);
+
+        // Day 4 prunes aftermath (> day 2 + 1) while keeping personal_thought (<= day 2 + 3).
+        pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 });
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 }).map((n) => n.id),
+        ).toEqual([thoughtD2.id]);
+
+        // Day 6 prunes expired personal_thought (> day 2 + 3).
+        pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 6 });
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 6 })).toEqual([]);
+
+        // Writing a day-8 note and loading back at day 3 must hide the future-timeline note.
+        addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "未来第8天的新念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 8,
+        });
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toEqual([]);
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).length).toBe(1);
     });
 });

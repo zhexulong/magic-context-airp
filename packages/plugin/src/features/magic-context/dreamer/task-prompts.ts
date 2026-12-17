@@ -375,7 +375,7 @@ export function buildReflectPrompt(args: {
             : "";
     const noteOutputGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? `\nIf this conversation leaves at most ONE unresolved emotional thread or unfulfilled agreement for next time, or resolves one listed above, you may also include:\n<notes>\n  <note action="open">one brief unresolved thread in your own voice (omit if none)</note>\n  <note action="close" match="short substring from the resolved hook above"/>\n</notes>`
+            ? `\nIf this conversation leaves an overnight emotional echo (kind="aftermath", 1-day TTL, never a task) and/or at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or resolves one listed above, you may include:\n<notes>\n  <note action="open" kind="aftermath">optional overnight echo (max 1)</note>\n  <note action="open" kind="personal_thought">optional personal thought in your own voice (max 1)</note>\n  <note action="close" match="short substring from the resolved hook above"/>\n</notes>`
             : "";
     return `## Task: Reflection
 

@@ -24,7 +24,12 @@ import {
     validateRetrospectiveLearningText,
 } from "./retrospective-learnings";
 import { getTaskScheduleState } from "./storage-task-schedule";
-import { addNote, dismissNote, getOngoingNotes } from "../storage-notes";
+import {
+    addNote,
+    dismissNote,
+    getOngoingNotes,
+    type OngoingNoteKind,
+} from "../storage-notes";
 import {
     buildReflectPrompt,
     REFLECT_SYSTEM_PROMPT,
@@ -196,12 +201,13 @@ export function parseReflectLearnings(
 }
 
 export type ReflectNoteAction =
-    | Readonly<{ action: "open"; content: string }>
+    | Readonly<{ action: "open"; content: string; ongoingKind: OngoingNoteKind }>
     | Readonly<{ action: "close"; match: string }>;
 
 /**
  * Parse optional `<notes>` instructions for cross-session unresolved emotional/relational threads.
  * Restricted to `ongoing-interaction`; other domains never create or dismiss companion notes here.
+ * Bounded to at most one `aftermath` open and one `personal_thought` open per reflect pass.
  */
 export function parseReflectNoteActions(
     text: string,
@@ -211,20 +217,23 @@ export function parseReflectNoteActions(
     const blockMatch = /<notes\b[^>]*>([\s\S]*?)<\/notes>/i.exec(text);
     if (!blockMatch) return [];
     const actions: ReflectNoteAction[] = [];
-    let opened = 0;
+    const openedKinds = new Set<OngoingNoteKind>();
     const tagRe = /<note\b([^>]*?)(?:\/>|>([\s\S]*?)<\/note>)/gi;
     for (const match of blockMatch[1].matchAll(tagRe)) {
         const attrs = match[1] ?? "";
         const body = (match[2] ?? "").replace(/\s+/gu, " ").trim();
         const actionAttr = /\baction\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
+        const kindAttr = /\bkind\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
+        const ongoingKind: OngoingNoteKind =
+            kindAttr === "aftermath" ? "aftermath" : "personal_thought";
         if (
             actionAttr === "open" &&
-            opened === 0 &&
+            !openedKinds.has(ongoingKind) &&
             body.length > 0 &&
             !refusesCrossStoryWorldviewTakeover(body)
         ) {
-            actions.push({ action: "open", content: body });
-            opened += 1;
+            actions.push({ action: "open", content: body, ongoingKind });
+            openedKinds.add(ongoingKind);
         } else if (actionAttr === "close") {
             const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? body;
             if (matchAttr.length > 0) actions.push({ action: "close", match: matchAttr });
@@ -245,13 +254,18 @@ function parseReflectResponse(text: string, memoryDomain: MemoryDomain): Reflect
     };
 }
 
-function applyReflectNoteActions(
+export function applyReflectNoteActions(
     db: Database,
     projectIdentity: string,
     actions: readonly ReflectNoteAction[],
+    context?: Readonly<{ saveId?: string | null; totalDays?: number | null }>,
 ): void {
     if (actions.length === 0) return;
-    const active = getOngoingNotes(db, projectIdentity);
+    const saveId = context?.saveId ?? null;
+    const totalDays = context?.totalDays ?? null;
+    const active = getOngoingNotes(db, projectIdentity, {
+        ...(saveId === null ? { saveId: null } : { saveId }),
+    });
     for (const item of actions) {
         if (item.action === "close") {
             const hit = active.find(
@@ -259,9 +273,17 @@ function applyReflectNoteActions(
             );
             if (hit) dismissNote(db, hit.id, { projectPath: projectIdentity });
         } else if (item.action === "open") {
-            const duplicate = active.some((note) => note.content === item.content);
+            const duplicate = active.some(
+                (note) => note.content === item.content && note.ongoingKind === item.ongoingKind,
+            );
             if (!duplicate) {
-                addNote(db, "ongoing", { projectPath: projectIdentity, content: item.content });
+                addNote(db, "ongoing", {
+                    projectPath: projectIdentity,
+                    content: item.content,
+                    ongoingKind: item.ongoingKind,
+                    saveId,
+                    writtenAtTotalDays: totalDays,
+                });
             }
         }
     }
