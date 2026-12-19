@@ -264,11 +264,18 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 	rawText: string;
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
-	const unvoiced = getOngoingNotes(
-		args.db,
-		args.projectPath,
-		activeSaveId === null ? {} : { saveId: activeSaveId },
-	).filter((note) => note.voicedSessionId !== args.sessionId);
+	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
+		(note) => note.voicedSessionId !== args.sessionId,
+	);
+	let unvoiced: Note[];
+	if (activeSaveId !== null) {
+		unvoiced = active.filter((note) => note.saveId === null || note.saveId === activeSaveId);
+	} else {
+		const saves = new Set(active.map((note) => note.saveId).filter((save): save is string => save !== null));
+		if (saves.size > 1) return [];
+		const onlySave = [...saves][0] ?? null;
+		unvoiced = active.filter((note) => note.saveId === onlySave);
+	}
 	if (unvoiced.length === 0) return [];
 	const terms = sensoryRecallTermsFromDeliveredText(args.rawText);
 	if (terms.length === 0) return [];
