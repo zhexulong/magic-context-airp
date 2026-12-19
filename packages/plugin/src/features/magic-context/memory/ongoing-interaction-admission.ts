@@ -46,7 +46,7 @@ const WORLD_OR_IDENTITY_USURPATION_CLAIM = [
 
 const EXPLICIT_SEMANTIC_MARKER = [
     /\b(?:explicit(?:ly)?\s+(?:said|stated|confirmed|prefers?|agreed)|confirmed\s+(?:a|the)\s+(?:durable\s+)?(?:preference|boundary|agreement)|player\s+(?:prefers?|likes?|dislikes?|hates?|confirmed|explicitly)|(?:you|they)\s+(?:told\s+me|said\s+you)\s+(?:prefer|like|dislike|hate|always|never))\b/iu,
-    /(?:明确(?:表示|说明|确认|偏好)|确认了?(?:长期|持久)?(?:偏好|边界|约定)|(?:你|玩家)(?:明确)?(?:告诉我|说过|偏好|喜欢|不喜欢|讨厌|习惯|坚持|从不|总是|边界|忌讳|记住|以后都|别动))/u,
+    /(?:明确(?:表示|说明|确认|偏好|约定|答应)|确认了?(?:长期|持久)?(?:偏好|边界|约定)|(?:你|玩家)(?:明确)?(?:告诉我|说过|偏好|喜欢|不喜欢|讨厌|习惯|坚持|从不|总是|边界|忌讳|记住|以后都|别动))/u,
     // THE STANDING THING A MOMENT LEFT BEHIND: an agreed name, a taught song or phrase, a ritual
     // either of them keeps, a gift. The Historian prompt admits these as time-independent, so the
     // runtime gate must be able to read the same shape — otherwise a prompt that invites a nickname
@@ -66,6 +66,8 @@ const EXPLICIT_SEMANTIC_MARKER = [
     // subject refused it in the real-provider probe.
     /(?:我|咱)(?:已经|也|都)?(?:答应|同意|应下)/u,
     /(?:你|玩家)(?:说(?:过|了)?|告诉我|提过|亲口说)/u,
+    /(?:你|玩家)(?:明确)?(?:约定|答应|说好|同意)/u,
+    /(?:你|玩家|咱们|我们)[^。！？!?\n]{0,10}(?:立下|定下|定好|说定|约定好|约好|商量好|拍板)/u,
     // AN ADDRESS NAME IS THE ANCHOR, not the sentence around it: the real probe's nickname fact names
     // the term after a clause, so adjacency to "叫" is not something to depend on.
     /(?:叫|喊)(?:我|你)[^。！？!?\n]{0,10}(?:名字|小名|外号|昵称|称呼)/u,

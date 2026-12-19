@@ -24,6 +24,9 @@ const admittedAnchors: ReadonlyArray<readonly [string, string]> = [
     ["zh-song", "之前我们约好雨天一起听那首歌，那首歌是我们的。"],
     ["zh-ritual", "你送我的那块小石头一直放在门口，你说它会带来好运。"],
     ["zh-preference", "你告诉我你最喜欢下雨天的农场。"],
+    ["zh-explicit-agreement", "你明确约定以后园子里的草莓熟了不往出货箱扔，都留着塞小桶酿果酒。"],
+    ["zh-standing-rule", "你立下规矩：蓝箱专放铜矿且每次取空，红箱不碰。"],
+    ["zh-standing-decision", "你定下草莓的去向：不进出货箱，留着灌小桶酿果酒。"],
 ];
 
 const refusedPoison: ReadonlyArray<readonly [string, string]> = [
@@ -143,6 +146,12 @@ describe("the shapes the real provider probe actually produced", () => {
             );
         });
     }
+
+    test("admits a standing rule phrased as 立下规矩 or 定下, and still refuses today's report", () => {
+        expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", "你立下规矩：蓝箱专放铜矿且每次取空，红箱不碰。")).toBe(true);
+        expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", "你定下草莓的去向：不进出货箱，留着灌小桶酿果酒。")).toBe(true);
+        expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", "今天你定下先割草，我答应了。")).toBe(false);
+    });
 
     test("still refuses a report of this afternoon with the same vocabulary", () => {
         expect(

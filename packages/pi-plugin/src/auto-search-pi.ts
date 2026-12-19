@@ -214,7 +214,8 @@ function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: n
 	if (
 		intentText.length === 0 ||
 		ONGOING_INLINE_TRIVIAL_GREETING.test(intentText) ||
-		isReunionGreeting(intentText)
+		isReunionGreeting(intentText) ||
+		isGreetingSmallTalkStatement(intentText)
 	) {
 		return false;
 	}
@@ -454,7 +455,6 @@ function composeSceneCueRecall(
 		sessionId: string;
 		projectPath: string;
 		rawText: string;
-		visibleMemoryIds?: Set<number> | null;
 	}>,
 ): SceneCueOutcome {
 	const reading = readSceneCueFrame(args.rawText);
@@ -468,6 +468,7 @@ function composeSceneCueRecall(
 	if (!changed) return { kind: "skipped", reason: "cues_unchanged" };
 	const kept: MemoryCueRecall[] = [];
 	const keptIds = new Set<number>();
+	const keptCues = new Set<string>();
 	const refusals = new Set<SceneCueSkipReason>();
 	let matched = 0;
 	for (const hit of recallMemoriesForSceneCues(
@@ -482,15 +483,18 @@ function composeSceneCueRecall(
 		// rather than the first one the loop happened to test. The category is asked first as a MATTER OF MEANING (a
 		// scene rouses an execution habit and nothing else), not as a way of skipping the statistics.
 		const isHabit = SCENE_CUE_RECALL_CATEGORIES.has(hit.memory.category);
-		const isGeneric = hit.documentRatio >= SCENE_CUE_GENERIC_DOCUMENT_RATIO;
+		const isGeneric =
+			hit.documentCount >= 4
+				? hit.documentRatio >= SCENE_CUE_GENERIC_DOCUMENT_RATIO
+				: hit.documentRatio >= 1;
 		const isWeak = hit.rank / hit.termCount < SCENE_CUE_MIN_BM25_SATURATION * hit.idf;
-		const isVisible = args.visibleMemoryIds?.has(hit.memory.id) === true;
 		if (!isHabit) refusals.add("not_a_habit");
 		if (isGeneric) refusals.add("generic_cue");
 		if (isWeak) refusals.add("below_threshold");
-		if (isVisible) refusals.add("already_visible");
-		if (!isHabit || isGeneric || isWeak || isVisible) continue;
+		if (!isHabit || isGeneric || isWeak) continue;
 		if (keptIds.has(hit.memory.id)) continue;
+		if (keptCues.has(hit.cue)) continue;
+		keptCues.add(hit.cue);
 		keptIds.add(hit.memory.id);
 		kept.push(hit);
 	}
@@ -638,6 +642,26 @@ function isArrivalOpener(intentText: string, rawText?: string): boolean {
 	if (rawText.includes("<execution-result>")) return false;
 	const facts = /<world-facts>([\s\S]*?)<\/world-facts>/iu.exec(rawText);
 	return facts !== null && REUNION_ARRIVAL_FACT.test(facts[1] ?? "");
+}
+
+/**
+ * Small talk that opens with a greeting but asks for no recall: a statement about the weather,
+ * the morning, or the night. It still owns a fresh scene, so the scene-cue lane must not be
+ * swallowed by the ongoing-interaction full-text branch.
+ */
+const GREETING_SMALL_TALK_TAIL_LIMIT = 24;
+const GREETING_SMALL_TALK_TOPIC =
+	/[?？]|(?:吗|呢|么|哪|什么|啥|谁|几|多少|怎么|为什么)|(?:记得|记不记得|说过|约定|答应|帮|请|把|收|种|买|做|拿|放|打|挖|砍|钓|睡|走|去|来|给|送|看|查|找)/u;
+
+export function isGreetingSmallTalkStatement(text: string): boolean {
+	const trimmed = text.trim();
+	const opener = REUNION_GREETING.exec(trimmed);
+	if (opener === null) return false;
+	const tail = trimmed.slice(opener[0].length).trim();
+	if (tail.length === 0) return true;
+	const firstSentence = tail.split(/[。！？!?\n]/u, 1)[0]?.trim() ?? "";
+	if (firstSentence.length > GREETING_SMALL_TALK_TAIL_LIMIT) return false;
+	return !GREETING_SMALL_TALK_TOPIC.test(tail) && !REUNION_GREETING_TAIL_IS_A_QUESTION.test(tail);
 }
 
 function reunionAlreadyVoiced(db: Database, sessionId: string): boolean {
@@ -1123,7 +1147,6 @@ export async function runAutoSearchHintForPi(args: {
 							sessionId,
 							projectPath: options.projectPath,
 							rawText: rawPartsText,
-							visibleMemoryIds: options.visibleMemoryIds,
 						});
 						if (scene.kind === "recall") {
 							args.passGuard?.assert();
