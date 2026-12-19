@@ -2277,7 +2277,7 @@ describe("reunion-greeting recall", () => {
 		}
 	});
 
-	it("surfaces one unvoiced ongoing personal_thought when the delivered world weather matches it, and marks it voiced", async () => {
+	it("surfaces one unvoiced ongoing personal_thought on matching weather, re-surfaces it until spoken, then marks it voiced", async () => {
 		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
 		const db = createTestDb();
 		const projectPath = `git:sensory-${String(Date.now())}-ongoing-note`;
@@ -2303,9 +2303,37 @@ describe("reunion-greeting recall", () => {
 			expect(deliveredText).toContain("ONGOING_NOTE");
 			expect(deliveredText).toContain(content);
 			expect(deliveredText).toContain("顺口轻声带半句");
-			const [after] = getOngoingNotes(db, projectPath);
-			expect(after?.id).toBe(written.id);
-			expect(after?.voicedSessionId).toBe(sid);
+			const [afterInjection] = getOngoingNotes(db, projectPath);
+			expect(afterInjection?.id).toBe(written.id);
+			expect(afterInjection?.voicedSessionId).toBeNull();
+			const unspokenFollow = [
+				assistantMessage("这台熔炉放得正好。", 2),
+				userMessage(
+					"今天先歇一会儿吧 <world-state>\n世界（revision 2，刚刚更新） 12:00；天气：雨天\n</world-state>",
+					3,
+				),
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: unspokenFollow,
+				options: optionsFor(projectPath),
+			});
+			expect(textOf(unspokenFollow[1])).toContain("ONGOING_NOTE");
+			const [afterUnspoken] = getOngoingNotes(db, projectPath);
+			expect(afterUnspoken?.voicedSessionId).toBeNull();
+			const follow = [
+				assistantMessage("来，先喝口热姜茶暖暖手吧。", 4),
+				userMessage("今天先歇一会儿吧", 5),
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: follow,
+				options: optionsFor(projectPath),
+			});
+			const [afterSpeech] = getOngoingNotes(db, projectPath);
+			expect(afterSpeech?.voicedSessionId).toBe(sid);
 		} finally {
 			if (previousSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
 			else process.env.GAMEBUDDY_SAVE_ID = previousSaveId;

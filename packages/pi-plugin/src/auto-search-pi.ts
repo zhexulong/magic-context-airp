@@ -257,16 +257,64 @@ function sensoryRecallTermsFromDeliveredText(rawPartsText: string): readonly str
 	return [...terms];
 }
 
+const NOTE_MENTION_STOP_BIGRAMS = new Set([
+	"我也",
+	"也想",
+	"下回",
+	"上一",
+	"一杯",
+	"陪你",
+	"一会",
+	"会儿",
+	"那张",
+	"坐到",
+]);
+
+function noteMentionTokens(content: string): readonly string[] {
+	const tokens = new Set<string>();
+	for (const segment of content.split(/[^\p{Script=Han}]+/u)) {
+		for (let index = 0; index + 1 < segment.length; index += 1) {
+			const bigram = segment.slice(index, index + 2);
+			if (!NOTE_MENTION_STOP_BIGRAMS.has(bigram)) tokens.add(bigram);
+		}
+	}
+	return [...tokens];
+}
+
+function assistantOutputText(messages: readonly AgentMessage[]): string {
+	const parts: string[] = [];
+	for (const message of messages) {
+		const candidate = message as { role?: unknown; content?: unknown };
+		if (candidate?.role !== "assistant" || !Array.isArray(candidate.content)) continue;
+		for (const part of candidate.content as Array<{ type?: unknown; text?: unknown; arguments?: unknown }>) {
+			if (part?.type === "text" && typeof part.text === "string") parts.push(part.text);
+			else if (part?.type === "toolCall" && part.arguments !== undefined) {
+				parts.push(typeof part.arguments === "string" ? part.arguments : JSON.stringify(part.arguments));
+			}
+		}
+	}
+	return parts.join("\n");
+}
+
 function recallUnvoicedOngoingNotesForSensoryText(args: {
 	db: Database;
 	sessionId: string;
 	projectPath: string;
 	rawText: string;
+	assistantText: string;
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
 		(note) => note.voicedSessionId !== args.sessionId,
 	);
+	const spoken = args.assistantText.toLowerCase();
+	const mentioned = new Set<number>();
+	for (const note of active) {
+		if (noteMentionTokens(note.content).some((token) => spoken.includes(token.toLowerCase()))) {
+			mentioned.add(note.id);
+			voiceNote(args.db, note.id, { projectPath: args.projectPath, sessionId: args.sessionId });
+		}
+	}
 	let unvoiced: Note[];
 	if (activeSaveId !== null) {
 		unvoiced = active.filter((note) => note.saveId === null || note.saveId === activeSaveId);
@@ -276,6 +324,7 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 		const onlySave = [...saves][0] ?? null;
 		unvoiced = active.filter((note) => note.saveId === onlySave);
 	}
+	unvoiced = unvoiced.filter((note) => !mentioned.has(note.id));
 	if (unvoiced.length === 0) return [];
 	const terms = sensoryRecallTermsFromDeliveredText(args.rawText);
 	if (terms.length === 0) return [];
@@ -1332,6 +1381,7 @@ export async function runAutoSearchHintForPi(args: {
 						sessionId,
 						projectPath: options.projectPath,
 						rawText: rawPartsText,
+						assistantText: assistantOutputText(messages),
 					});
 					const historyHits =
 						memoryHits.length + sensoryNotes.length < ONGOING_INLINE_MAX_MEMORIES
@@ -1377,11 +1427,6 @@ export async function runAutoSearchHintForPi(args: {
 					if (!outcome.ok) return messages;
 					if (outcome.decision.decision === "hint") {
 						if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
-							for (const note of sensoryNotes) {
-								if (outcome.decision.text.includes(`#${note.id} (ONGOING_NOTE)`)) {
-									voiceNote(db, note.id, { projectPath: options.projectPath, sessionId });
-								}
-							}
 							emitMemoryRecallObservation(sessionId, {
 								messageId: userMsgId,
 								mode: "ongoing_fts5",
