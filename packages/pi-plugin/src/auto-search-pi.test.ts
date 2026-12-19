@@ -2302,6 +2302,7 @@ describe("reunion-greeting recall", () => {
 			const deliveredText = textOf(msg[0]);
 			expect(deliveredText).toContain("ONGOING_NOTE");
 			expect(deliveredText).toContain(content);
+			expect(deliveredText).toContain("顺口轻声带半句");
 			const [after] = getOngoingNotes(db, projectPath);
 			expect(after?.id).toBe(written.id);
 			expect(after?.voicedSessionId).toBe(sid);

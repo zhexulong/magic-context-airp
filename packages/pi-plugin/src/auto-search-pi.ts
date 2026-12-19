@@ -1340,7 +1340,7 @@ export async function runAutoSearchHintForPi(args: {
 						...sensoryNotes.map((note) => ({
 							id: note.id,
 							category: "ONGOING_NOTE",
-							content: note.content,
+							content: `${note.content}（心里正好惦记着这件小事；眼前这场雨/景致对上时，若觉得自然就顺口轻声带半句，不用照念，也别刻意硬提）`,
 						})),
 						...memoryHits,
 						...historyHits,
