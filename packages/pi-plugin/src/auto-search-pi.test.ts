@@ -2277,6 +2277,41 @@ describe("reunion-greeting recall", () => {
 		}
 	});
 
+	it("surfaces one unvoiced ongoing personal_thought when the delivered world weather matches it, and marks it voiced", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:sensory-${String(Date.now())}-ongoing-note`;
+		const sid = sessionId("sensory-note");
+		const content = "下回再落雨，我也想泡上一杯热姜茶，捧着手坐到那张木椅旁，陪你暖一会儿。";
+		const previousSaveId = process.env.GAMEBUDDY_SAVE_ID;
+		delete process.env.GAMEBUDDY_SAVE_ID;
+		const written = addNote(db, "ongoing", {
+			projectPath,
+			content,
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		const msg = [
+			userMessage(
+				"把农场上的桶和熔炉都用起来，等出了成品再收回来。 <world-state>\n世界（revision 1，刚刚更新） 06:10（清晨）；1年第8天 春季；天气：雨天；位置: 农场\n</world-state>",
+				1,
+			),
+		];
+		try {
+			await deliver(db, sid, projectPath, msg, ["entry-sensory-1"]);
+			const deliveredText = textOf(msg[0]);
+			expect(deliveredText).toContain("ONGOING_NOTE");
+			expect(deliveredText).toContain(content);
+			const [after] = getOngoingNotes(db, projectPath);
+			expect(after?.id).toBe(written.id);
+			expect(after?.voicedSessionId).toBe(sid);
+		} finally {
+			if (previousSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+			else process.env.GAMEBUDDY_SAVE_ID = previousSaveId;
+			closeQuietly(db);
+		}
+	});
+
 	it("surfaces one unvoiced ongoing note at reunion when no protected semantic anchor matches, and marks it voiced", async () => {
 		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
 		const db = createTestDb();

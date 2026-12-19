@@ -53,7 +53,7 @@ import {
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
-import { getOngoingNotes, voiceNote } from "@magic-context/core/features/magic-context/storage-notes";
+import { getOngoingNotes, voiceNote, type Note } from "@magic-context/core/features/magic-context/storage-notes";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type {
@@ -222,6 +222,62 @@ function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: n
 	const cjkCount = (intentText.match(/\p{Script=Han}/gu) ?? []).length;
 	if (cjkCount >= ONGOING_INLINE_MIN_CJK_CHARS) return true;
 	return intentText.length >= minPromptChars;
+}
+
+const SENSORY_COMMON_HAN = new Set(
+	"天气今明早晚午夜时刻我你他她它的了在是也就都还又和与这那有没不一个上下里来到去说做想会要把被给让看听很太真好吗吧啊呢着过得地分秒大小".split(
+		"",
+	),
+);
+
+function sensoryRecallTermsFromDeliveredText(rawPartsText: string): readonly string[] {
+	const terms = new Set<string>();
+	for (const match of rawPartsText.matchAll(
+		/<(?:world-state|world-facts)>([\s\S]*?)<\/(?:world-state|world-facts)>/giu,
+	)) {
+		const body = match[1] ?? "";
+		const weather = /天气[：:]\s*([^\s；;，,。<>/\\"]{1,12})/u.exec(body);
+		if (weather) {
+			const value = weather[1].trim();
+			if (value.length > 0) {
+				terms.add(value);
+				for (const char of value) {
+					if (/\p{Script=Han}/u.test(char) && !SENSORY_COMMON_HAN.has(char)) terms.add(char);
+				}
+			}
+		}
+		const scene = /场景名词[：:]\s*([^\n<]+)/u.exec(body);
+		if (scene) {
+			for (const cue of scene[1].split("；")) {
+				const trimmed = cue.trim();
+				if (trimmed.length >= 2 && trimmed.length <= 24) terms.add(trimmed);
+			}
+		}
+	}
+	return [...terms];
+}
+
+function recallUnvoicedOngoingNotesForSensoryText(args: {
+	db: Database;
+	sessionId: string;
+	projectPath: string;
+	rawText: string;
+}): Note[] {
+	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+	const unvoiced = getOngoingNotes(
+		args.db,
+		args.projectPath,
+		activeSaveId === null ? {} : { saveId: activeSaveId },
+	).filter((note) => note.voicedSessionId !== args.sessionId);
+	if (unvoiced.length === 0) return [];
+	const terms = sensoryRecallTermsFromDeliveredText(args.rawText);
+	if (terms.length === 0) return [];
+	return unvoiced
+		.filter((note) => {
+			const content = note.content.toLowerCase();
+			return terms.some((term) => content.includes(term.toLowerCase()));
+		})
+		.slice(0, 1);
 }
 
 function buildOngoingInlineRecallBlock(
@@ -1264,17 +1320,31 @@ export async function runAutoSearchHintForPi(args: {
 								memory.category === "INTERACTION_EPISODE") &&
 							!options.visibleMemoryIds?.has(memory.id),
 					);
+					const sensoryNotes = recallUnvoicedOngoingNotesForSensoryText({
+						db,
+						sessionId,
+						projectPath: options.projectPath,
+						rawText: rawPartsText,
+					});
 					const historyHits =
-						memoryHits.length < ONGOING_INLINE_MAX_MEMORIES
+						memoryHits.length + sensoryNotes.length < ONGOING_INLINE_MAX_MEMORIES
 							? searchPriorOngoingChatHistory(
 									db,
 									options.projectPath,
 									sessionId,
 									intentText,
-									ONGOING_INLINE_MAX_MEMORIES - memoryHits.length,
+									ONGOING_INLINE_MAX_MEMORIES - memoryHits.length - sensoryNotes.length,
 								)
 							: [];
-					const ftsHits = [...memoryHits, ...historyHits];
+					const ftsHits = [
+						...sensoryNotes.map((note) => ({
+							id: note.id,
+							category: "ONGOING_NOTE",
+							content: note.content,
+						})),
+						...memoryHits,
+						...historyHits,
+					];
 					const recallBlock = buildOngoingInlineRecallBlock(ftsHits);
 					if (!recallBlock) {
 						await writeNoHintAndReconcile("empty");
@@ -1300,6 +1370,11 @@ export async function runAutoSearchHintForPi(args: {
 					if (!outcome.ok) return messages;
 					if (outcome.decision.decision === "hint") {
 						if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+							for (const note of sensoryNotes) {
+								if (outcome.decision.text.includes(`#${note.id} (ONGOING_NOTE)`)) {
+									voiceNote(db, note.id, { projectPath: options.projectPath, sessionId });
+								}
+							}
 							emitMemoryRecallObservation(sessionId, {
 								messageId: userMsgId,
 								mode: "ongoing_fts5",
