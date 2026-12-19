@@ -640,4 +640,109 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
             }),
         ).toHaveLength(0);
     });
+
+    test("reflect prompt carries already-kept ongoing-interaction memories even on follow-up runs", async () => {
+        db = freshDb();
+        insertMemory(db, {
+            projectPath: PROJECT,
+            category: "SEMANTIC_MEMORY",
+            content: "下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。",
+        });
+        db.prepare(
+            `INSERT INTO task_schedule_state (project_path, task, last_run_at)
+             VALUES (?, 'reflect', ?)`,
+        ).run(PROJECT, Date.now() - 1_000);
+        db.prepare(
+            `INSERT INTO compartments
+                (session_id, sequence, start_message, end_message, title, content, importance, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+            "later-session",
+            0,
+            1,
+            2,
+            "Day 6 evening chat",
+            "晚上一起坐着聊了会儿天。",
+            50,
+            Date.now(),
+        );
+        const prompts: string[] = [];
+        const executor = createDreamTaskExecutor({
+            client: reflectClient("<learnings></learnings>", prompts) as never,
+            sessionDirectory: PROJECT,
+            openOpenCodeDb: () => null,
+            memoryDomain: "ongoing-interaction",
+        });
+        const outcome = await executor(
+            { task: "reflect", schedule: "0 5 * * *", timeoutMinutes: 20 },
+            {
+                db,
+                projectIdentity: PROJECT,
+                holderId: "reflect-holder",
+                leaseKey: leaseKeyFor("reflect", PROJECT),
+            },
+        );
+        expect(outcome.status).toBe("completed");
+        expect(prompts[0]).toContain("下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。");
+    });
+
+    test("runReflectTask deduplicates near-duplicate SEMANTIC_MEMORY paraphrases (89f5f56c replay)", async () => {
+        const { outcome, db: database } = await runReflect({
+            seed: "下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。",
+            answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">下雨天你不碰冰水，只泡一大杯热姜茶暖手，这个习惯我记着。</learning>
+                <learning route="memory" category="SEMANTIC_MEMORY">下雨天你从不碰冰水，就爱泡一大杯热姜茶捧在手里暖着。</learning>
+                <learning route="memory" category="SEMANTIC_MEMORY">下雨天你喜欢躲在农舍屋檐下听雨看书，不爱出门淋湿。</learning>
+            </learnings>`,
+        });
+        expect(outcome.status).toBe("completed");
+        const semantic = getMemoriesByProject(database, PROJECT)
+            .filter((m) => m.category === "SEMANTIC_MEMORY")
+            .map((m) => m.content);
+        expect(semantic).toHaveLength(2);
+        expect(semantic).toContain("下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。");
+        expect(semantic).toContain("下雨天你喜欢躲在农舍屋檐下听雨看书，不爱出门淋湿。");
+    });
+
+    test("applyReflectNoteActions blocks re-opening near-duplicate personal_thought after dismissal (89f5f56c replay)", () => {
+        const database = freshDb();
+        const first = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "真盼着下场雨，好凑近闻闻你那杯热姜茶的香气。",
+            ongoingKind: "personal_thought",
+            saveId: "447088730",
+            writtenAtTotalDays: 5,
+        });
+        database.prepare("UPDATE notes SET status = 'dismissed' WHERE id = ?").run(first.id);
+
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "总盼着下一场雨，好凑近闻闻你杯里那口热姜茶的香气。",
+                    ongoingKind: "personal_thought",
+                },
+            ],
+            { saveId: "447088730", totalDays: 7 },
+        );
+        expect(getOngoingNotes(database, PROJECT, { saveId: "447088730" })).toHaveLength(0);
+
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "想趁晴天去河边捡两块顺眼的扁石头。",
+                    ongoingKind: "personal_thought",
+                },
+            ],
+            { saveId: "447088730", totalDays: 7 },
+        );
+        const active = getOngoingNotes(database, PROJECT, { saveId: "447088730" });
+        expect(active).toHaveLength(1);
+        expect(active[0]?.content).toBe("想趁晴天去河边捡两块顺眼的扁石头。");
+    });
 });

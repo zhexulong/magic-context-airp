@@ -13,12 +13,14 @@ import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import type { MemoryDomain } from "../memory/domain";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
+import { getMemoriesByProject } from "../memory/storage-memory";
 import { recordChildInvocation } from "../subagent-token-capture";
 import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import { type LeaseAcquisition, runLeaseGuardedWrite, startLeaseHeartbeat } from "./lease";
 import { type DreamerModuleRoute, writeMemoryLearningsThroughModule } from "./module-apply";
 import {
     applyRetrospectiveLearnings,
+    areNearDuplicateStatements,
     type ParsedRetrospectiveLearning,
     parseRetrospectiveLearnings,
     validateRetrospectiveLearningText,
@@ -275,17 +277,33 @@ export function applyReflectNoteActions(
     const active = getOngoingNotes(db, projectIdentity, {
         ...(saveId === null ? { saveId: null } : { saveId }),
     });
+    const recentDismissedThoughts = getOngoingNotes(db, projectIdentity, {
+        status: "dismissed",
+        ...(saveId === null ? { saveId: null } : { saveId }),
+    })
+        .filter((note) => note.ongoingKind === "personal_thought")
+        .slice(-20);
     for (const item of actions) {
         if (item.action === "close") {
             const hit = active.find(
                 (note) => note.content.includes(item.match) || String(note.id) === item.match,
             );
-            if (hit) dismissNote(db, hit.id, { projectPath: projectIdentity });
+            if (hit) dismissNote(db, hit.id, { projectPath: projectIdentity, sessionId: "reflect" });
         } else if (item.action === "open") {
-            const duplicate = active.some(
-                (note) => note.content === item.content && note.ongoingKind === item.ongoingKind,
+            const duplicateActive = active.some(
+                (note) =>
+                    note.ongoingKind === item.ongoingKind &&
+                    (note.content === item.content ||
+                        areNearDuplicateStatements(note.content, item.content)),
             );
-            if (!duplicate) {
+            const duplicateDismissedThought =
+                item.ongoingKind === "personal_thought" &&
+                recentDismissedThoughts.some(
+                    (note) =>
+                        note.content === item.content ||
+                        areNearDuplicateStatements(note.content, item.content),
+                );
+            if (!duplicateActive && !duplicateDismissedThought) {
                 addNote(db, "ongoing", {
                     projectPath: projectIdentity,
                     content: item.content,
@@ -329,11 +347,25 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
     const result: ReflectTaskResult = { learnings: 0, memoryWritten: 0, rejected: 0 };
 
     const lastRunAt = getTaskScheduleState(args.db, args.projectIdentity, "reflect")?.lastRunAt;
-    const memories = readReflectWindow(args.db, args.projectIdentity, lastRunAt ?? 0);
-    if (memories.length === 0) {
+    const windowMemories = readReflectWindow(args.db, args.projectIdentity, lastRunAt ?? 0);
+    if (windowMemories.length === 0) {
         log("[dreamer] reflect: no durable memory to reflect on");
         return result;
     }
+
+    const keptContents = new Set(windowMemories.map((memory) => memory.content));
+    const existingKept: ReflectPromptMemory[] =
+        args.memoryDomain === "ongoing-interaction"
+            ? getMemoriesByProject(args.db, args.projectIdentity)
+                  .slice(0, REFLECT_WINDOW_LIMIT)
+                  .filter((memory) => !keptContents.has(memory.content))
+                  .map((memory) => ({
+                      category: memory.category,
+                      content: memory.content,
+                      kind: "kept_memory" as const,
+                  }))
+            : [];
+    const memories = [...existingKept, ...windowMemories];
 
     const openNotes =
         args.memoryDomain === "ongoing-interaction"

@@ -7,7 +7,8 @@ import {
 } from "../memory/domain";
 import { computeNormalizedHash } from "../memory/normalize-hash";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
-import { getMemoryByHash, insertMemory } from "../memory/storage-memory";
+import { getMemoriesByProject, getMemoryByHash, insertMemory } from "../memory/storage-memory";
+import { extractDistinctiveCjkQueryTokens } from "../memory/storage-memory-fts";
 import type { MemoryCategory } from "../memory/types";
 import { insertUserMemoryCandidates } from "../user-memory/storage-user-memory";
 
@@ -151,6 +152,26 @@ export function validateRetrospectiveLearningText(
     return null;
 }
 
+const NEAR_DUPLICATE_MIN_SHARED_TOKENS = 4;
+const NEAR_DUPLICATE_MIN_OVERLAP_RATIO = 0.42;
+
+/**
+ * True when two durable statements (memories or personal wishes) share enough distinctive CJK bigrams
+ * and ASCII terms relative to the shorter line that adding the second one would restate the first.
+ */
+export function areNearDuplicateStatements(a: string, b: string): boolean {
+    const tokensA = new Set(extractDistinctiveCjkQueryTokens(a));
+    const tokensB = new Set(extractDistinctiveCjkQueryTokens(b));
+    if (tokensA.size === 0 || tokensB.size === 0) return false;
+    let shared = 0;
+    for (const token of tokensA) {
+        if (tokensB.has(token)) shared += 1;
+    }
+    if (shared < NEAR_DUPLICATE_MIN_SHARED_TOKENS) return false;
+    const minSize = Math.min(tokensA.size, tokensB.size);
+    return shared / minSize >= NEAR_DUPLICATE_MIN_OVERLAP_RATIO;
+}
+
 export function applyRetrospectiveLearnings(args: {
     db: Database;
     projectIdentity: string;
@@ -177,6 +198,12 @@ export function applyRetrospectiveLearnings(args: {
     // runs). A duplicate is a no-op, never a fatal UNIQUE throw that would abort
     // the whole apply and retry the same window.
     const seenContent = new Set<string>();
+    const keptSemanticContents =
+        args.memoryDomain === "ongoing-interaction"
+            ? getMemoriesByProject(args.db, args.projectIdentity)
+                  .filter((memory) => memory.category === "SEMANTIC_MEMORY")
+                  .map((memory) => memory.content)
+            : [];
 
     for (const learning of args.learnings) {
         const dedupeKey = `${learning.route}:${learning.category ?? ""}:${learning.content}`;
@@ -210,6 +237,13 @@ export function applyRetrospectiveLearnings(args: {
                 computeNormalizedHash(learning.content),
             );
             if (existing) continue;
+            if (
+                args.memoryDomain === "ongoing-interaction" &&
+                learning.category === "SEMANTIC_MEMORY" &&
+                keptSemanticContents.some((prev) => areNearDuplicateStatements(prev, learning.content))
+            ) {
+                continue;
+            }
             insertMemory(args.db, {
                 projectPath: args.projectIdentity,
                 category: learning.category,
@@ -226,6 +260,12 @@ export function applyRetrospectiveLearnings(args: {
                 ),
                 metadataJson: JSON.stringify({ source: args.source ?? "retrospective" }),
             });
+            if (
+                args.memoryDomain === "ongoing-interaction" &&
+                learning.category === "SEMANTIC_MEMORY"
+            ) {
+                keptSemanticContents.push(learning.content);
+            }
             result.memoryWritten += 1;
             continue;
         }
