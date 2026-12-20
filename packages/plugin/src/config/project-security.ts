@@ -522,10 +522,12 @@ export function stripUnsafeProjectConfigFields(projectRaw: Record<string, unknow
     if (isPlainObject(embedding)) {
         const removed: string[] = [];
         for (const field of EMBEDDING_USER_ONLY_FIELDS) {
-            if (field in embedding) {
-                delete embedding[field];
-                removed.push(field);
-            }
+            if (!(field in embedding)) continue;
+            // Disabling embeddings is a tightening a repository may declare; it
+            // cannot choose which provider or endpoint performs embeddings.
+            if (field === "provider" && embedding[field] === "off") continue;
+            delete embedding[field];
+            removed.push(field);
         }
         if (removed.length > 0) {
             warnings.push(

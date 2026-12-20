@@ -261,4 +261,9 @@ describe("project command block", () => {
         );
         expect(loaded.config.command).toEqual({ "my-cmd": { template: "user template" } });
     });
+
+    it("lets a project tighten embeddings to off without a user config file", () => {
+        const loaded = loadUserAndProject({}, { embedding: { provider: "off" } });
+        expect(loaded.config.embedding.provider).toBe("off");
+    });
 });
