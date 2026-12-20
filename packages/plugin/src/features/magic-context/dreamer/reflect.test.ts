@@ -745,4 +745,46 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(active).toHaveLength(1);
         expect(active[0]?.content).toBe("想趁晴天去河边捡两块顺眼的扁石头。");
     });
+
+    test("applyReflectNoteActions keeps an active operational note and bounds reflect from replacing it", () => {
+        const database = freshDb();
+        const active = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "今天记得把答应修的木箱带过去。",
+            ongoingKind: "personal_thought",
+            saveId: "447088730",
+            writtenAtTotalDays: 5,
+        });
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "雨停后，总想着去河边把那块顺眼的扁石头捡回来。",
+                    ongoingKind: "personal_thought",
+                },
+            ],
+            { saveId: "447088730", totalDays: 6 },
+        );
+        const stillActive = getOngoingNotes(database, PROJECT, { saveId: "447088730" });
+        expect(stillActive.map((note) => note.id)).toEqual([active.id]);
+        expect(stillActive[0]?.content).toBe("今天记得把答应修的木箱带过去。");
+    });
+
+    test("areNearDuplicateStatements normalizes punctuation and spaces before comparing", async () => {
+        const { areNearDuplicateStatements } = await import("./retrospective-learnings");
+        expect(
+            areNearDuplicateStatements(
+                "下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。",
+                "下雨天 你不喝冰水 只泡一大杯热姜茶暖手 这事我记下了",
+            ),
+        ).toBe(true);
+        expect(
+            areNearDuplicateStatements(
+                "下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。",
+                "傍晚收工后把晒干的草药按种类扎好，挂在屋檐下。",
+            ),
+        ).toBe(false);
+    });
 });

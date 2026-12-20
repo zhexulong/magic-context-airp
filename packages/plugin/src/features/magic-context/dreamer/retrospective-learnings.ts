@@ -159,9 +159,28 @@ const NEAR_DUPLICATE_MIN_OVERLAP_RATIO = 0.42;
  * True when two durable statements (memories or personal wishes) share enough distinctive CJK bigrams
  * and ASCII terms relative to the shorter line that adding the second one would restate the first.
  */
+function normalizedTopicTokens(text: string): Set<string> {
+    const normalized = text.normalize("NFKC").toLowerCase();
+    const tokens = new Set<string>();
+    for (const run of normalized.match(/\p{Script=Han}+/gu) ?? []) {
+        if (run.length === 1) {
+            tokens.add(run);
+            continue;
+        }
+        for (let index = 0; index <= run.length - 2; index += 1) {
+            tokens.add(run.slice(index, index + 2));
+        }
+    }
+    for (const word of normalized.match(/[a-z0-9]{2,}/gu) ?? []) tokens.add(word);
+    return tokens;
+}
+
 export function areNearDuplicateStatements(a: string, b: string): boolean {
-    const tokensA = new Set(extractDistinctiveCjkQueryTokens(a));
-    const tokensB = new Set(extractDistinctiveCjkQueryTokens(b));
+    const normalizedA = a.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+    const normalizedB = b.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+    if (normalizedA.length > 0 && normalizedA === normalizedB) return true;
+    const tokensA = normalizedTopicTokens(a);
+    const tokensB = normalizedTopicTokens(b);
     if (tokensA.size === 0 || tokensB.size === 0) return false;
     let shared = 0;
     for (const token of tokensA) {
@@ -169,7 +188,8 @@ export function areNearDuplicateStatements(a: string, b: string): boolean {
     }
     if (shared < NEAR_DUPLICATE_MIN_SHARED_TOKENS) return false;
     const minSize = Math.min(tokensA.size, tokensB.size);
-    return shared / minSize >= NEAR_DUPLICATE_MIN_OVERLAP_RATIO;
+    const unionSize = tokensA.size + tokensB.size - shared;
+    return shared / minSize >= NEAR_DUPLICATE_MIN_OVERLAP_RATIO || (shared / unionSize >= 0.5 && shared >= 6);
 }
 
 export function applyRetrospectiveLearnings(args: {

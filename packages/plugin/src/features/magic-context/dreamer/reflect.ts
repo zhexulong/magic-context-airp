@@ -303,13 +303,15 @@ export function applyReflectNoteActions(
                         note.content === item.content ||
                         areNearDuplicateStatements(note.content, item.content),
                 );
-            if (!duplicateActive && !duplicateDismissedThought) {
+            const activeSameKind = active.some((note) => note.ongoingKind === item.ongoingKind);
+            if (!duplicateActive && !duplicateDismissedThought && !activeSameKind) {
                 addNote(db, "ongoing", {
                     projectPath: projectIdentity,
                     content: item.content,
                     ongoingKind: item.ongoingKind,
                     saveId,
                     writtenAtTotalDays: totalDays,
+                    replaceActive: false,
                 });
             }
         }

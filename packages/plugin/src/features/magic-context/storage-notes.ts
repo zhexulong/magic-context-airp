@@ -155,6 +155,8 @@ interface OngoingNoteInput {
     ongoingKind?: OngoingNoteKind | null;
     saveId?: string | null;
     writtenAtTotalDays?: number | null;
+    /** When false, a new note does not dismiss an active note of the same kind and save. */
+    replaceActive?: boolean;
 }
 
 interface SmartNoteInput {
@@ -426,7 +428,7 @@ export function addNote(
                     const kind = ongoing.ongoingKind ?? null;
                     const saveId = ongoing.saveId ?? null;
                     const writtenAtTotalDays = ongoing.writtenAtTotalDays ?? null;
-                    if (kind !== null) {
+                    if (kind !== null && ongoing.replaceActive !== false) {
                         const existingSameKind = getOngoingNotes(db, ongoing.projectPath, {
                             status: "active",
                             ...(saveId === null ? {} : { saveId }),
