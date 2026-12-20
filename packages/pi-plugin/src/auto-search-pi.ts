@@ -52,7 +52,7 @@ import {
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
-import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
+import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, recallHighImportanceMemoryForCues, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
 import { getOngoingNotes, voiceNote, type Note } from "@magic-context/core/features/magic-context/storage-notes";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
@@ -906,6 +906,130 @@ function buildReunionRecallBlock(memory: { id: number; category: string; content
 
 // --- end reunion greeting -----------------------------------------------------------------------------------------
 
+function combineRecallPayloads(payloads: readonly string[]): string {
+	if (payloads.length === 0) return "";
+	if (payloads.length === 1) return payloads[0];
+	const lines: string[] = [];
+	const seen = new Set<string>();
+	for (const payload of payloads) {
+		const trimmed = payload.trim();
+		const inner =
+			trimmed.startsWith(SCENE_CUE_RECALL_OPEN) && trimmed.endsWith(SCENE_CUE_RECALL_CLOSE)
+				? trimmed.slice(SCENE_CUE_RECALL_OPEN.length, -SCENE_CUE_RECALL_CLOSE.length).trim()
+				: trimmed;
+		for (const line of inner.split("\n")) {
+			const match = /^-\s*#(\d+)\s+\(([^)]+)\)/u.exec(line);
+			const key = match === null ? line : `id:${match[1]}:${match[2]}`;
+			if (line.length > 0 && !seen.has(key)) {
+				seen.add(key);
+				lines.push(line);
+			}
+		}
+	}
+	if (lines.length === 0) return "";
+	return `\n\n${SCENE_CUE_RECALL_OPEN}${lines.join("\n")}${SCENE_CUE_RECALL_CLOSE}`;
+}
+
+function recalledIdsFromPayloads(payloads: readonly string[]): Set<number> {
+	const ids = new Set<number>();
+	for (const payload of payloads) {
+		for (const match of payload.matchAll(/^-\s*#(\d+)\s+\(([^)]+)\)/gmu)) {
+			if (match[2] === "ONGOING_NOTE") continue;
+			const id = Number.parseInt(match[1] ?? "", 10);
+			if (Number.isSafeInteger(id)) ids.add(id);
+		}
+	}
+	return ids;
+}
+
+function sessionVoicedMemoryIds(
+	db: Database,
+	sessionId: string,
+	visibleMemoryIds?: ReadonlySet<number> | null,
+): Set<number> {
+	const ids = new Set<number>(visibleMemoryIds ?? []);
+	for (const decision of getAutoSearchHintDecisions(db, sessionId)) {
+		if (decision.decision !== "hint" || typeof decision.text !== "string") continue;
+		for (const match of decision.text.matchAll(/#(\d+)\s+\(([^)]+)\)/gu)) {
+			if (match[2] === "ONGOING_NOTE") continue;
+			const id = Number.parseInt(match[1] ?? "", 10);
+			if (Number.isSafeInteger(id)) ids.add(id);
+		}
+	}
+	return ids;
+}
+
+const WORLD_DRIVE_TURN_PATTERNS: readonly Readonly<{
+	kind: "idle_intention" | "partner_presence_edge";
+	pattern: RegExp;
+}>[] = Object.freeze([
+	{ kind: "idle_intention", pattern: /\bidle_intention\b|眼下没人等你回话/u },
+	{ kind: "partner_presence_edge", pattern: /\bpartner_presence_edge\b|你刚顺眼留意到同伴过来了/u },
+]);
+
+function detectWorldDriveTurnKind(rawText: string): "idle_intention" | "partner_presence_edge" | null {
+	for (const entry of WORLD_DRIVE_TURN_PATTERNS) {
+		if (entry.pattern.test(rawText)) return entry.kind;
+	}
+	return null;
+}
+
+function extractWorldDriveRecallCues(rawText: string): string[] {
+	const cues = new Set<string>();
+	const state = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText)?.[1] ?? "";
+	const stateLines = state
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+	for (const line of stateLines) {
+		if (line.startsWith(SCENE_CUE_HEAD)) cues.add(line.slice(SCENE_CUE_HEAD.length));
+		else if (/世界（|天气[：:]|同伴动态:|位置[:：]|脚下[:：]/u.test(line)) cues.add(line);
+	}
+	const facts = /<world-facts>([\s\S]*?)<\/world-facts>/iu.exec(rawText)?.[1] ?? "";
+	for (const rawLine of facts.split("\n")) {
+		const line = rawLine.trim();
+		if (line.length === 0) continue;
+		if (/眼下没人等你回话|你刚顺眼留意到同伴过来了/u.test(line)) {
+			for (const cue of line.matchAll(/（([^）]*)）/gu)) {
+				if ((cue[1] ?? "").trim().length > 0) cues.add(cue[1].trim());
+			}
+			continue;
+		}
+		if (
+			/新的一天|又过了一个时辰|时间|时辰|清晨|上午|中午|下午|傍晚|深夜|夜里|天气|雨|晴|雪|风|季节/u.test(
+				line,
+			) ||
+			/同伴|玩家|她到了|过来|坐下|歇脚|疲态|装扮|走近|靠近|同伴动态|出现/u.test(line) ||
+			/gift|礼物|收礼|送礼|收下|收到|递给|offer_gift/iu.test(line)
+		) {
+			cues.add(line);
+		}
+	}
+	for (const match of rawText.matchAll(/[^\n]*(?:gift_accepted|gift_given|offer_gift|礼物|收礼|送礼|收下|递给)[^\n]*/giu)) {
+		const line = match[0]?.trim() ?? "";
+		if (line.length > 0) cues.add(line);
+	}
+	return [...cues];
+}
+
+const WORLD_DRIVE_MIN_IMPORTANCE = 75;
+const WORLD_DRIVE_MAX_CHARS = 360;
+const WORLD_DRIVE_RECALL_DIRECTION =
+	"（此刻没在忙，若觉得合景就自然带一句，不必硬提或照念原文）";
+
+function buildWorldDriveRecallBlock(memory: { id: number; category: string; content: string }): string {
+	const head = `- #${memory.id} (${memory.category}): `;
+	const budget =
+		WORLD_DRIVE_MAX_CHARS -
+		SCENE_CUE_RECALL_OPEN.length -
+		SCENE_CUE_RECALL_CLOSE.length -
+		WORLD_DRIVE_RECALL_DIRECTION.length;
+	const room = Math.max(0, budget - head.length);
+	const content = memory.content.replace(/\s+/gu, " ").trim();
+	const text = content.length <= room ? content : `${content.slice(0, Math.max(0, room - 1))}…`;
+	return `${SCENE_CUE_RECALL_OPEN}${head}${text}${WORLD_DRIVE_RECALL_DIRECTION}${SCENE_CUE_RECALL_CLOSE}`;
+}
+
 function appendPayloadAtUserMessageTail(message: UserMessage, payload: string): boolean {
 	if (payload.length === 0) return false;
 	const rawText = collectUserPromptParts(message);
@@ -1280,50 +1404,26 @@ export async function runAutoSearchHintForPi(args: {
 						options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
 					const intentText = extractOngoingInteractionIntentText(rawPartsText);
 					if (!hasOngoingInteractionRecallIntent(intentText, minPromptChars)) {
-						// THE PLAYER'S OWN TEXT CARRIES NO RECALL INTENT, so ownership passes to the scene (§2.1): the world she is
-						// standing in may still hold an affordance a standing preference is about, and that is the whole case the
-						// tacit-cooperation design exists for - a day-2 `day_started` wake, or a two-character greeting.
+						const payloads: string[] = [];
 						const scene = composeSceneCueRecall({
 							db,
 							sessionId,
 							projectPath: options.projectPath,
 							rawText: rawPartsText,
 						});
-						if (scene.kind === "recall") {
-							args.passGuard?.assert();
-							const outcome = persistAutoSearchDecision(
-								db,
-								sessionId,
-								{
-									messageId: userMsgId,
-									decision: "hint",
-									text: scene.payload,
-								},
-								startedAt,
-							);
-							args.passGuard?.assert();
-							if (outcome === null) {
-								void persistAutoSearchSkip(db, sessionId, userMsgId);
-								return messages;
-							}
-							if (!outcome.ok) return messages;
-							if (outcome.decision.decision === "hint") {
-								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
-									emitMemoryRecallObservation(sessionId, {
-										messageId: userMsgId,
-										mode: "scene_cues",
-										text: outcome.decision.text,
-									});
-								}
-							}
-							sessionLog(
-								sessionId,
-								`auto-search: attached scene-cue recall to ${userMsgId} (${scene.memories} memories)`,
-							);
-							return messages;
+						if (scene.kind === "skipped") {
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								mode: "scene_cues",
+								text: "",
+								skipReason: scene.reason,
+							});
+						} else {
+							payloads.push(scene.payload);
 						}
-						// THE SCENE HAD NOTHING TO SAY, which is the one opening a reunion may use: a first-turn greeting
-						// with no topic in it may bring out ONE line about the two of them, once per session.
+						// THE SCENE DOES NOT CLOSE THE TURN: a reunion line or an unvoiced sensory note still gets its
+						// chance beside the habit the scene roused. The same holds for the reunion lane below: its
+						// return no longer hides the sensory / world-drive lanes.
 						const reunion = composeReunionGreetingRecall({
 							db,
 							sessionId,
@@ -1334,47 +1434,8 @@ export async function runAutoSearchHintForPi(args: {
 							visibleMemoryIds: options.visibleMemoryIds,
 						});
 						if (reunion.kind === "recall") {
-							args.passGuard?.assert();
-							const outcome = persistAutoSearchDecision(
-								db,
-								sessionId,
-								{
-									messageId: userMsgId,
-									decision: "hint",
-									text: reunion.payload,
-								},
-								startedAt,
-							);
-							args.passGuard?.assert();
-							if (outcome === null) {
-								void persistAutoSearchSkip(db, sessionId, userMsgId);
-								return messages;
-							}
-							if (!outcome.ok) return messages;
-							if (outcome.decision.decision === "hint") {
-								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
-									if (reunion.voicedOngoingNoteId !== undefined) {
-										voiceNote(db, reunion.voicedOngoingNoteId, {
-											projectPath: options.projectPath,
-											sessionId,
-										});
-									}
-									emitMemoryRecallObservation(sessionId, {
-										messageId: userMsgId,
-										mode: "reunion_greeting",
-										text: outcome.decision.text,
-									});
-								}
-							}
-							sessionLog(
-								sessionId,
-								`auto-search: attached reunion-greeting recall to ${userMsgId}`,
-							);
-							return messages;
-						}
-						if (reunion.reason !== "not_a_greeting" && reunion.reason !== "not_first_turn") {
-							// The lane was eligible and still said nothing: name the gate so the silence does not read
-							// as "there is nothing to remember".
+							payloads.push(reunion.payload);
+						} else if (reunion.reason !== "not_a_greeting" && reunion.reason !== "not_first_turn") {
 							emitMemoryRecallObservation(sessionId, {
 								messageId: userMsgId,
 								mode: "reunion_greeting",
@@ -1382,15 +1443,6 @@ export async function runAutoSearchHintForPi(args: {
 								skipReason: reunion.reason,
 							});
 						}
-						// THE GATE IS OBSERVABLE TOO: one emission per evaluated turn, with `fragments: 0` and the reason the
-						// lane stopped. A trace that only records successes cannot tell a habit that does not exist from a gate
-						// that stopped a wake.
-						emitMemoryRecallObservation(sessionId, {
-							messageId: userMsgId,
-							mode: "scene_cues",
-							text: "",
-							skipReason: scene.reason,
-						});
 						const sensoryNotes = recallUnvoicedOngoingNotesForSensoryText({
 							db,
 							sessionId,
@@ -1400,38 +1452,96 @@ export async function runAutoSearchHintForPi(args: {
 							assistantText: assistantOutputText(messages),
 						});
 						const sensoryBlock = buildOngoingInlineRecallBlock(ongoingSensoryNoteHits(sensoryNotes));
-						if (sensoryBlock) {
-							const payload = `\n\n${sensoryBlock}`;
-							args.passGuard?.assert();
-							const outcome = persistAutoSearchDecision(
+						if (sensoryBlock) payloads.push(`
+
+${sensoryBlock}`);
+						let worldDriveBlock = "";
+						const worldDriveTurn = detectWorldDriveTurnKind(rawPartsText);
+						if (worldDriveTurn !== null) {
+							const cues = extractWorldDriveRecallCues(rawPartsText);
+							const excludeIds = sessionVoicedMemoryIds(db, sessionId, options.visibleMemoryIds);
+							for (const id of recalledIdsFromPayloads(payloads)) excludeIds.add(id);
+							const picked = recallHighImportanceMemoryForCues(
 								db,
-								sessionId,
-								{
-									messageId: userMsgId,
-									decision: "hint",
-									text: payload,
-								},
-								startedAt,
+								options.projectPath,
+								cues,
+								WORLD_DRIVE_MIN_IMPORTANCE,
+								excludeIds,
+								1,
 							);
-							args.passGuard?.assert();
-							if (outcome === null) {
-								void persistAutoSearchSkip(db, sessionId, userMsgId);
-								return messages;
+							if (picked.length > 0) {
+								worldDriveBlock = `
+
+${buildWorldDriveRecallBlock(picked[0])}`;
+								payloads.push(worldDriveBlock);
 							}
-							if (!outcome.ok) return messages;
-							if (outcome.decision.decision === "hint") {
-								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+						}
+						if (payloads.length === 0) {
+							await writeNoHintAndReconcile(
+								scene.kind === "skipped" ? SCENE_CUE_NO_HINT_REASONS[scene.reason] : "empty",
+							);
+							return messages;
+						}
+						const payload = combineRecallPayloads(payloads);
+						args.passGuard?.assert();
+						const outcome = persistAutoSearchDecision(
+							db,
+							sessionId,
+							{
+								messageId: userMsgId,
+								decision: "hint",
+								text: payload,
+							},
+							startedAt,
+						);
+						args.passGuard?.assert();
+						if (outcome === null) {
+							void persistAutoSearchSkip(db, sessionId, userMsgId);
+							return messages;
+						}
+						if (!outcome.ok) return messages;
+						if (outcome.decision.decision === "hint") {
+							if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+								if (scene.kind === "recall") {
+									emitMemoryRecallObservation(sessionId, {
+										messageId: userMsgId,
+										mode: "scene_cues",
+										text: scene.payload,
+									});
+								}
+								if (reunion.kind === "recall") {
+									if (reunion.voicedOngoingNoteId !== undefined) {
+										voiceNote(db, reunion.voicedOngoingNoteId, {
+											projectPath: options.projectPath,
+											sessionId,
+										});
+									}
+									emitMemoryRecallObservation(sessionId, {
+										messageId: userMsgId,
+										mode: "reunion_greeting",
+										text: reunion.payload,
+									});
+								}
+								if (sensoryBlock) {
 									emitMemoryRecallObservation(sessionId, {
 										messageId: userMsgId,
 										mode: "ongoing_fts5",
-										text: outcome.decision.text,
+										text: sensoryBlock,
+									});
+								}
+								if (worldDriveBlock) {
+									emitMemoryRecallObservation(sessionId, {
+										messageId: userMsgId,
+										mode: "ongoing_fts5",
+										text: worldDriveBlock,
 									});
 								}
 							}
-							sessionLog(sessionId, `auto-search: attached sensory ongoing note recall to ${userMsgId}`);
-							return messages;
 						}
-						await writeNoHintAndReconcile(SCENE_CUE_NO_HINT_REASONS[scene.reason]);
+						sessionLog(
+							sessionId,
+							`auto-search: attached ongoing recall to ${userMsgId} (scene=${scene.kind === "recall" ? "hit" : scene.reason}, reunion=${reunion.kind === "recall" ? "hit" : reunion.reason}, sensory=${sensoryBlock ? "hit" : "none"}, world-drive=${worldDriveBlock ? worldDriveTurn ?? "hit" : "none"})`,
+						);
 						return messages;
 					}
 					const memoryHits = searchMemoriesFTS(

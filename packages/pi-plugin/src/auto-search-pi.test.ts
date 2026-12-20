@@ -2157,15 +2157,13 @@ describe("reunion-greeting recall", () => {
 		}
 	});
 
-	it("leaves the scene lane's own precedence and gate untouched", async () => {
+	it("keeps the scene lane's habit and the reunion anchor together without a scene short-circuit", async () => {
 		const db = createTestDb();
 		const projectPath = `git:reunion-${String(Date.now())}-scene-first`;
 		const sid = sessionId("scene-first");
 		seedReunionPool(db, projectPath);
 		seedScenePool(db, projectPath);
 		try {
-			// A first-turn greeting whose world moved and whose scene names a habit: the habit is
-			// the actionable reading, and the reunion line must not compete with it.
 			const sceneTurn = [
 				userMessage(
 					[
@@ -2181,7 +2179,10 @@ describe("reunion-greeting recall", () => {
 			await deliver(db, sid, projectPath, sceneTurn, ["entry-reunion-scene"]);
 			const sceneText = textOf(sceneTurn[0]);
 			expect(sceneText).toContain("星辰浆果留着进量子发酵罐酿");
-			expect(sceneText).not.toContain(DIRECTION);
+			expect(sceneText).toContain(ANCHOR);
+			expect(sceneText).toContain(DIRECTION);
+			expect(sceneText.match(/<memory-recall>/gu)?.length ?? 0).toBe(1);
+			expect(sceneText.match(/^- #/gmu)?.length ?? 0).toBe(2);
 		} finally {
 			closeQuietly(db);
 		}
@@ -2415,5 +2416,200 @@ describe("greeting small talk does not swallow the scene-cue lane", () => {
 		expect(isGreetingSmallTalkStatement("早啊，昨晚睡得还行吗？")).toBe(false);
 		expect(isGreetingSmallTalkStatement("早啊，把草莓收了吧")).toBe(false);
 		expect(isGreetingSmallTalkStatement("北边那个红色箱子只放种子")).toBe(false);
+	});
+});
+
+
+describe("ongoing recall lane composition and world-drive cues", () => {
+	let snapshotSpy: ReturnType<typeof spyOn<typeof embeddingModule, "getProjectEmbeddingSnapshot">>;
+	const sessionIds: string[] = [];
+	beforeEach(() => {
+		snapshotSpy = spyOn(embeddingModule, "getProjectEmbeddingSnapshot").mockReturnValue(null);
+	});
+	afterEach(() => {
+		snapshotSpy.mockRestore();
+		for (const sessionId of sessionIds.splice(0)) clearAutoSearchForPiSession(sessionId);
+	});
+
+	function optionsFor(projectPath: string, extra: Record<string, unknown> = {}) {
+		return { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const, ...extra };
+	}
+
+	function sessionId(name: string): string {
+		const id = `ses-compose-${name}-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
+		sessionIds.push(id);
+		return id;
+	}
+
+	async function deliver(
+		db: ReturnType<typeof createTestDb>,
+		sid: string,
+		projectPath: string,
+		message: ReturnType<typeof userMessage>,
+		entryId: string,
+		extraOptions: Record<string, unknown> = {},
+	) {
+		const messages = [message];
+		await runAutoSearchHintForPi({
+			db,
+			sessionId: sid,
+			messages,
+			entryIds: [entryId],
+			decisions: [],
+			options: optionsFor(projectPath, extraOptions),
+		});
+		return textOf(messages[0]);
+	}
+
+	it("combines scene, reunion and sensory recall in one block instead of short-circuiting", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-lanes`;
+		const sid = sessionId("lanes");
+		seedScenePool(db, projectPath);
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "你给我起的小名叫阿星，只有下雨天这么叫。",
+			importance: 88,
+		});
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "下回再落雨，我也想泡上一杯热姜茶，捧着手坐到那张木椅旁。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		try {
+			const msg = userMessage(
+				[
+					"早安",
+					"<world-state>",
+					"世界（revision 1，刚刚更新） 07:30（清晨）；1年第8天 春季；天气：雨天",
+					"场景名词：星辰浆果",
+					"</world-state>",
+				].join("\n"),
+				1,
+			);
+			const text = await deliver(db, sid, projectPath, msg, "entry-compose-lanes");
+			expect(text).toContain("星辰浆果留着进量子发酵罐酿");
+			expect(text).toContain("你给我起的小名叫阿星");
+			expect(text).toContain("ONGOING_NOTE");
+			expect(text).toContain(note.content);
+			expect(text.match(/<memory-recall>/gu)?.length ?? 0).toBe(1);
+			expect(text.match(/^- #/gmu)?.length ?? 0).toBe(3);
+			const [after] = getOngoingNotes(db, projectPath);
+			expect(after?.voicedSessionId).toBeNull();
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("recalls one high-importance memory from idle_intention cues and does not repeat it in the session", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-idle`;
+		const sid = sessionId("idle");
+		const rain = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "下雨天你总爱泡一杯热姜茶捧着手坐在木椅旁。",
+			importance: 88,
+		});
+		const lowRain = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "下雨天你也会把木椅擦干净。",
+			importance: 40,
+		});
+		const unrelated = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "你总把工具按长短排整齐。",
+			importance: 90,
+		});
+		const prompt = (revision: number) =>
+			[
+				"<world-state>",
+				`世界（revision ${revision}，刚刚更新） 18:30（傍晚）；1年第5天 春季；天气：雨天；位置: 农场`,
+				"</world-state>",
+				"<world-facts>",
+				"- 18:30 眼下没人等你回话；想挑件自己的小事做就去做，想歇着就歇着，也不必报备（天色渐渐沉下来了）",
+				"</world-facts>",
+			].join("\
+");
+		try {
+			const first = await deliver(db, sid, projectPath, userMessage(prompt(1), 1), "entry-idle-1");
+			expect(first).toContain(`- #${rain.id} (SEMANTIC_MEMORY)`);
+			expect(first).toContain(rain.content);
+			expect(first).not.toContain(lowRain.content);
+			expect(first).not.toContain(unrelated.content);
+			expect(first.match(/<memory-recall>/gu)?.length ?? 0).toBe(1);
+			expect(first.match(/^- #/gmu)?.length ?? 0).toBe(1);
+
+			const second = await deliver(db, sid, projectPath, userMessage(prompt(2), 2), "entry-idle-2");
+			expect(second).not.toContain(rain.content);
+			expect(second).not.toContain("<memory-recall>");
+
+			const visibleOnly = sessionId("idle-visible");
+			const hidden = await deliver(
+				db,
+				visibleOnly,
+				projectPath,
+				userMessage(prompt(3), 3),
+				"entry-idle-visible",
+				{ visibleMemoryIds: new Set([rain.id]) },
+			);
+			expect(hidden).not.toContain(rain.content);
+			expect(hidden).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("recalls one high-importance memory from partner_presence_edge gift cues", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-gift`;
+		const sid = sessionId("gift");
+		const gift = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "上回收下你送的小礼物，她把包装纸折好夹进了抽屉。",
+			importance: 86,
+		});
+		const lowGift = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "你送的小礼物盒子有点沉。",
+			importance: 45,
+		});
+		const unrelated = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "农舍门口总摆着一双旧雨靴。",
+			importance: 92,
+		});
+		const msg = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 3，刚刚更新） 10:00（上午）；1年第5天 春季；天气：晴天；位置: 农场",
+				"同伴动态: 玩家走近，手里递来一份小礼物",
+				"</world-state>",
+				"<execution-result>gift_accepted</execution-result>",
+				"<world-facts>",
+				"- 10:00 你刚顺眼留意到同伴过来了、坐下歇脚了、显出疲态或换了装扮（见下方[同伴动态]）；觉得自然就顺口搭半句或点个头，不想说话静默结束即可",
+				"</world-facts>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const text = await deliver(db, sid, projectPath, msg, "entry-gift-1");
+			expect(text).toContain(`- #${gift.id} (INTERACTION_EPISODE)`);
+			expect(text).toContain(gift.content);
+			expect(text).not.toContain(lowGift.content);
+			expect(text).not.toContain(unrelated.content);
+			expect(text.match(/<memory-recall>/gu)?.length ?? 0).toBe(1);
+			expect(text.match(/^- #/gmu)?.length ?? 0).toBe(1);
+		} finally {
+			closeQuietly(db);
+		}
 	});
 });

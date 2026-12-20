@@ -547,6 +547,99 @@ export function recallReunionMemory(
     return { anchor: unseen, allVisible: false };
 }
 
+/**
+ * ONE HIGH-IMPORTANCE MEMORY WHOSE OWN WORDS MEET A TURN'S DELIVERED CUES.
+ *
+ * <p>
+ * The world-drive turns (`idle_intention`, `partner_presence_edge`) carry no player question: they are
+ * the moments the companion is free to notice the environment, the hour, the player arriving, or a
+ * gift. This lane answers those cues from the highest-importance standing facts, but only among rows
+ * not already voiced in this session. The caller owns once-per-session voiced state; this function
+ * only applies the pool's own gates and the cue match.
+ * </p>
+ */
+const WORLD_DRIVE_CUE_STOP_BIGRAMS = new Set([
+    "今天",
+    "现在",
+    "这里",
+    "那里",
+    "我们",
+    "你们",
+    "他们",
+    "什么",
+    "怎么",
+    "可以",
+    "好的",
+    "因为",
+    "所以",
+    "一个",
+    "一下",
+    "时候",
+    "已经",
+    "还有",
+]);
+
+function worldDriveCueTokens(cues: readonly string[]): string[] {
+    const tokens = new Set<string>();
+    for (const cue of cues) {
+        for (const run of cue.match(/\p{Script=Han}+/gu) ?? []) {
+            if (run.length <= 2) {
+                if (!WORLD_DRIVE_CUE_STOP_BIGRAMS.has(run)) tokens.add(run);
+                continue;
+            }
+            for (let index = 0; index <= run.length - 2; index += 1) {
+                const token = run.slice(index, index + 2);
+                if (!WORLD_DRIVE_CUE_STOP_BIGRAMS.has(token)) tokens.add(token);
+            }
+        }
+        for (const word of cue.match(/[A-Za-z0-9_]{3,}/gu) ?? []) tokens.add(word.toLowerCase());
+    }
+    return [...tokens];
+}
+
+export function recallHighImportanceMemoryForCues(
+    db: Database,
+    projectPath: string,
+    cues: readonly string[],
+    minImportance: number,
+    excludeIds?: ReadonlySet<number> | null,
+    limit = 1,
+): Memory[] {
+    if (cues.length === 0 || limit <= 0) return [];
+    const tokens = worldDriveCueTokens(cues);
+    if (tokens.length === 0) return [];
+    const rows = db
+        .prepare(
+            `SELECT ${getMemorySelectColumns(db)} FROM memories
+              WHERE project_path = ?
+                AND status IN ('active', 'permanent')
+                AND (expires_at IS NULL OR expires_at > ?)
+                AND category IN ('SEMANTIC_MEMORY', 'INTERACTION_EPISODE')
+                AND COALESCE(importance, 50) >= ?
+                AND instr(content, '<') = 0
+              ORDER BY importance DESC, updated_at DESC, id ASC
+              LIMIT 200`,
+        )
+        .all(projectPath, Date.now(), minImportance) as unknown[];
+    const scored: Array<{ memory: Memory; hits: number }> = [];
+    for (const row of rows) {
+        if (!isMemoryRow(row)) continue;
+        const memory = toMemory(row);
+        if (excludeIds?.has(memory.id) === true) continue;
+        const content = memory.content.toLowerCase();
+        let hits = 0;
+        for (const token of tokens) if (content.includes(token)) hits += 1;
+        if (hits > 0) scored.push({ memory, hits });
+    }
+    scored.sort(
+        (left, right) =>
+            right.hits - left.hits ||
+            right.memory.importance - left.memory.importance ||
+            right.memory.id - left.memory.id,
+    );
+    return scored.slice(0, limit).map((entry) => entry.memory);
+}
+
 export function searchMemoriesFTSUnion(
     db: Database,
     projectPaths: readonly string[],
