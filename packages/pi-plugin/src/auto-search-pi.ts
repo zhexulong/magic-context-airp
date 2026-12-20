@@ -963,8 +963,8 @@ const WORLD_DRIVE_TURN_PATTERNS: readonly Readonly<{
 	kind: "idle_intention" | "partner_presence_edge";
 	pattern: RegExp;
 }>[] = Object.freeze([
-	{ kind: "idle_intention", pattern: /\bidle_intention\b|眼下没人等你回话/u },
-	{ kind: "partner_presence_edge", pattern: /\bpartner_presence_edge\b|你刚顺眼留意到同伴过来了/u },
+	{ kind: "idle_intention", pattern: /\bidle_intention\b|空闲时段|眼下没人等你回话/u },
+	{ kind: "partner_presence_edge", pattern: /\bpartner_presence_edge\b|同伴动态变化|你刚顺眼留意到同伴过来了/u },
 ]);
 
 function detectWorldDriveTurnKind(rawText: string): "idle_intention" | "partner_presence_edge" | null {
@@ -989,7 +989,7 @@ function extractWorldDriveRecallCues(rawText: string): string[] {
 	for (const rawLine of facts.split("\n")) {
 		const line = rawLine.trim();
 		if (line.length === 0) continue;
-		if (/眼下没人等你回话|你刚顺眼留意到同伴过来了/u.test(line)) {
+		if (/空闲时段|同伴动态变化|眼下没人等你回话|你刚顺眼留意到同伴过来了/u.test(line)) {
 			for (const cue of line.matchAll(/（([^）]*)）/gu)) {
 				if ((cue[1] ?? "").trim().length > 0) cues.add(cue[1].trim());
 			}
