@@ -2306,6 +2306,23 @@ describe("reunion-greeting recall", () => {
 			const [afterInjection] = getOngoingNotes(db, projectPath);
 			expect(afterInjection?.id).toBe(written.id);
 			expect(afterInjection?.voicedSessionId).toBeNull();
+			const toolFactsFollow = [
+				userMessage(
+					"<world-state>\n世界（revision 2，刚刚更新） 12:00；1年第8天 春季；天气：雨天；位置: 农场\n</world-state>",
+					11,
+				),
+				assistantMessage("先清这块地。", 12),
+				userMessage("<world-facts>\n- cut_weeds 没做成\n</world-facts>", 13),
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: toolFactsFollow,
+				options: optionsFor(projectPath),
+			});
+			expect(textOf(toolFactsFollow[2])).toContain("ONGOING_NOTE");
+			const [afterToolFacts] = getOngoingNotes(db, projectPath);
+			expect(afterToolFacts?.voicedSessionId).toBeNull();
 			const worldStateOnly = [
 				assistantMessage("这台熔炉放得正好。", 21),
 				userMessage(

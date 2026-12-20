@@ -296,11 +296,32 @@ function assistantOutputText(messages: readonly AgentMessage[]): string {
 	return parts.join("\n");
 }
 
+function userSensoryText(message: AgentMessage): string {
+	const candidate = message as { role?: unknown; content?: unknown };
+	if (candidate?.role !== "user") return "";
+	if (typeof candidate.content === "string") return candidate.content;
+	if (!Array.isArray(candidate.content)) return "";
+	return (candidate.content as Array<{ type?: unknown; text?: unknown }>)
+		.filter((part) => part?.type === "text" && typeof part.text === "string")
+		.map((part) => part.text as string)
+		.join("\n");
+}
+
+function sensoryRecallSourceText(messages: readonly AgentMessage[], currentRawText: string): string {
+	if (sensoryRecallTermsFromDeliveredText(currentRawText).length > 0) return currentRawText;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const text = userSensoryText(messages[index]);
+		if (sensoryRecallTermsFromDeliveredText(text).length > 0) return text;
+	}
+	return currentRawText;
+}
+
 function recallUnvoicedOngoingNotesForSensoryText(args: {
 	db: Database;
 	sessionId: string;
 	projectPath: string;
 	rawText: string;
+	messages: readonly AgentMessage[];
 	assistantText: string;
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
@@ -326,7 +347,7 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 	}
 	unvoiced = unvoiced.filter((note) => !mentioned.has(note.id));
 	if (unvoiced.length === 0) return [];
-	const terms = sensoryRecallTermsFromDeliveredText(args.rawText);
+	const terms = sensoryRecallTermsFromDeliveredText(sensoryRecallSourceText(args.messages, args.rawText));
 	if (terms.length === 0) return [];
 	return unvoiced
 		.filter((note) => {
@@ -340,7 +361,7 @@ function ongoingSensoryNoteHits(notes: readonly Note[]): readonly { id: number; 
 	return notes.map((note) => ({
 		id: note.id,
 		category: "ONGOING_NOTE",
-		content: `${note.content}（心里正好惦记着这件小事；眼前这场雨/景致对上时，若觉得自然就顺口轻声带半句，不用照念，也别刻意硬提）`,
+		content: `${note.content}（心里正好惦记着这件小事；眼前这场雨/景致正对上时，这回合只要开口说话就顺口轻声带半句——不用照念原句，也别等忙完）`,
 	}));
 }
 
@@ -1375,6 +1396,7 @@ export async function runAutoSearchHintForPi(args: {
 							sessionId,
 							projectPath: options.projectPath,
 							rawText: rawPartsText,
+							messages,
 							assistantText: assistantOutputText(messages),
 						});
 						const sensoryBlock = buildOngoingInlineRecallBlock(ongoingSensoryNoteHits(sensoryNotes));
@@ -1428,6 +1450,7 @@ export async function runAutoSearchHintForPi(args: {
 						sessionId,
 						projectPath: options.projectPath,
 						rawText: rawPartsText,
+						messages,
 						assistantText: assistantOutputText(messages),
 					});
 					const historyHits =
