@@ -361,7 +361,7 @@ function ongoingSensoryNoteHits(notes: readonly Note[]): readonly { id: number; 
 	return notes.map((note) => ({
 		id: note.id,
 		category: "ONGOING_NOTE",
-		content: `${note.content}（心里正好惦记着这件小事；眼前这场雨/景致正对上时，这回合只要开口说话就顺口轻声带半句——不用照念原句，也别等忙完）`,
+		content: `${note.content}（心里正惦记着这件小事，眼前这场雨/景致正对上：这回合只要开口说话，就先自然带出这半句，再聊别的，别只报任务进度；不用照念原句。若不发言，留到下次）`,
 	}));
 }
 
