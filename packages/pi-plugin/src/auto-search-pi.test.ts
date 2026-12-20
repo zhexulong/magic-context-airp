@@ -2306,6 +2306,22 @@ describe("reunion-greeting recall", () => {
 			const [afterInjection] = getOngoingNotes(db, projectPath);
 			expect(afterInjection?.id).toBe(written.id);
 			expect(afterInjection?.voicedSessionId).toBeNull();
+			const worldStateOnly = [
+				assistantMessage("这台熔炉放得正好。", 21),
+				userMessage(
+					"<world-state>\n世界（revision 2，刚刚更新） 12:00；1年第8天 春季；天气：雨天；位置: 农场\n</world-state>",
+					22,
+				),
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: worldStateOnly,
+				options: optionsFor(projectPath),
+			});
+			expect(textOf(worldStateOnly[1])).toContain("ONGOING_NOTE");
+			const [afterWorldStateUnspoken] = getOngoingNotes(db, projectPath);
+			expect(afterWorldStateUnspoken?.voicedSessionId).toBeNull();
 			const unspokenFollow = [
 				assistantMessage("这台熔炉放得正好。", 2),
 				userMessage(
@@ -2323,8 +2339,11 @@ describe("reunion-greeting recall", () => {
 			const [afterUnspoken] = getOngoingNotes(db, projectPath);
 			expect(afterUnspoken?.voicedSessionId).toBeNull();
 			const follow = [
-				assistantMessage("来，先喝口热姜茶暖暖手吧。", 4),
-				userMessage("今天先歇一会儿吧", 5),
+				assistantMessage("来，先喝口热姜茶暖暖手吧。", 41),
+				userMessage(
+					"<world-state>\n世界（revision 3，刚刚更新） 12:20；1年第8天 春季；天气：雨天；位置: 农场\n</world-state>",
+					42,
+				),
 			];
 			await runAutoSearchHintForPi({
 				db,
@@ -2334,6 +2353,7 @@ describe("reunion-greeting recall", () => {
 			});
 			const [afterSpeech] = getOngoingNotes(db, projectPath);
 			expect(afterSpeech?.voicedSessionId).toBe(sid);
+			expect(textOf(follow[1])).not.toContain("ONGOING_NOTE");
 		} finally {
 			if (previousSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
 			else process.env.GAMEBUDDY_SAVE_ID = previousSaveId;

@@ -336,6 +336,14 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 		.slice(0, 1);
 }
 
+function ongoingSensoryNoteHits(notes: readonly Note[]): readonly { id: number; category: string; content: string }[] {
+	return notes.map((note) => ({
+		id: note.id,
+		category: "ONGOING_NOTE",
+		content: `${note.content}（心里正好惦记着这件小事；眼前这场雨/景致对上时，若觉得自然就顺口轻声带半句，不用照念，也别刻意硬提）`,
+	}));
+}
+
 function buildOngoingInlineRecallBlock(
 	memories: readonly { id: number; category: string; content: string }[],
 ): string {
@@ -1362,6 +1370,45 @@ export async function runAutoSearchHintForPi(args: {
 							text: "",
 							skipReason: scene.reason,
 						});
+						const sensoryNotes = recallUnvoicedOngoingNotesForSensoryText({
+							db,
+							sessionId,
+							projectPath: options.projectPath,
+							rawText: rawPartsText,
+							assistantText: assistantOutputText(messages),
+						});
+						const sensoryBlock = buildOngoingInlineRecallBlock(ongoingSensoryNoteHits(sensoryNotes));
+						if (sensoryBlock) {
+							const payload = `\n\n${sensoryBlock}`;
+							args.passGuard?.assert();
+							const outcome = persistAutoSearchDecision(
+								db,
+								sessionId,
+								{
+									messageId: userMsgId,
+									decision: "hint",
+									text: payload,
+								},
+								startedAt,
+							);
+							args.passGuard?.assert();
+							if (outcome === null) {
+								void persistAutoSearchSkip(db, sessionId, userMsgId);
+								return messages;
+							}
+							if (!outcome.ok) return messages;
+							if (outcome.decision.decision === "hint") {
+								if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
+									emitMemoryRecallObservation(sessionId, {
+										messageId: userMsgId,
+										mode: "ongoing_fts5",
+										text: outcome.decision.text,
+									});
+								}
+							}
+							sessionLog(sessionId, `auto-search: attached sensory ongoing note recall to ${userMsgId}`);
+							return messages;
+						}
 						await writeNoHintAndReconcile(SCENE_CUE_NO_HINT_REASONS[scene.reason]);
 						return messages;
 					}
@@ -1394,11 +1441,7 @@ export async function runAutoSearchHintForPi(args: {
 								)
 							: [];
 					const ftsHits = [
-						...sensoryNotes.map((note) => ({
-							id: note.id,
-							category: "ONGOING_NOTE",
-							content: `${note.content}（心里正好惦记着这件小事；眼前这场雨/景致对上时，若觉得自然就顺口轻声带半句，不用照念，也别刻意硬提）`,
-						})),
+						...ongoingSensoryNoteHits(sensoryNotes),
 						...memoryHits,
 						...historyHits,
 					];
