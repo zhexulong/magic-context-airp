@@ -8,4 +8,6 @@ export interface CtxExpandArgs extends ImitatedReducedArgs {
     verbose?: boolean;
     /** Full untruncated recovery of one message (any role) by its ordinal. */
     message?: number;
+    /** Session id from a ctx_search message hit in the same continuity. */
+    session?: string;
 }

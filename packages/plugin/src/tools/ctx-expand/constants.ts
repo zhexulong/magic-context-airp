@@ -8,6 +8,7 @@ Returns the raw transcript as [N] U:/A: lines, capped at ~15K tokens; an oversiz
 
 Finer recovery:
 - verbose=true lists each message separately with its ordinal and a per-part preview (tool calls with output sizes) so you can pick one.
-- message=N returns that one message in full — every text part and every tool call's complete input and output — from stored history. This is the way back to a tool output you released with ctx_reduce; if the message was deleted from history it says so.`;
+- message=N returns that one message in full — every text part and every tool call's complete input and output — from stored history. This is the way back to a tool output you released with ctx_reduce; if the message was deleted from history it says so.
+- session=<id>: the session id printed by a ctx_search message hit from an earlier session in the same continuity; pass it with message/start/end to expand that hit.`;
 
 export const CTX_EXPAND_TOKEN_BUDGET = 15_000;

@@ -342,6 +342,7 @@ export interface MessageSearchResult {
     messageOrdinal: number;
     messageId: string;
     role: string;
+    sessionId?: string;
     droppedFromContext?: true;
 }
 
@@ -1552,7 +1553,7 @@ function probeDiscriminationWeight(df: number, corpusSize: number): number {
     return 1 / (1 + (IDF_FALLOFF * df) / corpusSize);
 }
 
-function searchMessages(args: {
+type MessageSearchArgs = {
     db: Database;
     sessionId: string;
     query: string;
@@ -1567,7 +1568,30 @@ function searchMessages(args: {
     diagnostics?: UnifiedSearchDiagnostics;
     dateRange: InclusiveDateRange | null;
     capture?: { limit: number; results: MessageSearchResult[] };
-}): MessageSearchResult[] {
+};
+
+function continuitySearchSessions(db: Database, sessionId: string): string[] {
+    const current = db
+        .prepare("SELECT project_path FROM session_projects WHERE session_id = ? LIMIT 1")
+        .get(sessionId) as { project_path?: unknown } | undefined;
+    if (typeof current?.project_path !== "string" || current.project_path.length === 0) {
+        return [sessionId];
+    }
+    const rows = db
+        .prepare("SELECT DISTINCT session_id FROM session_projects WHERE project_path = ?")
+        .all(current.project_path) as Array<{ session_id?: unknown }>;
+    const sessions = [sessionId];
+    const seen = new Set(sessions);
+    for (const row of rows) {
+        if (typeof row.session_id !== "string" || row.session_id.length === 0 || seen.has(row.session_id)) continue;
+        seen.add(row.session_id);
+        sessions.push(row.session_id);
+        if (sessions.length >= 32) break;
+    }
+    return sessions;
+}
+
+function searchMessagesInSession(args: MessageSearchArgs): MessageSearchResult[] {
     return withMessageFtsSessionFilter(args.db, args.sessionId, (sessionFirst) =>
         mergeCjkMessageMatches(
             searchMessagesInSnapshot(args, sessionFirst),
@@ -1575,7 +1599,6 @@ function searchMessages(args: {
                 db: args.db,
                 sessionId: args.sessionId,
                 query: args.query,
-                // The lane's own cutoff: a message above it is the live tail the model can still read directly.
                 maxOrdinal:
                     args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null,
                 limit: args.limit,
@@ -1583,8 +1606,43 @@ function searchMessages(args: {
                 sessionFirst,
             }),
             args.limit,
+            args.sessionId,
         ),
     );
+}
+
+function searchMessages(args: MessageSearchArgs): MessageSearchResult[] {
+    const sessions = continuitySearchSessions(args.db, args.sessionId);
+    const currentResults = searchMessagesInSession(args);
+    if (sessions.length === 1) return currentResults;
+    const merged: MessageSearchResult[] = [...currentResults];
+    const seen = new Set(currentResults.map((result) => `${result.sessionId}:${result.messageId}`));
+    for (const sessionId of sessions.slice(1)) {
+        const otherResults = searchMessagesInSession({
+            ...args,
+            sessionId,
+            maxOrdinal: undefined,
+            includeDroppedTailMessages: false,
+            diagnostics: undefined,
+            capture: undefined,
+        });
+        for (const result of otherResults) {
+            const key = `${result.sessionId}:${result.messageId}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push(result);
+        }
+    }
+    const ranked = merged
+        .map((result, index) => ({ result, index }))
+        .sort((left, right) => right.result.score - left.result.score || left.index - right.index)
+        .slice(0, args.capture?.limit ?? args.limit)
+        .map(({ result }, rank, list) => ({
+            ...result,
+            score: linearDecayScore(rank, list.length),
+        }));
+    if (args.capture) args.capture.results = ranked.slice(0, args.capture.limit);
+    return ranked.slice(0, args.limit);
 }
 
 /**
@@ -1602,6 +1660,7 @@ function mergeCjkMessageMatches(
     lexical: readonly MessageSearchResult[],
     cjk: readonly MessageCjkMatch[],
     limit: number,
+    sessionId: string,
 ): MessageSearchResult[] {
     if (cjk.length === 0) return lexical as MessageSearchResult[];
     const seen = new Set(lexical.map((result) => result.messageOrdinal));
@@ -1616,6 +1675,7 @@ function mergeCjkMessageMatches(
             messageOrdinal: row.messageOrdinal,
             messageId: row.messageId,
             role: row.role,
+            sessionId,
         });
     }
     const sliced = merged.slice(0, limit);
@@ -1699,6 +1759,7 @@ function searchMessagesInSnapshot(
                     messageOrdinal: row.messageOrdinal,
                     messageId: row.messageId,
                     role: row.role,
+                    sessionId: args.sessionId,
                     ...(includeDroppedTailMessages && cutoff !== null && row.messageOrdinal > cutoff
                         ? { droppedFromContext: true }
                         : {}),
@@ -1823,6 +1884,7 @@ function searchMessagesInSnapshot(
             messageOrdinal: entry.row.messageOrdinal,
             messageId: entry.row.messageId,
             role: entry.row.role,
+            sessionId: args.sessionId,
             ...(includeDroppedTailMessages && cutoff !== null && entry.row.messageOrdinal > cutoff
                 ? { droppedFromContext: true as const }
                 : {}),
@@ -3015,8 +3077,14 @@ function formatUnifiedSearchResult(
         ? result.messageOrdinal
         : Math.max(1, result.messageOrdinal - 3);
     const expandEnd = result.droppedFromContext ? result.messageOrdinal : result.messageOrdinal + 3;
+    const sessionRef =
+        result.sessionId === undefined || result.sessionId === currentSessionId
+            ? ""
+            : `, session=${result.sessionId}`;
+    const sessionSuffix =
+        result.sessionId === undefined ? "" : ` session=${result.sessionId}`;
     return [
-        `[${index}] [message] score=${result.score.toFixed(2)} ordinal=${result.messageOrdinal} range=${expandStart}-${expandEnd} role=${result.role}${result.droppedFromContext ? ` (dropped from context; recover with ctx_expand(message=${result.messageOrdinal}))` : ""}`,
+        `[${index}] [message] score=${result.score.toFixed(2)} ordinal=${result.messageOrdinal} range=${expandStart}-${expandEnd} role=${result.role}${sessionSuffix}${result.droppedFromContext ? ` (dropped from context; recover with ctx_expand(message=${result.messageOrdinal}${sessionRef}))` : ""}`,
         result.content,
     ].join("\n");
 }
