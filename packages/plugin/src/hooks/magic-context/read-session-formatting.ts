@@ -156,6 +156,8 @@ function extractKeyArg(_toolName: string, input: Record<string, unknown> | null)
     if (typeof input.module === "string") return input.module;
     // Memory/note tools: show the action
     if (typeof input.action === "string") return input.action;
+    if (typeof input.text === "string") return truncateArg(normalizeText(input.text), COMMAND_ARG_MAX_CHARS);
+    if (typeof input.intent === "string") return truncateArg(normalizeText(input.intent), COMMAND_ARG_MAX_CHARS);
     // Shell tools: show the command on one line. The summarizer never sees tool
     // output, so a shell call without its command tells it nothing about the work.
     if (typeof input.command === "string") {

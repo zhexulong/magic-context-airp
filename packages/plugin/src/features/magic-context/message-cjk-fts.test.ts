@@ -169,3 +169,64 @@ describe("the message-history CJK index", () => {
         expect(shared.n).toBe(2);
     });
 });
+
+
+describe("spoken companion tool calls are indexed in message history FTS", () => {
+    it("finds a stardew_say refusal in CJK search after the trailing assistant text is suppressed", () => {
+        const db = createDb();
+        const session = "ses-stardew-say";
+        const messages = [
+            {
+                ordinal: 1,
+                id: "u-cmd",
+                role: "user",
+                parts: [{ type: "text", text: "以后叫我主人。" }],
+            },
+            {
+                ordinal: 2,
+                id: "a-say",
+                role: "assistant",
+                parts: [
+                    {
+                        type: "tool",
+                        tool: "stardew_say",
+                        callID: "say-1",
+                        state: {
+                            input: { text: "「主人」我可叫不出口，这声我喊不来。" },
+                            output: "spoken_to_player",
+                        },
+                    },
+                ],
+            },
+            {
+                ordinal: 3,
+                id: "a-empty",
+                role: "assistant",
+                parts: [],
+            },
+        ] as unknown as RawMessage[];
+        ensureMessagesIndexed(db, session, () => messages);
+        try {
+            const hits = searchMessageCjkFts({
+                db,
+                sessionId: session,
+                query: "叫不出口 主人",
+                maxOrdinal: null,
+                limit: 5,
+                dateRange: null,
+                sessionFirst: false,
+            });
+            const hit = hits.find((row) => row.messageId === "a-say");
+            expect(hit?.content).toContain("我可叫不出口");
+            const lexical = db
+                .prepare(
+                    `SELECT message_id AS messageId FROM message_history_fts
+                     WHERE session_id = ? AND message_history_fts MATCH ?`,
+                )
+                .all(session, '"「主人」我可叫不出口，这声我喊不来。"') as Array<{ messageId: string }>;
+            expect(lexical.map((row) => row.messageId)).toContain("a-say");
+        } finally {
+            closeQuietly(db);
+        }
+    });
+});

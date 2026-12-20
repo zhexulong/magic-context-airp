@@ -523,6 +523,27 @@ export function clearIndexedMessages(db: Database, sessionId: string): void {
     logSlowWriteTransaction("message_index_clear", transactionStartedAt);
 }
 
+const SPOKEN_TOOL_NAMES = new Set(["stardew_say", "stardew_send_multiplayer_chat"]);
+
+function extractAssistantIndexableTexts(parts: unknown[]): string[] {
+    const texts: string[] = [];
+    for (const part of parts) {
+        if (part === null || typeof part !== "object") continue;
+        const p = part as Record<string, unknown>;
+        if (p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0) {
+            texts.push(p.text.trim());
+            continue;
+        }
+        if (p.type !== "tool" || typeof p.tool !== "string" || !SPOKEN_TOOL_NAMES.has(p.tool)) continue;
+        const state = p.state as Record<string, unknown> | null;
+        const input = state && typeof state === "object" ? (state.input as Record<string, unknown> | null) : null;
+        if (input && typeof input === "object" && typeof input.text === "string" && input.text.trim().length > 0) {
+            texts.push(input.text.trim());
+        }
+    }
+    return texts;
+}
+
 export function getIndexableContent(role: string, parts: unknown[]): string {
     if (role === "user") {
         if (!hasMeaningfulUserText(parts)) {
@@ -538,7 +559,7 @@ export function getIndexableContent(role: string, parts: unknown[]): string {
     }
 
     if (role === "assistant") {
-        return extractTexts(parts)
+        return extractAssistantIndexableTexts(parts)
             .map(removeTaskNotifications)
             .map(removeSystemReminders)
             .map(normalizeIndexText)

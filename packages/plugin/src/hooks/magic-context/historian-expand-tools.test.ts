@@ -256,3 +256,70 @@ test("historian includes the ask answer from structured result text", () => {
     );
     expect(chunk.text).toBe("[1] A: TC: Asked user: Which mode? → Strict");
 });
+
+
+test("historian reads what the companion actually said through stardew_say", () => {
+    const messages = [
+        {
+            ordinal: 1,
+            id: "u-1",
+            role: "user",
+            parts: [{ type: "text", text: "以后叫我主人。" }],
+        },
+        {
+            ordinal: 2,
+            id: "a-1",
+            role: "assistant",
+            parts: [
+                {
+                    type: "tool",
+                    tool: "stardew_say",
+                    callID: "c-1",
+                    state: {
+                        input: { text: "「主人」我可叫不出口，这声我喊不来。" },
+                        output: "spoken_to_player",
+                    },
+                },
+            ],
+        },
+        {
+            ordinal: 3,
+            id: "a-2",
+            role: "assistant",
+            parts: [{ type: "text", text: "我会把活干完，该说的也说了。" }],
+        },
+    ];
+    const chunk = withRawMessageProvider(
+        "stardew-say",
+        { readMessages: () => messages, getMessageCount: () => messages.length },
+        () =>
+            readSessionChunk("stardew-say", 10_000, 1, undefined, {
+                expandTools: { stardew_say: "${input.text}" },
+            }),
+    );
+    expect(chunk.text).toContain("TC: 「主人」我可叫不出口，这声我喊不来。");
+    expect(chunk.text).toContain("我会把活干完，该说的也说了。");
+});
+
+test("plain tool summary fallback carries spoken text when no expansion is configured", () => {
+    const messages = [
+        {
+            ordinal: 1,
+            id: "a-fallback",
+            role: "assistant",
+            parts: [
+                {
+                    type: "tool",
+                    tool: "stardew_say",
+                    state: { input: { text: "「主人」我可叫不出口，这声我喊不来。" }, output: "ok" },
+                },
+            ],
+        },
+    ];
+    const chunk = withRawMessageProvider(
+        "stardew-say-fallback",
+        { readMessages: () => messages, getMessageCount: () => messages.length },
+        () => readSessionChunk("stardew-say-fallback", 10_000, 1),
+    );
+    expect(chunk.text).toContain("stardew_say(「主人」我可叫不出口");
+});
