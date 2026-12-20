@@ -772,6 +772,43 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(stillActive[0]?.content).toBe("今天记得把答应修的木箱带过去。");
     });
 
+    test("applyReflectNoteActions dedupes save-scoped notes when a later reflect pass has no save_id", () => {
+        const database = freshDb();
+        const first = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "你今晚心里堵得慌，话也少，我进屋时那份沉还压着，没敢多问。",
+            ongoingKind: "aftermath",
+            saveId: "447088730",
+            writtenAtTotalDays: 5,
+        });
+        const thought = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "你进城那天要是真剩我一人在农场，我八成会在河边多坐一会儿。",
+            ongoingKind: "personal_thought",
+            saveId: "447088730",
+            writtenAtTotalDays: 5,
+        });
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "你今晚那份堵我进屋时还压着，明天我打算先不多话，看你神色再说。",
+                    ongoingKind: "aftermath",
+                },
+                {
+                    action: "open",
+                    content: "想着等木料凑够把厨房扩出来，下雨天就有灶台给你烧那壶热姜茶了。",
+                    ongoingKind: "personal_thought",
+                },
+            ],
+            { saveId: null, totalDays: 6 },
+        );
+        const active = getOngoingNotes(database, PROJECT, { status: "active" });
+        expect(active.map((note) => note.id).sort()).toEqual([first.id, thought.id].sort());
+    });
+
     test("areNearDuplicateStatements normalizes punctuation and spaces before comparing", async () => {
         const { areNearDuplicateStatements } = await import("./retrospective-learnings");
         expect(

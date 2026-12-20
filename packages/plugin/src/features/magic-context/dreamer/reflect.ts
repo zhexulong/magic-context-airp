@@ -274,14 +274,11 @@ export function applyReflectNoteActions(
             : Number.isFinite(envTotalDays) && envTotalDays > 0
               ? Math.trunc(envTotalDays)
               : null;
-    const active = getOngoingNotes(db, projectIdentity, {
-        ...(saveId === null ? { saveId: null } : { saveId }),
-    });
-    const recentDismissedThoughts = getOngoingNotes(db, projectIdentity, {
-        status: "dismissed",
-        ...(saveId === null ? { saveId: null } : { saveId }),
-    })
-        .filter((note) => note.ongoingKind === "personal_thought")
+    const inScope = (note: { saveId: string | null }): boolean =>
+        saveId === null || note.saveId === null || note.saveId === saveId;
+    const active = getOngoingNotes(db, projectIdentity, { status: "active" }).filter(inScope);
+    const recentDismissedThoughts = getOngoingNotes(db, projectIdentity, { status: "dismissed" })
+        .filter((note) => note.ongoingKind === "personal_thought" && inScope(note))
         .slice(-20);
     for (const item of actions) {
         if (item.action === "close") {
