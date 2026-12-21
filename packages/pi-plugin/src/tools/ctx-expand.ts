@@ -39,6 +39,7 @@ import {
 	renderSearchArchive,
 	unresolvedLiveTailRefusal,
 } from "@magic-context/core/tools/ctx-expand/search-archive";
+import { resolveExpandSessionId } from "@magic-context/core/tools/ctx-expand/session";
 import { unwrapImitatedReducedArgs } from "@magic-context/core/tools/unwrap-imitated-reduced-args";
 import { type Static, Type } from "typebox";
 import {
@@ -85,6 +86,12 @@ const ParamsSchema = Type.Object(
 					"Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone.",
 			}),
 		),
+		session: Type.Optional(
+			Type.String({
+				description:
+					"Session id from a ctx_search message hit in the same continuity; pair with message/start/end.",
+			}),
+		),
 	},
 	{ additionalProperties: true },
 );
@@ -128,10 +135,45 @@ export function createCtxExpandTool(
 				end: "number",
 				verbose: "boolean",
 				message: "number",
+				session: "string",
 			});
-			const sessionId = ctx.sessionManager.getSessionId();
-			if (!sessionId) {
+			const currentSessionId = ctx.sessionManager.getSessionId();
+			if (!currentSessionId) {
 				return err("Error: no active Pi session.");
+			}
+			const resolvedSession = resolveExpandSessionId(
+				deps.db,
+				currentSessionId,
+				params.session,
+			);
+			if (resolvedSession.kind === "error") {
+				return err(resolvedSession.message);
+			}
+			const sessionId = resolvedSession.sessionId;
+			if (sessionId !== currentSessionId) {
+				const mode = resolveCtxExpandMode(params, "positive");
+				if (mode.kind === "error") {
+					return err(mode.message);
+				}
+				if (mode.kind === "tag") {
+					return err(
+						"Error: tag expansion is only available in the current session; use start/end or message with session=<id>.",
+					);
+				}
+				const start = mode.kind === "message" ? mode.message : mode.start;
+				const end = mode.kind === "message" ? mode.message : mode.end;
+				const archived = renderSearchArchive(
+					deps.db,
+					sessionId,
+					start,
+					end,
+					CTX_EXPAND_TOKEN_BUDGET,
+					true,
+				);
+				if (archived) return ok(archived);
+				return ok(
+					`No messages found in range ${start}-${end} in session ${sessionId}. The range may be outside that session's search archive.`,
+				);
 			}
 
 			// All raw reads go through the shared provider-aware helpers, so

@@ -466,3 +466,72 @@ it("leaves a background reader's raw-message provider in place", async () => {
 		db.close();
 	}
 });
+
+
+describe("Pi ctx_expand cross-session archive reads", () => {
+	it("expands a ctx_search hit from an earlier session in the same continuity", async () => {
+		const db = createTestDb();
+		const currentSessionId = "ses-pi-cross-current";
+		const previousSessionId = "ses-pi-cross-previous";
+		const foreignSessionId = "ses-pi-cross-foreign";
+		const ctx = fakeContext(
+			currentSessionId,
+			process.cwd(),
+			["current-live"],
+			[userMessage("current live text", 1)],
+		);
+		try {
+			for (const [sessionId, projectPath] of [
+				[currentSessionId, "dir:continuity-one"],
+				[previousSessionId, "dir:continuity-one"],
+				[foreignSessionId, "dir:continuity-other"],
+			]) {
+				db.prepare(
+					"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, 1)",
+				).run(sessionId, projectPath);
+			}
+			db.prepare(
+				"INSERT INTO message_history_fts(session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
+			).run(previousSessionId, 54, "prev-user", "user", "昨天钓到一条太阳鱼。");
+			db.prepare(
+				"INSERT INTO message_history_fts(session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
+			).run(previousSessionId, 55, "prev-assistant", "assistant", "记得，还捡了块亮晶晶的石头。");
+
+			const expand = createCtxExpandTool({ db });
+			const expanded = await expand.execute(
+				"expand-cross",
+				{ start: 54, end: 55, verbose: true, session: previousSessionId },
+				new AbortController().signal,
+				undefined,
+				ctx as never,
+			);
+			expect(expanded.isError).toBeUndefined();
+			const text = textOf(expanded);
+			expect(text).toStartWith("From the search archive:");
+			expect(text).toContain("[54] U: 昨天钓到一条太阳鱼。");
+			expect(text).toContain("[55] A: 记得，还捡了块亮晶晶的石头。");
+			expect(text).not.toContain("current live text");
+
+			const single = await expand.execute(
+				"expand-cross-message",
+				{ message: 54, session: previousSessionId },
+				new AbortController().signal,
+				undefined,
+				ctx as never,
+			);
+			expect(textOf(single)).toContain("[54] U: 昨天钓到一条太阳鱼。");
+
+			const foreign = await expand.execute(
+				"expand-foreign",
+				{ start: 54, end: 55, session: foreignSessionId },
+				new AbortController().signal,
+				undefined,
+				ctx as never,
+			);
+			expect(foreign.isError).toBe(true);
+			expect(textOf(foreign)).toContain("not in this session's continuity");
+		} finally {
+			db.close();
+		}
+	});
+});

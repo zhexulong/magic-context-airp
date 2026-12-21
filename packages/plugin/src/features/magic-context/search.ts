@@ -3143,9 +3143,17 @@ export function formatSearchResults(
         formatUnifiedSearchResult(result, index + 1, currentSessionId),
     );
     if (diagnosticLines.length > 0) bodyParts.push(diagnosticLines.join("\n"));
+    const hasCrossSessionHit = results.some(
+        (result) =>
+            result.source === "message" &&
+            result.sessionId !== undefined &&
+            result.sessionId !== currentSessionId,
+    );
     if (results.some((result) => result.source === "message" || result.source === "compartment")) {
         bodyParts.push(
-            "Use ctx_expand(start, end) with the range from any message result above to read the conversation context. If the host no longer holds those messages, ctx_expand returns indexed text from the search archive only, with no surrounding messages or tool output.",
+            hasCrossSessionHit
+                ? "Use ctx_expand(start, end, session=<session-id>) with the range and session id printed on any cross-session message result above to read that earlier session's conversation context; within this session omit session=. If the host no longer holds those messages, ctx_expand returns indexed text from the search archive only, with no surrounding messages or tool output."
+                : "Use ctx_expand(start, end) with the range from any message result above to read the conversation context. If the host no longer holds those messages, ctx_expand returns indexed text from the search archive only, with no surrounding messages or tool output.",
         );
     }
     if (

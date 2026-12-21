@@ -57,6 +57,7 @@ describe("continuity-scoped message search", () => {
         expect(hits.find((hit) => hit.messageId === "a-sunfish")?.sessionId).toBe("ses-a");
         const rendered = formatSearchResults("太阳鱼", hits, "ses-b");
         expect(rendered).toContain("session=ses-a");
+        expect(rendered).toContain("ctx_expand(start, end, session=<session-id>)");
     });
 
     it("expands an earlier session's hit with the printed session id and refuses other projects", async () => {
