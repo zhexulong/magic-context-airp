@@ -306,7 +306,7 @@ export function buildRetrospectivePrompt(args: {
     const categories = factCategoriesForDomain(args.memoryDomain);
     const memoryRouteGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? `- Use route="memory" for a durable companion fact or standing arrangement, with category one of ${categories.join(", ")}. A completed activity, a game result, or a one-off joke is not one.`
+            ? `- Use route="memory" for a durable companion fact or standing arrangement, with category one of ${categories.join(", ")}. A completed activity, a game result, or a one-off joke is not one. Keep each SEMANTIC_MEMORY compact: one core habit, preference, ritual or key object in the player's own terms, without scene-setting or attributive padding.`
             : `- Use route="memory" for project-specific agent behavior/rules, with category one of ${categories.join(", ")}.`;
     return `## Task: Retrospective Learning
 
@@ -373,6 +373,10 @@ export function buildReflectPrompt(args: {
         args.memoryDomain === "ongoing-interaction" && openNotes.length > 0
             ? `\n\n### Unresolved hooks currently carried across sessions\n${openNotes.map((line) => `- ${line}`).join("\n")}`
             : "";
+    const semanticGuidance =
+        args.memoryDomain === "ongoing-interaction"
+            ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding."
+            : "";
     const noteOutputGuidance =
         args.memoryDomain === "ongoing-interaction"
             ? `\nIf this conversation leaves an overnight emotional echo (kind="aftermath", 1-day TTL, never a task) and/or at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or resolves one listed above, you may include:\n<notes>\n  <note action="open" kind="aftermath">optional overnight echo (max 1)</note>\n  <note action="open" kind="personal_thought">optional personal thought in your own voice (max 1)</note>\n  <note action="close" match="short substring from the resolved hook above"/>\n</notes>`
@@ -389,7 +393,8 @@ ${categories.join(", ")}
 
 Read the material above as your own memory of this relationship and write only the higher-level durable lines it supports: what you have come to understand about the two of you, durable habits or preferences stated by the player, what you keep having to remember, and what is still unresolved. Keep what is only the two of yours when the conversation actually established it — a nickname you agreed on, a song or phrase one of you taught the other, a small ritual you keep, an object either of you said you treasure — as a durable line in its own right; the completed activity around it stays episodic. Never turn a single joke or a lore dump from another world into your own world, your identity, or a rule about the player: at most it is something they once joked about. Write each learning in the same language as the conversation above (for example, write Chinese if the dialogue is in Chinese), never using role labels like "the player" or "玩家" and preserving shared farm/workflow rules clearly without shifting shared chores onto "you" alone. Do not restate lines already listed under "What you already keep", do not describe a completed activity, and do not describe transient world state.
 
-Return only (plain prose without quotation marks, "..." / “...” / '...'):
+${semanticGuidance ? `${semanticGuidance}
+` : ""}Return only (plain prose without quotation marks, "..." / “...” / '...'):
 <learnings>
   <learning route="memory" category="${categories[0] ?? ""}">one durable line, in your own voice</learning>
 </learnings>${noteOutputGuidance}
