@@ -67,6 +67,8 @@ const EXPLICIT_SEMANTIC_MARKER = [
     /(?:我|咱)(?:已经|也|都)?(?:答应|同意|应下)/u,
     /(?:你|玩家)(?:说(?:过|了)?|告诉我|提过|亲口说)/u,
     /(?:你|玩家)(?:明确)?(?:约定|答应|说好|同意)/u,
+    /(?:约定|约好|说好|定好)[：:][^。！？!?\n]{0,100}(?:都|一律|不|别|留|攒|收着)/u,
+    /(?:往后|以后|今后|从今往后)[^。！？!?\n]{0,100}(?:都|一律|先别|别|不|留|攒|记得)/u,
     /(?:你|玩家|咱们|我们)[^。！？!?\n]{0,10}(?:立下|定下|定好|说定|约定好|约好|商量好|拍板)/u,
     // AN ADDRESS NAME IS THE ANCHOR, not the sentence around it: the real probe's nickname fact names
     // the term after a clause, so adjacency to "叫" is not something to depend on.

@@ -153,6 +153,14 @@ describe("the shapes the real provider probe actually produced", () => {
         expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", "今天你定下先割草，我答应了。")).toBe(false);
     });
 
+    test("admits a durable retention agreement measured in 14b4075a", () => {
+        const first = "MockPlayer 交代：往后小桶里收出来的东西、以及身上的铜矿石和煤炭都先别卖，攒着给他打东西用。";
+        const second = "琥珀与发小约定：铜矿石、煤炭以及小桶做出来的东西都留着不卖，攒下来给他打工具、起设备用。";
+        expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", first)).toBe(true);
+        expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", second)).toBe(true);
+        expect(isOngoingInteractionDurableFactAdmissible("SEMANTIC_MEMORY", "我们今天约好先割草，回头再说。")).toBe(false);
+    });
+
     test("still refuses a report of this afternoon with the same vocabulary", () => {
         expect(
             isOngoingInteractionDurableFactAdmissible(
