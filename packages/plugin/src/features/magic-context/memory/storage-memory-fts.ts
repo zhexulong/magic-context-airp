@@ -341,6 +341,12 @@ export interface MemoryCueRecall {
     documentCount: number;
     /** `df`: how many of those `N` hold the cue's term. */
     documentFrequency: number;
+    /** `df / N` scoped to `targetCategories` when supplied, otherwise equal to `documentRatio`. */
+    targetDocumentRatio: number;
+    /** Admitted memories inside `targetCategories` (or the whole pool when omitted). */
+    targetDocumentCount: number;
+    /** How many of `targetDocumentCount` hold the cue's term. */
+    targetDocumentFrequency: number;
 }
 
 /** The index a cue's term is matched against: the bigram companion when the cue carries Han script, else the base lane. */
@@ -397,13 +403,32 @@ function cueTermMatch(
     return { index: "memories_fts", match, termCount: match.split(" ").length };
 }
 
+function categoryScopeSql(
+    categories?: readonly string[],
+    negate = false,
+): { clause: string; params: readonly string[] } {
+    if (categories === undefined || categories.length === 0) return { clause: "", params: [] };
+    const placeholders = categories.map(() => "?").join(", ");
+    return {
+        clause: negate
+            ? ` AND memories.category NOT IN (${placeholders})`
+            : ` AND memories.category IN (${placeholders})`,
+        params: categories,
+    };
+}
+
 /** The pool's size: the same admitted rows both searches read, so `df / N` is a share of one population. */
-function poolDocumentCount(db: Database, projectPath: string): number {
+function poolDocumentCount(
+    db: Database,
+    projectPath: string,
+    categories?: readonly string[],
+): number {
+    const scope = categoryScopeSql(categories);
     const row = db
         .prepare(
-            "SELECT COUNT(*) AS total FROM memories WHERE project_path = ? AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?)",
+            `SELECT COUNT(*) AS total FROM memories WHERE project_path = ? AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?)${scope.clause}`,
         )
-        .get(projectPath, Date.now()) as { total?: unknown } | undefined;
+        .get(projectPath, Date.now(), ...scope.params) as { total?: unknown } | undefined;
     const total = row?.total;
     if (typeof total === "number") return total;
     return typeof total === "bigint" ? Number(total) : 0;
@@ -414,12 +439,16 @@ function poolDocumentFrequency(
     db: Database,
     projectPath: string,
     term: { index: CueTermIndex; match: string },
+    categories?: readonly string[],
 ): number {
+    const scope = categoryScopeSql(categories);
     const row = db
         .prepare(
-            `SELECT COUNT(*) AS total FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND ${term.index} MATCH ?`,
+            `SELECT COUNT(*) AS total FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?)${scope.clause} AND ${term.index} MATCH ?`,
         )
-        .get(projectPath, Date.now(), term.match) as { total?: unknown } | undefined;
+        .get(projectPath, Date.now(), ...scope.params, term.match) as
+        | { total?: unknown }
+        | undefined;
     const total = row?.total;
     if (typeof total === "number") return total;
     return typeof total === "bigint" ? Number(total) : 0;
@@ -429,64 +458,78 @@ function poolDocumentFrequency(
  * The memories one cue's strict term matches, best first.
  *
  * `LIMIT` is per cue rather than per call: one cue naming a noun a hundred memories mention must not spend the caller's
- * whole budget, and the caller decides which cues survive the statistics.
+ * whole budget, and the caller decides which cues survive the statistics. When `targetCategories` is specified, matches
+ * inside those categories are queried first so non-target episodic rows cannot crowd out target habits before scoring.
  */
 function poolCueHits(
     db: Database,
     projectPath: string,
     term: { index: CueTermIndex; match: string },
     limit: number,
+    targetCategories?: readonly string[],
 ): Array<{ memory: Memory; rank: number }> {
-    const rows = db
-        .prepare(
-            `SELECT ${getMemorySelectColumns(db)}, bm25(${term.index}) AS cueRank FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND ${term.index} MATCH ? ORDER BY bm25(${term.index}), memories.updated_at DESC, memories.id ASC LIMIT ?`,
-        )
-        .all(projectPath, Date.now(), term.match, limit) as Array<Memory & { cueRank?: unknown }>;
-    const hits: Array<{ memory: Memory; rank: number }> = [];
-    for (const row of rows) {
-        if (!isMemoryRow(row)) continue;
-        hits.push({
-            memory: toMemory(row),
-            rank: typeof row.cueRank === "number" ? -row.cueRank : 0,
-        });
+    const queryScope = (categories?: readonly string[], negate = false) => {
+        const scope = categoryScopeSql(categories, negate);
+        const rows = db
+            .prepare(
+                `SELECT ${getMemorySelectColumns(db)}, bm25(${term.index}) AS cueRank FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?)${scope.clause} AND ${term.index} MATCH ? ORDER BY bm25(${term.index}), memories.updated_at DESC, memories.id ASC LIMIT ?`,
+            )
+            .all(projectPath, Date.now(), ...scope.params, term.match, limit) as Array<
+            Memory & { cueRank?: unknown }
+        >;
+        const hits: Array<{ memory: Memory; rank: number }> = [];
+        for (const row of rows) {
+            if (!isMemoryRow(row)) continue;
+            hits.push({
+                memory: toMemory(row),
+                rank: typeof row.cueRank === "number" ? -row.cueRank : 0,
+            });
+        }
+        return hits;
+    };
+    if (targetCategories !== undefined && targetCategories.length > 0) {
+        const targetHits = queryScope(targetCategories, false);
+        if (targetHits.length > 0) return targetHits;
+        return queryScope(targetCategories, true);
     }
-    return hits;
+    return queryScope();
 }
 
-/**
- * Every memory one scene's cues strictly match, with the pool statistics that let a caller refuse a generic word.
- *
- * <p>
- * THE ORDER IS THE SCENE LINE'S OWN: cues in the order the block published them, and within one cue the pool's own BM25
- * order. A caller therefore renders the first rows it keeps in the order the scene states them, and two frames of one
- * scene produce the same list.
- * </p>
- *
- * <p>
- * NOTHING IS FILTERED HERE. Which of these the caller may use is that caller's policy - the thresholds are a statement
- * about a scene line, not about this pool - so this function answers with the numbers and the rows a threshold needs.
- * </p>
- */
 export function recallMemoriesForSceneCues(
     db: Database,
     projectPath: string,
     cues: readonly string[],
     limitPerCue = 3,
+    options?: Readonly<{ targetCategories?: readonly string[] }>,
 ): readonly MemoryCueRecall[] {
     if (cues.length === 0 || limitPerCue <= 0) return [];
     const documentCount = poolDocumentCount(db, projectPath);
     if (documentCount === 0) return [];
+    const targetCategories =
+        options?.targetCategories !== undefined && options.targetCategories.length > 0
+            ? options.targetCategories
+            : undefined;
+    const targetDocumentCount =
+        targetCategories === undefined
+            ? documentCount
+            : poolDocumentCount(db, projectPath, targetCategories);
     const recalls: MemoryCueRecall[] = [];
     for (const cue of cues) {
         const term = cueTermMatch(db, cue);
         if (term === null) continue;
         const documentFrequency = poolDocumentFrequency(db, projectPath, term);
         if (documentFrequency === 0) continue;
+        const targetDocumentFrequency =
+            targetCategories === undefined
+                ? documentFrequency
+                : poolDocumentFrequency(db, projectPath, term, targetCategories);
+        const targetDocumentRatio =
+            targetDocumentCount > 0 ? targetDocumentFrequency / targetDocumentCount : 0;
         const raw = Math.log((documentCount - documentFrequency + 0.5) / (documentFrequency + 0.5));
         // FTS5 substitutes this floor for a weight that would be zero or negative, which is what a term held by at least
         // half the pool would produce.
         const idf = raw > 0 ? raw : FTS5_MIN_IDF;
-        for (const hit of poolCueHits(db, projectPath, term, limitPerCue)) {
+        for (const hit of poolCueHits(db, projectPath, term, limitPerCue, targetCategories)) {
             recalls.push({
                 cue,
                 memory: hit.memory,
@@ -496,6 +539,9 @@ export function recallMemoriesForSceneCues(
                 documentRatio: documentFrequency / documentCount,
                 documentCount,
                 documentFrequency,
+                targetDocumentRatio,
+                targetDocumentCount,
+                targetDocumentFrequency,
             });
         }
     }

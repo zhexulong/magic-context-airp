@@ -614,11 +614,13 @@ function composeSceneCueRecall(
 	const keptCues = new Set<string>();
 	const refusals = new Set<SceneCueSkipReason>();
 	let matched = 0;
+	const targetCategories = [...SCENE_CUE_RECALL_CATEGORIES];
 	for (const hit of recallMemoriesForSceneCues(
 		args.db,
 		args.projectPath,
 		frame.cues,
 		SCENE_CUE_MAX_MEMORIES,
+		{ targetCategories },
 	)) {
 		if (kept.length >= SCENE_CUE_MAX_MEMORIES) break;
 		matched += 1;
@@ -626,10 +628,13 @@ function composeSceneCueRecall(
 		// rather than the first one the loop happened to test. The category is asked first as a MATTER OF MEANING (a
 		// scene rouses an execution habit and nothing else), not as a way of skipping the statistics.
 		const isHabit = SCENE_CUE_RECALL_CATEGORIES.has(hit.memory.category);
+		const scopedCount = isHabit ? hit.targetDocumentCount : hit.documentCount;
+		const scopedFrequency = isHabit ? hit.targetDocumentFrequency : hit.documentFrequency;
+		const scopedRatio = isHabit ? hit.targetDocumentRatio : hit.documentRatio;
 		const isGeneric =
-			hit.documentCount >= 4
-				? hit.documentRatio >= SCENE_CUE_GENERIC_DOCUMENT_RATIO
-				: hit.documentRatio >= 1;
+			scopedCount >= 4
+				? scopedRatio >= SCENE_CUE_GENERIC_DOCUMENT_RATIO
+				: scopedFrequency >= 2 && scopedRatio >= 1;
 		const isWeak = hit.rank / hit.termCount < SCENE_CUE_MIN_BM25_SATURATION * hit.idf;
 		if (!isHabit) refusals.add("not_a_habit");
 		if (isGeneric) refusals.add("generic_cue");

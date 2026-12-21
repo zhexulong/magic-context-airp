@@ -1864,6 +1864,105 @@ describe("scene-cue recall: the observation", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("recalls a single-habit Day-1 pool without muting it as generic_cue", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-single`;
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "星辰浆果留着进量子发酵罐酿，别直接卖。",
+		});
+		const sid = `ses-scene-single-${String(Date.now())}`;
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sid, (observation) =>
+			observations.push(observation),
+		);
+		const messages = [userMessage(sceneFrame(["星辰浆果"]), 1)];
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages,
+				entryIds: ["entry-single-1"],
+				decisions: [],
+				options: { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const },
+			});
+			unregister();
+
+			expect(textOf(messages[0])).toContain("<memory-recall>");
+			expect(observations[0]?.skipReason).toBeUndefined();
+			expect(observations[0]?.memoryIds).toEqual([1]);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("keeps a distinct habit recallable even when daily episodes repeatedly mention the same noun", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-${String(Date.now())}-multiday`;
+		const habit = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "星辰浆果留着进量子发酵罐酿，别直接卖。",
+		});
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "下雨天只泡热姜茶，不喝冰水。",
+		});
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "工作台旁边的铜矿留着打洒水器。",
+		});
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "工作台上的绿茶别整组清掉。",
+		});
+		for (let day = 1; day <= 6; day += 1) {
+			insertMemory(db, {
+				projectPath,
+				category: "INTERACTION_EPISODE",
+				content: `第${String(day)}天：采了星辰浆果。`,
+			});
+		}
+		const sid = `ses-scene-multiday-${String(Date.now())}`;
+		const observations: MemoryRecallObservation[] = [];
+		const unregister = registerMemoryRecallObserver(sid, (observation) =>
+			observations.push(observation),
+		);
+		const m1 = [userMessage(sceneFrame(["星辰浆果"]), 1)];
+		const m2 = [userMessage(sceneFrame(["工作台"]), 2)];
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: m1,
+				entryIds: ["entry-md-1"],
+				decisions: [],
+				options: { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const },
+			});
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: m2,
+				entryIds: ["entry-md-2"],
+				decisions: [],
+				options: { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const },
+			});
+			unregister();
+
+			expect(textOf(m1[0])).toContain("星辰浆果留着进量子发酵罐酿");
+			expect(observations[0]?.skipReason).toBeUndefined();
+			expect(observations[0]?.memoryIds).toEqual([habit.id]);
+			expect(textOf(m2[0])).not.toContain("<memory-recall>");
+			expect(observations[1]?.skipReason).toBe("generic_cue");
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });
 
 /**
