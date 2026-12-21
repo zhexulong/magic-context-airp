@@ -401,7 +401,7 @@ function cueTermMatch(
 function poolDocumentCount(db: Database, projectPath: string): number {
     const row = db
         .prepare(
-            "SELECT COUNT(*) AS total FROM memories WHERE project_path = ? AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?) AND COALESCE(source_type, '') <> 'dreamer'",
+            "SELECT COUNT(*) AS total FROM memories WHERE project_path = ? AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?)",
         )
         .get(projectPath, Date.now()) as { total?: unknown } | undefined;
     const total = row?.total;
@@ -417,7 +417,7 @@ function poolDocumentFrequency(
 ): number {
     const row = db
         .prepare(
-            `SELECT COUNT(*) AS total FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND COALESCE(memories.source_type, '') <> 'dreamer' AND ${term.index} MATCH ?`,
+            `SELECT COUNT(*) AS total FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND ${term.index} MATCH ?`,
         )
         .get(projectPath, Date.now(), term.match) as { total?: unknown } | undefined;
     const total = row?.total;
@@ -439,7 +439,7 @@ function poolCueHits(
 ): Array<{ memory: Memory; rank: number }> {
     const rows = db
         .prepare(
-            `SELECT ${getMemorySelectColumns(db)}, bm25(${term.index}) AS cueRank FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND COALESCE(memories.source_type, '') <> 'dreamer' AND ${term.index} MATCH ? ORDER BY bm25(${term.index}), memories.updated_at DESC, memories.id ASC LIMIT ?`,
+            `SELECT ${getMemorySelectColumns(db)}, bm25(${term.index}) AS cueRank FROM ${term.index} INNER JOIN memories ON memories.id = ${term.index}.rowid WHERE memories.project_path = ? AND memories.status IN ('active', 'permanent') AND (memories.expires_at IS NULL OR memories.expires_at > ?) AND ${term.index} MATCH ? ORDER BY bm25(${term.index}), memories.updated_at DESC, memories.id ASC LIMIT ?`,
         )
         .all(projectPath, Date.now(), term.match, limit) as Array<Memory & { cueRank?: unknown }>;
     const hits: Array<{ memory: Memory; rank: number }> = [];

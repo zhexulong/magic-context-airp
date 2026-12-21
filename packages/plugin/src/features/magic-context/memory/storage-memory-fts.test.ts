@@ -99,6 +99,19 @@ describe("recallMemoriesForSceneCues", () => {
 	 * not a match. `星辰浆果` and `浆果布丁` share `浆果`, and the pool below holds only the second: a relaxed or OR query
 	 * would return it, and the scene would then claim she has a habit about a noun no memory mentions.
 	 */
+	it("keeps a dreamer-authored standing agreement in the scene-cue pool", () => {
+		const database = makeStore();
+		insertMemory(database, {
+			projectPath: PROJECT,
+			category: "SEMANTIC_MEMORY",
+			content: "星辰浆果留着进量子发酵罐酿，别直接卖。",
+			sourceType: "dreamer",
+		});
+		const hits = recallMemoriesForSceneCues(database, PROJECT, ["星辰浆果"], 3);
+		expect(hits.length).toBe(1);
+		expect(hits[0]?.memory.sourceType).toBe("dreamer");
+	});
+
 	it("does not match a memory that holds only part of the cue", () => {
 		const database = makeStore();
 		memory(database, "浆果布丁是节庆才做的甜点。", "INTERACTION_EPISODE");
