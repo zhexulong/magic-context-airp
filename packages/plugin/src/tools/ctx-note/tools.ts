@@ -156,8 +156,9 @@ const ctxNoteArgsShape = {
         .describe("write | read | update | dismiss."),
     content: tool.schema
         .string()
+        .optional()
         .describe(
-            "Note text for write/update: first line is the title (under 80 chars), then the detail.",
+            "Note text for write/update: first line is the title (under 80 chars), then the detail. Omit on read/dismiss.",
         ),
     surface_condition: tool.schema
         .string()

@@ -124,14 +124,14 @@ describe("createCtxNoteTool prepareArguments", () => {
 			const base = { action: "read", content: "" };
 			expect(
 				Value.Check(tool.parameters, { action: "read", note_ids: [] }),
-			).toBe(false);
+			).toBe(true);
 			expect(
 				Value.Check(tool.parameters, {
 					...base,
 					content: undefined,
 					note_ids: [],
 				}),
-			).toBe(false);
+			).toBe(true);
 			for (const ids of [[], [1], [Number.MAX_SAFE_INTEGER]])
 				expect(Value.Check(tool.parameters, { ...base, note_ids: ids })).toBe(
 					true,

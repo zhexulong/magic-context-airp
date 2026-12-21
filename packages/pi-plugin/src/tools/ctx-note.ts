@@ -92,10 +92,12 @@ const ParamsSchema = Type.Object(
 				description: "write | read | update | dismiss.",
 			},
 		),
-		content: Type.String({
-			description:
-				"Note text for write/update: first line is the title (under 80 chars), then the detail.",
-		}),
+		content: Type.Optional(
+			Type.String({
+				description:
+					"Note text for write/update: first line is the title (under 80 chars), then the detail. Omit on read/dismiss.",
+			}),
+		),
 		surface_condition: Type.Optional(
 			Type.String({
 				description:

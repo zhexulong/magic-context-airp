@@ -288,18 +288,16 @@ describe("Pi ctx_note glance", () => {
 	});
 
 	describe("issue 793 required provider schema", () => {
-		it("advertises action, content and note_ids as required", () => {
-			// Argument-dropping providers (InferenceNet via OpenRouter) only
-			// emit required properties, so the key arguments must be required
-			// for the calls to arrive complete. `filter` stays optional: a
-			// read without it still renders the default mixed view.
+		it("advertises action and note_ids as required while content is optional for read/dismiss", () => {
+			// Argument-dropping providers only emit required properties, so the
+			// selection fields stay required while content is validated per action.
 			const tool = createCtxNoteTool({ db: createTestDb() });
 			const schema = tool.parameters as unknown as { required?: string[] };
 			expect([...(schema.required ?? [])].sort()).toEqual([
 				"action",
-				"content",
 				"note_ids",
 			]);
+			expect(Value.Check(tool.parameters, { action: "read", note_ids: [] })).toBe(true);
 		});
 
 		it("accepts an empty note_ids list at the provider-schema level", () => {
