@@ -142,6 +142,8 @@ function extractOngoingInteractionIntentText(rawPartsText: string): string {
 		.replace(/§\d+§\s*/g, "")
 		.replace(/(?:^|\s)玩家「[^」\n]{1,40}」(?:在游戏聊天里)?对你说[:：]\s*/gu, " ")
 		.replace(/（你的话只有写在游戏聊天里，对方才听得到）/gu, "")
+		.replace(/\s*\[(?:发话位置(?:\(tick \d+\))?\]\s*)?在 [^\]\n]+\]/gu, "")
+		.replace(/\s*（(?:发话)?位置未测）/gu, "")
 		.replace(/\s+/g, " ")
 		.trim();
 }
