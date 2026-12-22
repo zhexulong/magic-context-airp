@@ -2711,4 +2711,145 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("recalls a concise multi-clause Day-1 semantic rule from scene_cues alongside shorter neighbors without dropping it as below_threshold", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-small-pool`;
+		const sid = sessionId("small-pool");
+		for (const shortHabit of ["矿洞带镐子", "下午喂牛", "早上看信箱", "晚上收蛋"]) {
+			insertMemory(db, {
+				projectPath,
+				category: "SEMANTIC_MEMORY",
+				content: shortHabit,
+				importance: 75,
+			});
+		}
+		const agreement = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "今天刚记下，铜矿石和煤炭还有小桶产出都先留着别急着卖掉，攒够了再一起打锭酿果。",
+			importance: 80,
+		});
+		const msg = userMessage(
+			["<world-state>", "世界（revision 4，刚刚更新） 09:20；1年第8天 春季；天气：晴天；位置: 农场", "场景名词：小桶", "</world-state>"].join(
+				"\n",
+			),
+			1,
+		);
+		try {
+			const text = await deliver(db, sid, projectPath, msg, "entry-small-pool-1");
+			expect(text).toContain(`- #${agreement.id} (SEMANTIC_MEMORY)`);
+			expect(text).toContain(agreement.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("matches weather morphology variants on day_started and location cues on companion_arrival", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-weather-place`;
+		const sid = sessionId("weather-place");
+		const rainMemory = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "一下雨我就习惯早点回家，在壁炉边泡杯热姜茶暖手。",
+			importance: 80,
+		});
+		const mineMemory = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "进矿井五层前记得先清背包，入口箱子里留着备用铜镐。",
+			importance: 82,
+		});
+		try {
+			const rainMorning = await deliver(
+				db,
+				sid,
+				projectPath,
+				userMessage(
+					[
+						"<world-state>",
+						"世界（revision 1，刚刚更新） 06:00（清晨）；1年第8天 春季；天气：雨天；位置: 农场",
+						"</world-state>",
+						"<world-facts>",
+						"- 06:00 新的一天：第 8 天",
+						"</world-facts>",
+					].join("\n"),
+					1,
+				),
+				"entry-day-rain",
+			);
+			expect(rainMorning).toContain(`- #${rainMemory.id} (SEMANTIC_MEMORY)`);
+			expect(rainMorning).toContain(rainMemory.content);
+
+			const mineArrival = await deliver(
+				db,
+				sid,
+				projectPath,
+				userMessage(
+					[
+						"<world-state>",
+						"世界（revision 2，刚刚更新） 11:20（上午）；1年第8天 春季；天气：晴天；位置: 矿井",
+						"</world-state>",
+						"<world-facts>",
+						"- 11:20 同伴刚来到矿井",
+						"</world-facts>",
+					].join("\n"),
+					2,
+				),
+				"entry-arrival-mine",
+			);
+			expect(mineArrival).toContain(`- #${mineMemory.id} (SEMANTIC_MEMORY)`);
+			expect(mineArrival).toContain(mineMemory.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("holds proactive ONGOING_NOTE and world-drive cues while companion body is busy and surfaces them when idle", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-pro-memory`;
+		const sid = sessionId("pro-memory");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "下回再落雨，我也想泡上一杯热姜茶。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		const busyMsg = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 1，刚刚更新） 10:10；1年第8天 春季；天气：雨天；位置: 农场；身体: 推进程序 [程序#1·5s] (余 3/4 步)",
+				"</world-state>",
+				"<world-facts>",
+				"- 10:10 眼下没人等你回话；想挑件自己的小事做就去做",
+				"</world-facts>",
+			].join("\n"),
+			1,
+		);
+		const idleMsg = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 2，刚刚更新） 10:30；1年第8天 春季；天气：雨天；位置: 农场；身体: 空闲",
+				"</world-state>",
+				"<world-facts>",
+				"- 10:30 眼下没人等你回话；想挑件自己的小事做就去做",
+				"</world-facts>",
+			].join("\n"),
+			2,
+		);
+		try {
+			const duringWork = await deliver(db, sid, projectPath, busyMsg, "entry-busy-1");
+			expect(duringWork).not.toContain("ONGOING_NOTE");
+			expect(duringWork).not.toContain(note.content);
+			expect(getOngoingNotes(db, projectPath)[0]?.voicedSessionId).toBeNull();
+
+			const onceFree = await deliver(db, sid, projectPath, idleMsg, "entry-idle-free");
+			expect(onceFree).toContain("ONGOING_NOTE");
+			expect(onceFree).toContain(note.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });

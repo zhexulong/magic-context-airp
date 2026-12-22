@@ -383,6 +383,81 @@ function buildOngoingInlineRecallBlock(
 	return `<memory-recall>\n${lines.join("\n")}\n</memory-recall>`;
 }
 
+const WEATHER_CUE_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
+	雨天: ["下雨", "落雨", "淋雨"],
+	下雨: ["雨天", "落雨"],
+	雷雨: ["打雷", "下雨", "雨天"],
+	绿雨: ["下雨", "雨天"],
+	雪天: ["下雪"],
+	下雪: ["雪天"],
+	晴天: ["放晴"],
+};
+
+function isCompanionBusyInDeliveredText(rawText: string): boolean {
+	return /(?:^|[；\n])\s*身体:\s*(?:推进程序|执行中|忙)|(?:^|[;\n])\s*body:\s*(?:advancing|running|busy)\b/u.test(
+		rawText,
+	);
+}
+
+function expandWeatherRawText(rawText: string): string {
+	const extras: string[] = [];
+	for (const match of rawText.matchAll(/天气[:：]\s*([^\s；;\n<]+)/gu)) {
+		const token = match[1]?.trim() ?? "";
+		for (const synonym of WEATHER_CUE_SYNONYMS[token] ?? []) {
+			if (!rawText.includes(synonym)) extras.push(synonym);
+		}
+	}
+	if (extras.length === 0) return rawText;
+	return `${rawText}\n${extras.join(" ")}`;
+}
+
+function extractWeatherAndLocationCues(rawText: string): string[] {
+	const cues: string[] = [];
+	const seen = new Set<string>();
+	const add = (token: string): void => {
+		const clean = token.trim();
+		if (clean && !seen.has(clean)) {
+			seen.add(clean);
+			cues.push(clean);
+		}
+	};
+	for (const match of rawText.matchAll(/天气[:：]\s*([^\s；;\n<]+)/gu)) {
+		const token = match[1]?.trim() ?? "";
+		if (!token) continue;
+		add(token);
+		for (const synonym of WEATHER_CUE_SYNONYMS[token] ?? []) add(synonym);
+	}
+	for (const match of rawText.matchAll(/位置[:：]\s*([^\s；;\n<()（）]+)/gu)) {
+		const place = match[1]?.trim() ?? "";
+		if (place && place !== "未知") add(place);
+	}
+	return cues;
+}
+
+function detectWorldArrivalOrDayCueTurn(rawText: string): string | null {
+	const worldFactsMatch = rawText.match(/<world-facts>([\s\S]*?)<\/world-facts>/u);
+	const scope = worldFactsMatch?.[1] ?? "";
+	if (!scope) return null;
+	if (/新的一天/u.test(scope)) return "day_started";
+	if (/刚来到/u.test(scope)) return "companion_arrival";
+	return null;
+}
+
+function mergeUniqueRecallCues(...groups: readonly (readonly string[])[]): string[] {
+	const merged: string[] = [];
+	const seen = new Set<string>();
+	for (const group of groups) {
+		for (const cue of group) {
+			const clean = cue.trim();
+			if (clean && !seen.has(clean)) {
+				seen.add(clean);
+				merged.push(clean);
+			}
+		}
+	}
+	return merged;
+}
+
 // --- scene cues -------------------------------------------------------------------------------------------------
 
 /**
@@ -635,7 +710,12 @@ function composeSceneCueRecall(
 			scopedCount >= 4
 				? scopedRatio >= SCENE_CUE_GENERIC_DOCUMENT_RATIO
 				: scopedFrequency >= 2 && scopedRatio >= 1;
-		const isWeak = hit.rank / hit.termCount < SCENE_CUE_MIN_BM25_SATURATION * hit.idf;
+		const saturation = hit.idf > 0 ? hit.rank / hit.termCount / hit.idf : 0;
+		const minSaturation =
+			isHabit && scopedCount <= 12 && hit.memory.content.length <= 100
+				? 0.35
+				: SCENE_CUE_MIN_BM25_SATURATION;
+		const isWeak = saturation < minSaturation;
 		if (!isHabit) refusals.add("not_a_habit");
 		if (isGeneric) refusals.add("generic_cue");
 		if (isWeak) refusals.add("below_threshold");
@@ -1450,22 +1530,30 @@ export async function runAutoSearchHintForPi(args: {
 								skipReason: reunion.reason,
 							});
 						}
-						const sensoryNotes = recallUnvoicedOngoingNotesForSensoryText({
-							db,
-							sessionId,
-							projectPath: options.projectPath,
-							rawText: rawPartsText,
-							messages,
-							assistantText: assistantOutputText(messages),
-						});
+						const companionBusy = isCompanionBusyInDeliveredText(rawPartsText);
+						const sensoryNotes = companionBusy
+							? []
+							: recallUnvoicedOngoingNotesForSensoryText({
+									db,
+									sessionId,
+									projectPath: options.projectPath,
+									rawText: expandWeatherRawText(rawPartsText),
+									messages,
+									assistantText: assistantOutputText(messages),
+								});
 						const sensoryBlock = buildOngoingInlineRecallBlock(ongoingSensoryNoteHits(sensoryNotes));
 						if (sensoryBlock) payloads.push(`
 
 ${sensoryBlock}`);
 						let worldDriveBlock = "";
-						const worldDriveTurn = detectWorldDriveTurnKind(rawPartsText);
+						const worldDriveTurn = companionBusy
+							? null
+							: (detectWorldDriveTurnKind(rawPartsText) ?? detectWorldArrivalOrDayCueTurn(rawPartsText));
 						if (worldDriveTurn !== null) {
-							const cues = extractWorldDriveRecallCues(rawPartsText);
+							const cues = mergeUniqueRecallCues(
+								extractWorldDriveRecallCues(rawPartsText),
+								extractWeatherAndLocationCues(rawPartsText),
+							);
 							const excludeIds = sessionVoicedMemoryIds(db, sessionId, options.visibleMemoryIds);
 							for (const id of recalledIdsFromPayloads(payloads)) excludeIds.add(id);
 							const picked = recallHighImportanceMemoryForCues(
