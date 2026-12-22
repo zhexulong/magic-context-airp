@@ -3244,27 +3244,52 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			stopReason: "toolUse" as const,
 			timestamp: noteCreatedAt + 10_000,
 		};
-		const day2MorningTurn = userMessage("你那边进展怎么样了？", noteCreatedAt + 20_000);
-		const messagesBeforeSpeaking = [
+		const day2QuestionTurn = userMessage("你那边进展怎么样了？", noteCreatedAt + 20_000);
+		const day2PresenceTurn = userMessage(
+			"<world-state>\n世界（revision 2，刚刚更新） 12:10；天气：晴天\n</world-state>",
+			noteCreatedAt + 22_000,
+		);
+		const messagesOnQuestion = [
 			userMessage("明天我进城不在", noteCreatedAt - 130_000),
 			day1SpeechBeforeReflection,
 			day2PrivateNoteUpdate,
-			day2MorningTurn,
+			day2QuestionTurn,
 		];
 		try {
 			await runAutoSearchHintForPi({
 				db,
 				sessionId: sid,
-				messages: messagesBeforeSpeaking,
-				entryIds: ["u-d1", "a-d1", "a-note", "u-d2"],
+				messages: messagesOnQuestion,
+				entryIds: ["u-d1", "a-d1", "a-note", "u-d2-q"],
 				decisions: [],
 				options: optionsFor(projectPath, {
 					recallContext: {
 						triggers: ["player_input"],
-						cues: ["农场"],
+						cues: ["矿井"],
 						weatherCues: ["晴天"],
 						companionBusy: false,
 						playerText: "你那边进展怎么样了？",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(day2QuestionTurn)).not.toContain(aftermath.content);
+			expect(textOf(day2QuestionTurn)).not.toContain(thought.content);
+
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [...messagesOnQuestion, assistantMessage("在矿洞第二层敲石头呢。", noteCreatedAt + 21_000), day2PresenceTurn],
+				entryIds: ["u-d1", "a-d1", "a-note", "u-d2-q", "a-d2-q", "u-d2-p"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["partner_presence_edge"],
+						cues: ["农舍"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "",
 						sceneCues: [],
 						sceneFresh: true,
 					},
@@ -3274,8 +3299,8 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			expect(notesAfterTurn1.find((n) => n.id === aftermath.id)?.voicedSessionId).toBeNull();
 			expect(notesAfterTurn1.find((n) => n.id === thought.id)?.voicedSessionId).toBeNull();
 			expect(notesAfterTurn1.find((n) => n.id === workPlan.id)?.voicedSessionId).toBeNull();
-			expect(textOf(day2MorningTurn)).toContain(aftermath.content);
-			expect(textOf(day2MorningTurn)).not.toContain(workPlan.content);
+			expect(textOf(day2PresenceTurn)).toContain(aftermath.content);
+			expect(textOf(day2PresenceTurn)).not.toContain(workPlan.content);
 
 			const day2SpokenAftermath = {
 				role: "assistant" as const,
@@ -3298,8 +3323,8 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			await runAutoSearchHintForPi({
 				db,
 				sessionId: sid,
-				messages: [day2MorningTurn, day2SpokenAftermath, day2NextTurn],
-				entryIds: ["u-d2", "a-say", "u-d2b"],
+				messages: [...messagesOnQuestion, day2PresenceTurn, day2SpokenAftermath, day2NextTurn],
+				entryIds: ["u-d1", "a-d1", "a-note", "u-d2-q", "u-d2-p", "a-say", "u-d2b"],
 				decisions: [],
 				options: optionsFor(projectPath, {
 					recallContext: {

@@ -1765,11 +1765,15 @@ export async function runAutoSearchHintForPi(args: {
 						}
 					}
 
+					const allowFallbackUnvoicedOngoingNote =
+						turnContext !== undefined
+							? worldTriggerFromHost !== undefined || (hasChatWorldCueTurn && !/[?？]/u.test(intentText))
+							: worldDriveTurn !== null || hasChatWorldCueTurn;
 					if (
 						!companionBusy &&
 						payloads.length === 0 &&
 						reunion.kind !== "recall" &&
-						(worldDriveTurn !== null || hasChatWorldCueTurn)
+						allowFallbackUnvoicedOngoingNote
 					) {
 						const fallbackNote = pickFallbackUnvoicedOngoingNote(
 							unvoicedPool,
