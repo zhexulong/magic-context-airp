@@ -11,6 +11,9 @@ export const MEMORY_RECALL_OBSERVATION_SCHEMA =
 const MEMORY_RECALL_OBSERVER_SLOT = Symbol.for(
 	"magic-context.pi.memory-recall-observers",
 );
+const TURN_RECALL_CONTEXT_SLOT = Symbol.for(
+	"magic-context.pi.turn-recall-contexts",
+);
 const SHA256 = /^[a-f0-9]{64}$/;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,256}$/;
 
@@ -73,6 +76,57 @@ export type MemoryRecallObservation = Readonly<{
 }>;
 
 type MemoryRecallObserverFn = (observation: MemoryRecallObservation) => void;
+
+export type TurnRecallTrigger =
+	| "player_input"
+	| "companion_arrival"
+	| "day_started"
+	| "partner_presence_edge"
+	| "idle_intention";
+
+/**
+ * Structured Host-provided turn metadata for automatic memory recall.
+ *
+ * Carries typed triggers, clean display nouns, weather cues, body-busy state,
+ * and verbatim player speech directly from the Host batch so Pi does not
+ * reverse-parse localized `<world-state>` / `<world-facts>` prose.
+ */
+export type TurnRecallContext = Readonly<{
+	triggers: readonly TurnRecallTrigger[];
+	cues: readonly string[];
+	weatherCues: readonly string[];
+	companionBusy: boolean;
+	playerText: string;
+}>;
+
+function turnRecallContextMap(): Map<string, TurnRecallContext> {
+	const g = globalThis as typeof globalThis & {
+		[TURN_RECALL_CONTEXT_SLOT]?: Map<string, TurnRecallContext>;
+	};
+	if (!g[TURN_RECALL_CONTEXT_SLOT]) {
+		g[TURN_RECALL_CONTEXT_SLOT] = new Map();
+	}
+	return g[TURN_RECALL_CONTEXT_SLOT];
+}
+
+export function setTurnRecallContext(
+	sessionId: string,
+	context: TurnRecallContext,
+): void {
+	if (!SESSION_ID.test(sessionId)) return;
+	turnRecallContextMap().set(sessionId, context);
+}
+
+export function getTurnRecallContext(
+	sessionId: string,
+): TurnRecallContext | undefined {
+	return turnRecallContextMap().get(sessionId);
+}
+
+export function clearTurnRecallContext(sessionId: string): void {
+	if (!SESSION_ID.test(sessionId)) return;
+	turnRecallContextMap().delete(sessionId);
+}
 
 function memoryRecallObserverMap(): Map<string, Set<MemoryRecallObserverFn>> {
 	const g = globalThis as typeof globalThis & {
@@ -237,6 +291,7 @@ export function clearTavernNarrativeGateMarker(sessionId: string): void {
 	materializations.delete(sessionId);
 	providerStartObservers.delete(sessionId);
 	memoryRecallObserverMap().delete(sessionId);
+	turnRecallContextMap().delete(sessionId);
 }
 
 /**
@@ -407,6 +462,7 @@ export function resetTavernNarrativeGateMarkersForTest(): void {
 	bindings.clear();
 	materializations.clear();
 	providerStartObservers.clear();
+	turnRecallContextMap().clear();
 }
 
 function sendMarker(message: object): void {

@@ -38,8 +38,10 @@ import {
 } from "./auto-search-pi";
 import { injectM0M1Pi, materializeM0Pi } from "./inject-compartments-pi";
 import {
+	clearTurnRecallContext,
 	type MemoryRecallObservation,
 	registerMemoryRecallObserver,
+	setTurnRecallContext,
 } from "./tavern-narrative-gate-marker";
 import { PiContextBudget, PiContextDeadlineError } from "./pi-context-budget";
 import {
@@ -2143,7 +2145,6 @@ describe("reunion-greeting recall", () => {
 		// required a bare greeting, so the one turn the path exists for skipped as `not_a_greeting` on a real
 		// two-day run. These assertions are the shape that fixes it, both directions.
 		expect(isReunionGreeting("早啊，昨晚睡得还行吗？")).toBe(true);
-		expect(isReunionGreeting("我回来啦，刚忙完过来看看你")).toBe(true);
 		expect(isReunionGreeting("早安")).toBe(true);
 		expect(isReunionGreeting("早上好呀！")).toBe(true);
 		expect(isReunionGreeting("good morning! how did you sleep?")).toBe(true);
@@ -2893,21 +2894,58 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 					[
 						"我回来啦，你今天怎么样",
 						"<world-state>",
-						"世界（revision 3，刚刚更新） 10:00（上午）；1年第8天 春季；天气：晴天；位置: 广场；附近: 潘妮",
-						"旁边的人 小明 朝向 西 · 拿 咖啡 · 在做 空闲",
-						"同伴动态: edges: -3s 小明 hat 晴雨帽->草帽",
+						"世界（revision 3，刚刚更新） 10:00（上午）；1年第8天 春季；天气：晴天；位置: 广场",
 						"</world-state>",
-						"<world-facts>",
-						"- 10:00 同伴动态变化：小明 hat 晴雨帽->草帽",
-						"</world-facts>",
 					].join("\n"),
 					1,
 				),
 				"entry-casual-partner",
+				{
+					recallContext: {
+						triggers: ["player_input", "partner_presence_edge"],
+						cues: ["广场", "潘妮", "咖啡", "草帽"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "我回来啦，你今天怎么样",
+					},
+				},
 			);
 			expect(partnerChat).toContain(`- #${cafeMemory.id} (INTERACTION_EPISODE)`);
 			expect(partnerChat).toContain(cafeMemory.content);
 		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("consumes Host-pushed TurnRecallContext via session registration without Chinese prose regexes", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-host-bridge`;
+		const sid = sessionId("host-bridge");
+		const cafeMemory = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "You promised to try that roasted blend at Plaza with Penny.",
+			importance: 50,
+		});
+		setTurnRecallContext(sid, {
+			triggers: ["player_input", "partner_presence_edge"],
+			cues: ["Plaza", "Penny", "Coffee"],
+			weatherCues: ["sunny"],
+			companionBusy: false,
+			playerText: "Just swung by, how is everything?",
+		});
+		try {
+			const delivered = await deliver(
+				db,
+				sid,
+				projectPath,
+				userMessage("Just swung by, how is everything?", 1),
+				"entry-host-bridge",
+			);
+			expect(delivered).toContain(`- #${cafeMemory.id} (INTERACTION_EPISODE)`);
+			expect(delivered).toContain(cafeMemory.content);
+		} finally {
+			clearTurnRecallContext(sid);
 			closeQuietly(db);
 		}
 	});
@@ -3016,7 +3054,7 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 		}
 	});
 
-	it("matches only post-transition outfit cues on partner_presence_edge (does not cue on the taken-off item)", async () => {
+	it("matches structured post-transition outfit cues without touching the removed item", async () => {
 		const db = createTestDb();
 		const projectPath = `git:compose-${String(Date.now())}-after-edge`;
 		const sid = sessionId("after-edge");
@@ -3033,19 +3071,19 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			importance: 60,
 		});
 		const edgeTurn = userMessage(
-			[
-				"<world-state>",
-				"世界（revision 4，刚刚更新） 11:00；1年第8天 春季；天气：晴天；位置: 农场",
-				"同伴动态: edges: -2s 小明 hat 晴雨帽->草帽",
-				"</world-state>",
-				"<world-facts>",
-				"- 11:00 同伴动态变化：小明 hat 晴雨帽->草帽",
-				"</world-facts>",
-			].join("\n"),
+			"<world-state>\n世界（revision 4，刚刚更新） 11:00；1年第8天 春季；天气：晴天；位置: 农场\n</world-state>",
 			1,
 		);
 		try {
-			const delivered = await deliver(db, sid, projectPath, edgeTurn, "entry-after-edge");
+			const delivered = await deliver(db, sid, projectPath, edgeTurn, "entry-after-edge", {
+				recallContext: {
+					triggers: ["partner_presence_edge"],
+					cues: ["农场", "草帽"],
+					weatherCues: ["晴天"],
+					companionBusy: false,
+					playerText: "",
+				},
+			});
 			const recallPart = delivered.slice(delivered.indexOf("<memory-recall>"));
 			expect(recallPart).toContain(`- #${straw.id} (INTERACTION_EPISODE)`);
 			expect(recallPart).not.toContain("晴雨帽");

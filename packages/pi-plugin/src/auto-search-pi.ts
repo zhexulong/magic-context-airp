@@ -93,7 +93,11 @@ import { hasMeaningfulUserText } from "@magic-context/core/hooks/magic-context/r
 import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-search-lifecycle";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { Database } from "@magic-context/core/shared/sqlite";
-import { emitMemoryRecallObservation } from "./tavern-narrative-gate-marker";
+import {
+	emitMemoryRecallObservation,
+	getTurnRecallContext,
+	type TurnRecallContext,
+} from "./tavern-narrative-gate-marker";
 
 /**
  * Pi's full AgentMessage union, sourced from the live SDK ContextEvent
@@ -121,6 +125,8 @@ export interface PiAutoSearchOptions {
 	memoryDomain?: MemoryDomain;
 	/** Caveman word rules for hint fragments, from the user-level `language` setting. */
 	wordRules?: CavemanWordRules;
+	/** Structured turn metadata pushed by Host, avoiding regex parsing of localized prose. */
+	recallContext?: TurnRecallContext;
 }
 
 const ONGOING_INLINE_MAX_MEMORIES = 3;
@@ -325,6 +331,7 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 	rawText: string;
 	messages: readonly AgentMessage[];
 	assistantText: string;
+	structuredTerms?: readonly string[];
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
@@ -349,7 +356,10 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 	}
 	unvoiced = unvoiced.filter((note) => !mentioned.has(note.id));
 	if (unvoiced.length === 0) return [];
-	const terms = sensoryRecallTermsFromDeliveredText(sensoryRecallSourceText(args.messages, args.rawText));
+	const terms =
+		args.structuredTerms !== undefined && args.structuredTerms.length > 0
+			? args.structuredTerms
+			: sensoryRecallTermsFromDeliveredText(sensoryRecallSourceText(args.messages, args.rawText));
 	if (terms.length === 0) return [];
 	return unvoiced
 		.filter((note) => {
@@ -852,18 +862,14 @@ type ReunionOutcome =
  * `REUNION_GREETING_TAIL_LIMIT` for the measurement that forced the split.
  * </p>
  */
-const REUNION_ERRAND_OR_TOPIC_TAIL = /[把请帮先去买收种做拿放打挖砍修浇喂钓]/u;
-
 export function isReunionGreeting(text: string): boolean {
 	const trimmed = text.trim();
 	const opener = REUNION_GREETING.exec(trimmed);
 	if (opener === null) return false;
 	const tail = trimmed.slice(opener[0].length).trim();
 	if (tail.length === 0) return true;
-	if (tail.length > REUNION_GREETING_TAIL_LIMIT) return false;
 	return (
-		REUNION_GREETING_TAIL_IS_A_QUESTION.test(tail) ||
-		!REUNION_ERRAND_OR_TOPIC_TAIL.test(tail)
+		tail.length <= REUNION_GREETING_TAIL_LIMIT && REUNION_GREETING_TAIL_IS_A_QUESTION.test(tail)
 	);
 }
 
@@ -921,11 +927,13 @@ function composeReunionGreetingRecall(
 		projectPath: string;
 		intentText: string;
 		rawText?: string;
+		structuredArrival?: boolean;
 		hasPriorDecision: boolean;
 		visibleMemoryIds?: Set<number> | null;
 	}>,
 ): ReunionOutcome {
 	if (
+		!args.structuredArrival &&
 		!isReunionGreeting(args.intentText) &&
 		!isArrivalOpener(args.intentText, args.rawText)
 	)
@@ -1073,15 +1081,6 @@ function detectWorldDriveTurnKind(rawText: string): "idle_intention" | "partner_
 	return null;
 }
 
-function normalizeTransitionCues(text: string): string {
-	return text
-		.replace(/-\d+[smh]\b/giu, " ")
-		.replace(/\b(?:edges|spans):/giu, " ")
-		.replace(/[^\s·；;:：,，()（）]*->/gu, " ")
-		.replace(/\s+/gu, " ")
-		.trim();
-}
-
 function extractWorldDriveRecallCues(rawText: string): string[] {
 	const cues = new Set<string>();
 	const state = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText)?.[1] ?? "";
@@ -1090,68 +1089,31 @@ function extractWorldDriveRecallCues(rawText: string): string[] {
 		.map((line) => line.trim())
 		.filter((line) => line.length > 0);
 	for (const line of stateLines) {
-		if (line.startsWith(SCENE_CUE_HEAD)) {
-			for (const cue of line.slice(SCENE_CUE_HEAD.length).split(SCENE_CUE_SEPARATOR)) {
-				const clean = cue.trim();
-				if (clean.length > 0) cues.add(clean);
-			}
-			continue;
-		}
-		if (line.startsWith("同伴动态:") || line.startsWith("同伴动态：")) {
-			const clean = normalizeTransitionCues(line.replace(/^同伴动态[:：]\s*/u, ""));
-			if (clean.length > 0) cues.add(clean);
-			continue;
-		}
-		if (/^旁边的人/u.test(line)) {
-			for (const held of line.matchAll(/拿\s+([^\s·；;\n]+)/gu)) {
-				const item = held[1]?.trim() ?? "";
-				if (item && item !== "none" && item !== "not_measured") cues.add(item);
-			}
-			for (const emote of line.matchAll(/在做\s+[^（(\n·；;]*（([^）\n]+)）/gu)) {
-				const value = emote[1]?.trim() ?? "";
-				if (value) cues.add(value);
-			}
-			continue;
-		}
-		for (const nearby of line.matchAll(/(?:附近|本图可去)[:：]\s*([^；\n]+)/gu)) {
-			for (const entry of (nearby[1] ?? "").split(/[、,，]/u)) {
-				const clean = entry
-					.replace(/\(\d+,\d+\)/gu, "")
-					.replace(/\[[^\]]*\]/gu, "")
-					.trim();
-				if (clean.length >= 2 && !/^另有/.test(clean)) cues.add(clean);
-			}
-		}
-		if (/世界（|天气[：:]|位置[:：]|脚下[:：]/u.test(line)) cues.add(line);
+		if (line.startsWith(SCENE_CUE_HEAD)) cues.add(line.slice(SCENE_CUE_HEAD.length));
+		else if (/世界（|天气[：:]|同伴动态:|位置[:：]|脚下[:：]/u.test(line)) cues.add(line);
 	}
 	const facts = /<world-facts>([\s\S]*?)<\/world-facts>/iu.exec(rawText)?.[1] ?? "";
 	for (const rawLine of facts.split("\n")) {
 		const line = rawLine.trim();
 		if (line.length === 0) continue;
-		if (/空闲时段|眼下没人等你回话/u.test(line)) {
+		if (/空闲时段|同伴动态变化|眼下没人等你回话|你刚顺眼留意到同伴过来了/u.test(line)) {
 			for (const cue of line.matchAll(/（([^）]*)）/gu)) {
 				if ((cue[1] ?? "").trim().length > 0) cues.add(cue[1].trim());
 			}
-			continue;
-		}
-		if (/同伴动态变化/u.test(line)) {
-			const tail = line.replace(/^.*同伴动态变化[:：]?\s*/u, "");
-			const clean = normalizeTransitionCues(tail);
-			if (clean.length > 0) cues.add(clean);
 			continue;
 		}
 		if (
 			/新的一天|又过了一个时辰|时间|时辰|清晨|上午|中午|下午|傍晚|深夜|夜里|天气|雨|晴|雪|风|季节/u.test(
 				line,
 			) ||
-			/同伴|玩家|她到了|过来|坐下|歇脚|疲态|装扮|走近|靠近|出现/u.test(line) ||
+			/同伴|玩家|她到了|过来|坐下|歇脚|疲态|装扮|走近|靠近|同伴动态|出现/u.test(line) ||
 			/gift|礼物|收礼|送礼|收下|收到|递给|offer_gift/iu.test(line)
 		) {
-			cues.add(normalizeTransitionCues(line));
+			cues.add(line);
 		}
 	}
 	for (const match of rawText.matchAll(/[^\n]*(?:gift_accepted|gift_given|offer_gift|礼物|收礼|送礼|收下|递给)[^\n]*/giu)) {
-		const line = normalizeTransitionCues(match[0] ?? "");
+		const line = match[0]?.trim() ?? "";
 		if (line.length > 0) cues.add(line);
 	}
 	return [...cues];
@@ -1552,9 +1514,13 @@ export async function runAutoSearchHintForPi(args: {
 						await writeNoHintAndReconcile("empty");
 						return messages;
 					}
+					const turnContext = options.recallContext ?? getTurnRecallContext(sessionId);
 					const minPromptChars =
 						options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
-					const intentText = extractOngoingInteractionIntentText(rawPartsText);
+					const intentText =
+						turnContext !== undefined
+							? turnContext.playerText.trim()
+							: extractOngoingInteractionIntentText(rawPartsText);
 					const hasRecallIntent = hasOngoingInteractionRecallIntent(intentText, minPromptChars);
 					const payloads: string[] = [];
 
@@ -1571,7 +1537,14 @@ export async function runAutoSearchHintForPi(args: {
 									!options.visibleMemoryIds?.has(memory.id),
 							)
 						: [];
-					const companionBusy = isCompanionBusyInDeliveredText(rawPartsText);
+					const companionBusy =
+						turnContext !== undefined
+							? turnContext.companionBusy
+							: isCompanionBusyInDeliveredText(rawPartsText);
+					const structuredSensoryTerms =
+						turnContext !== undefined
+							? mergeUniqueRecallCues(turnContext.weatherCues, turnContext.cues)
+							: undefined;
 					const sensoryNotes =
 						companionBusy && !hasRecallIntent
 							? []
@@ -1582,6 +1555,7 @@ export async function runAutoSearchHintForPi(args: {
 									rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
 									messages,
 									assistantText: assistantOutputText(messages),
+									structuredTerms: structuredSensoryTerms,
 								});
 					const sensoryHits = ongoingSensoryNoteHits(sensoryNotes);
 					const historyHits =
@@ -1624,6 +1598,7 @@ export async function runAutoSearchHintForPi(args: {
 						projectPath: options.projectPath,
 						intentText,
 						rawText: rawPartsText,
+						structuredArrival: turnContext?.triggers.includes("companion_arrival") === true,
 						hasPriorDecision: hasPriorConversationOrHint,
 						visibleMemoryIds: options.visibleMemoryIds,
 					});
@@ -1647,16 +1622,38 @@ export async function runAutoSearchHintForPi(args: {
 					if (sensoryBlock) payloads.push(`\n\n${sensoryBlock}`);
 
 					let worldDriveBlock = "";
+					const worldTriggerFromHost = turnContext?.triggers.find(
+						(trigger) =>
+							trigger === "idle_intention" ||
+							trigger === "partner_presence_edge" ||
+							trigger === "day_started" ||
+							trigger === "companion_arrival",
+					);
+					const hasChatWorldCueTurn =
+						hasRecallIntent ||
+						(reunion.kind !== "recall" &&
+							intentText.length > 0 &&
+							!/^(?:好的?|嗯+|哦+|ok)[！!。.~～\s]*$/iu.test(intentText));
 					const worldDriveTurn = companionBusy
 						? null
-						: (detectWorldDriveTurnKind(rawPartsText) ??
-							detectWorldArrivalOrDayCueTurn(rawPartsText) ??
-							(hasRecallIntent && memoryHits.length === 0 ? "player_chat_context" : null));
+						: turnContext !== undefined
+							? (worldTriggerFromHost ??
+								(hasChatWorldCueTurn && memoryHits.length === 0
+									? "player_chat_context"
+									: null))
+							: (detectWorldDriveTurnKind(rawPartsText) ??
+								detectWorldArrivalOrDayCueTurn(rawPartsText) ??
+								(hasChatWorldCueTurn && memoryHits.length === 0
+									? "player_chat_context"
+									: null));
 					if (worldDriveTurn !== null) {
-						const cues = mergeUniqueRecallCues(
-							extractWorldDriveRecallCues(rawPartsText),
-							extractWeatherAndLocationCues(rawPartsText),
-						);
+						const cues =
+							turnContext !== undefined
+								? mergeUniqueRecallCues(turnContext.cues, turnContext.weatherCues)
+								: mergeUniqueRecallCues(
+										extractWorldDriveRecallCues(rawPartsText),
+										extractWeatherAndLocationCues(rawPartsText),
+									);
 						const excludeIds = sessionVoicedMemoryIds(db, sessionId, options.visibleMemoryIds);
 						for (const id of recalledIdsFromPayloads(payloads)) excludeIds.add(id);
 						const picked = recallHighImportanceMemoryForCues(

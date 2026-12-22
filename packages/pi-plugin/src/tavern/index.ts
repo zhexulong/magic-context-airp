@@ -42,7 +42,9 @@ export {
 } from "../probe-materialization-marker";
 export {
 	clearTavernNarrativeGateMarker,
+	clearTurnRecallContext,
 	GAME_OPERATIONAL_GATE_MARKER_SCHEMA,
+	getTurnRecallContext,
 	MEMORY_RECALL_OBSERVATION_SCHEMA,
 	type MemoryRecallEntry,
 	type MemoryRecallObservation,
@@ -51,8 +53,11 @@ export {
 	registerTavernNarrativeGateMarker,
 	registerTavernNarrativeGateMarkerHook,
 	registerTavernProviderStartObserver,
+	setTurnRecallContext,
 	TAVERN_NARRATIVE_GATE_MARKER_SCHEMA,
 	type TavernProviderStartObservation,
+	type TurnRecallContext,
+	type TurnRecallTrigger,
 	validateGameOperationalGateMarkerConfig,
 	validateTavernNarrativeGateMarkerConfig,
 } from "../tavern-narrative-gate-marker";
