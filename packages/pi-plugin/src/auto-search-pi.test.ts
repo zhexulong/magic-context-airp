@@ -2143,6 +2143,7 @@ describe("reunion-greeting recall", () => {
 		// required a bare greeting, so the one turn the path exists for skipped as `not_a_greeting` on a real
 		// two-day run. These assertions are the shape that fixes it, both directions.
 		expect(isReunionGreeting("早啊，昨晚睡得还行吗？")).toBe(true);
+		expect(isReunionGreeting("我回来啦，刚忙完过来看看你")).toBe(true);
 		expect(isReunionGreeting("早安")).toBe(true);
 		expect(isReunionGreeting("早上好呀！")).toBe(true);
 		expect(isReunionGreeting("good morning! how did you sleep?")).toBe(true);
@@ -2848,6 +2849,206 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			const onceFree = await deliver(db, sid, projectPath, idleMsg, "entry-idle-free");
 			expect(onceFree).toContain("ONGOING_NOTE");
 			expect(onceFree).toContain(note.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("recalls scene cues and contextual partner memories during casual multi-character chat instead of dropping them", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-casual-scene-partner`;
+		seedScenePool(db, projectPath);
+		const cafeMemory = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "上周你戴着草帽在广场碰到潘妮，拿着咖啡笑个不停。",
+			importance: 50,
+		});
+		const sidScene = sessionId("casual-scene");
+		const sidPartner = sessionId("casual-partner");
+		try {
+			const sceneChat = await deliver(
+				db,
+				sidScene,
+				projectPath,
+				userMessage(
+					[
+						"刚从地里回来，看看这会儿先忙什么",
+						"<world-state>",
+						"世界（revision 2，刚刚更新） 09:00（上午）；1年第8天 春季；天气：晴天；位置: 农场",
+						"场景名词：星辰浆果",
+						"</world-state>",
+					].join("\n"),
+					1,
+				),
+				"entry-casual-scene",
+			);
+			expect(sceneChat).toContain("星辰浆果留着进量子发酵罐酿");
+
+			const partnerChat = await deliver(
+				db,
+				sidPartner,
+				projectPath,
+				userMessage(
+					[
+						"我回来啦，你今天怎么样",
+						"<world-state>",
+						"世界（revision 3，刚刚更新） 10:00（上午）；1年第8天 春季；天气：晴天；位置: 广场；附近: 潘妮",
+						"旁边的人 小明 朝向 西 · 拿 咖啡 · 在做 空闲",
+						"同伴动态: edges: -3s 小明 hat 晴雨帽->草帽",
+						"</world-state>",
+						"<world-facts>",
+						"- 10:00 同伴动态变化：小明 hat 晴雨帽->草帽",
+						"</world-facts>",
+					].join("\n"),
+					1,
+				),
+				"entry-casual-partner",
+			);
+			expect(partnerChat).toContain(`- #${cafeMemory.id} (INTERACTION_EPISODE)`);
+			expect(partnerChat).toContain(cafeMemory.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("wakes companion_arrival on actual Host wording ('她到了') and recalls a default-band episode anecdote when no top semantic anchor exists", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-arrival-episode`;
+		const sid = sessionId("arrival-episode");
+		const anecdote = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "前几天你说喜欢知更鸟，还说下周要考四级。",
+			importance: 50,
+		});
+		const trivia = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "修了两下坏栅栏。",
+			importance: 30,
+		});
+		const arrivalBatch = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 1，刚刚更新） 06:10（清晨）；1年第4天 春季；天气：晴天；位置: 农舍",
+				"</world-state>",
+				"<world-facts>",
+				"- 06:10 她到了",
+				"</world-facts>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const delivered = await deliver(db, sid, projectPath, arrivalBatch, "entry-arrival-ep");
+			expect(delivered).toContain(`- #${anecdote.id} (INTERACTION_EPISODE)`);
+			expect(delivered).toContain(anecdote.content);
+			expect(delivered).not.toContain(trivia.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("rotates unvoiced reunion anchors across consecutive sessions instead of repeating the top anchor every day", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-rotate`;
+		const first = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "你说最喜欢清晨窗边的知更鸟。",
+			importance: 88,
+		});
+		const second = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "你说下个月要考英语四级，让我有空多问你进度。",
+			importance: 85,
+		});
+		const sidDay2 = sessionId("rotate-day2");
+		const sidDay3 = sessionId("rotate-day3");
+		const now = Date.now();
+		db.prepare(
+			"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+		).run(sidDay2, projectPath, now - 10_000);
+		db.prepare(
+			"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+		).run(sidDay3, projectPath, now);
+		try {
+			const day2Text = await deliver(db, sidDay2, projectPath, userMessage("早安", 1), "entry-rot-2");
+			expect(day2Text).toContain(`- #${first.id} (SEMANTIC_MEMORY)`);
+
+			const day3Text = await deliver(db, sidDay3, projectPath, userMessage("早安", 1), "entry-rot-3");
+			expect(day3Text).toContain(`- #${second.id} (SEMANTIC_MEMORY)`);
+			expect(day3Text).not.toContain(first.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not block reunion_greeting when an earlier world tick logged no-hint before the player spoke", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-prior-nohint`;
+		const sid = sessionId("prior-nohint");
+		const anchor = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "你说每天早上都要喝一口热的才精神。",
+			importance: 85,
+		});
+		try {
+			const worldTick = await deliver(
+				db,
+				sid,
+				projectPath,
+				userMessage(
+					"<world-state>\n世界（revision 1，刚刚更新） 06:00；天气：晴天\n</world-state>\n<world-facts>\n- 又过了一个时辰\n</world-facts>",
+					1,
+				),
+				"entry-tick-1",
+			);
+			expect(worldTick).not.toContain("<memory-recall>");
+
+			const playerHello = await deliver(db, sid, projectPath, userMessage("早安", 2), "entry-tick-2");
+			expect(playerHello).toContain(`- #${anchor.id} (SEMANTIC_MEMORY)`);
+			expect(playerHello).toContain(anchor.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("matches only post-transition outfit cues on partner_presence_edge (does not cue on the taken-off item)", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-after-edge`;
+		const sid = sessionId("after-edge");
+		insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "那顶旧晴雨帽早就压箱底了。",
+			importance: 90,
+		});
+		const straw = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "那顶草帽还是去年花舞节顺手挑的。",
+			importance: 60,
+		});
+		const edgeTurn = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 4，刚刚更新） 11:00；1年第8天 春季；天气：晴天；位置: 农场",
+				"同伴动态: edges: -2s 小明 hat 晴雨帽->草帽",
+				"</world-state>",
+				"<world-facts>",
+				"- 11:00 同伴动态变化：小明 hat 晴雨帽->草帽",
+				"</world-facts>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const delivered = await deliver(db, sid, projectPath, edgeTurn, "entry-after-edge");
+			const recallPart = delivered.slice(delivered.indexOf("<memory-recall>"));
+			expect(recallPart).toContain(`- #${straw.id} (INTERACTION_EPISODE)`);
+			expect(recallPart).not.toContain("晴雨帽");
 		} finally {
 			closeQuietly(db);
 		}

@@ -566,14 +566,86 @@ export function recallMemoriesForSceneCues(
  * list is introduced.
  * </p>
  */
+/**
+ * WHICH MEMORIES WERE ALREADY BROUGHT UP PROACTIVELY IN RECENT SESSIONS OF THIS PROJECT.
+ *
+ * Read from the durable `auto_search_hint_decisions` JSON column rather than `memories.retrieval_count`, so
+ * proactive rotation never inflates explicit `ctx_search` telemetry or mutates memory timestamps.
+ */
+function recentProactivelyVoicedRanks(
+    db: Database,
+    projectPath: string,
+    maxSessions = 8,
+): ReadonlyMap<number, number> {
+    const ranks = new Map<number, number>();
+    let rows: Array<{ auto_search_hint_decisions?: string | null }> = [];
+    try {
+        rows = db
+            .prepare(
+                `SELECT sm.auto_search_hint_decisions
+                   FROM session_projects sp
+                   INNER JOIN session_meta sm ON sm.session_id = sp.session_id
+                  WHERE sp.project_path = ?
+                    AND sm.auto_search_hint_decisions IS NOT NULL
+                  ORDER BY sp.updated_at DESC
+                  LIMIT ?`,
+            )
+            .all(projectPath, maxSessions) as Array<{ auto_search_hint_decisions?: string | null }>;
+    } catch {
+        return ranks;
+    }
+    let recency = 0;
+    for (const row of rows) {
+        const raw = row.auto_search_hint_decisions;
+        if (typeof raw !== "string" || raw.length === 0) continue;
+        recency += 1;
+        for (const match of raw.matchAll(/#(\d+)\s+\(([^)]+)\)/gu)) {
+            if (match[2] === "ONGOING_NOTE") continue;
+            const id = Number.parseInt(match[1] ?? "", 10);
+            if (Number.isSafeInteger(id) && !ranks.has(id)) {
+                ranks.set(id, recency);
+            }
+        }
+    }
+    return ranks;
+}
+
+/** Rank score where never-voiced (`undefined`) comes first (`0`), then oldest session (larger session distance = smaller rank penalty). */
+function proactiveFreshnessKey(ranks: ReadonlyMap<number, number>, id: number): number {
+    const rank = ranks.get(id);
+    return rank === undefined ? 0 : 1_000_000 - rank;
+}
+
+function pickFreshReunionCandidate(
+    rows: readonly unknown[],
+    visibleIds: ReadonlySet<number> | null | undefined,
+    recentRanks: ReadonlyMap<number, number>,
+): { anchor: Memory | null; allVisible: boolean } {
+    const memories = rows.filter(isMemoryRow).map(toMemory);
+    if (memories.length === 0) return { anchor: null, allVisible: false };
+    const unseen = memories
+        .filter((memory) => visibleIds?.has(memory.id) !== true)
+        .sort(
+            (left, right) =>
+                proactiveFreshnessKey(recentRanks, left.id) -
+                    proactiveFreshnessKey(recentRanks, right.id) ||
+                right.importance - left.importance ||
+                right.updatedAt - left.updatedAt ||
+                left.id - right.id,
+        );
+    if (unseen.length === 0) return { anchor: null, allVisible: true };
+    return { anchor: unseen[0] ?? null, allVisible: false };
+}
+
 export function recallReunionMemory(
     db: Database,
     projectPath: string,
     minImportance: number,
     visibleIds?: ReadonlySet<number> | null,
+    options?: Readonly<{ fallbackMinImportance?: number }>,
 ): { anchor: Memory | null; allVisible: boolean } {
-    const limit = (visibleIds?.size ?? 0) + 1;
-    const rows = db
+    const recentRanks = recentProactivelyVoicedRanks(db, projectPath);
+    const tierOneRows = db
         .prepare(
             `SELECT ${getMemorySelectColumns(db)} FROM memories
               WHERE project_path = ?
@@ -583,14 +655,27 @@ export function recallReunionMemory(
                 AND importance >= ?
                 AND instr(content, '<') = 0
               ORDER BY importance DESC, updated_at DESC, id ASC
-              LIMIT ?`,
+              LIMIT 100`,
         )
-        .all(projectPath, Date.now(), minImportance, limit) as unknown[];
-    const memories = rows.filter(isMemoryRow).map(toMemory);
-    if (memories.length === 0) return { anchor: null, allVisible: false };
-    const unseen = memories.find((memory) => visibleIds?.has(memory.id) !== true);
-    if (unseen === undefined) return { anchor: null, allVisible: true };
-    return { anchor: unseen, allVisible: false };
+        .all(projectPath, Date.now(), minImportance) as unknown[];
+    const tierOne = pickFreshReunionCandidate(tierOneRows, visibleIds, recentRanks);
+    if (tierOne.anchor !== null || tierOne.allVisible) return tierOne;
+    const fallbackFloor = options?.fallbackMinImportance;
+    if (fallbackFloor === undefined) return { anchor: null, allVisible: false };
+    const tierTwoRows = db
+        .prepare(
+            `SELECT ${getMemorySelectColumns(db)} FROM memories
+              WHERE project_path = ?
+                AND status IN ('active', 'permanent')
+                AND (expires_at IS NULL OR expires_at > ?)
+                AND category IN ('SEMANTIC_MEMORY', 'INTERACTION_EPISODE')
+                AND COALESCE(importance, 50) >= ?
+                AND instr(content, '<') = 0
+              ORDER BY COALESCE(importance, 50) DESC, updated_at DESC, id ASC
+              LIMIT 100`,
+        )
+        .all(projectPath, Date.now(), fallbackFloor) as unknown[];
+    return pickFreshReunionCandidate(tierTwoRows, visibleIds, recentRanks);
 }
 
 /**
@@ -599,9 +684,8 @@ export function recallReunionMemory(
  * <p>
  * The world-drive turns (`idle_intention`, `partner_presence_edge`) carry no player question: they are
  * the moments the companion is free to notice the environment, the hour, the player arriving, or a
- * gift. This lane answers those cues from the highest-importance standing facts, but only among rows
- * not already voiced in this session. The caller owns once-per-session voiced state; this function
- * only applies the pool's own gates and the cue match.
+ * gift. This lane answers those cues from standing facts and memorable episodes, preferring rows not
+ * already voiced in this or recent sessions.
  * </p>
  */
 const WORLD_DRIVE_CUE_STOP_BIGRAMS = new Set([
@@ -623,6 +707,27 @@ const WORLD_DRIVE_CUE_STOP_BIGRAMS = new Set([
     "时候",
     "已经",
     "还有",
+    "位置",
+    "旁边",
+    "边的",
+    "的人",
+    "同伴",
+    "伴动",
+    "动态",
+    "附近",
+    "在做",
+    "朝向",
+    "空闲",
+    "空手",
+    "世界",
+    "闲聊",
+    "未戴",
+    "未穿",
+    "帽子",
+    "上衣",
+    "裤子",
+    "靴子",
+    "目击",
 ]);
 
 function worldDriveCueTokens(cues: readonly string[]): string[] {
@@ -654,6 +759,7 @@ export function recallHighImportanceMemoryForCues(
     if (cues.length === 0 || limit <= 0) return [];
     const tokens = worldDriveCueTokens(cues);
     if (tokens.length === 0) return [];
+    const recentRanks = recentProactivelyVoicedRanks(db, projectPath);
     const rows = db
         .prepare(
             `SELECT ${getMemorySelectColumns(db)} FROM memories
@@ -663,11 +769,11 @@ export function recallHighImportanceMemoryForCues(
                 AND category IN ('SEMANTIC_MEMORY', 'INTERACTION_EPISODE')
                 AND COALESCE(importance, 50) >= ?
                 AND instr(content, '<') = 0
-              ORDER BY importance DESC, updated_at DESC, id ASC
+              ORDER BY COALESCE(importance, 50) DESC, updated_at DESC, id ASC
               LIMIT 200`,
         )
         .all(projectPath, Date.now(), minImportance) as unknown[];
-    const scored: Array<{ memory: Memory; hits: number }> = [];
+    const scored: Array<{ memory: Memory; hits: number; freshness: number }> = [];
     for (const row of rows) {
         if (!isMemoryRow(row)) continue;
         const memory = toMemory(row);
@@ -675,13 +781,21 @@ export function recallHighImportanceMemoryForCues(
         const content = memory.content.toLowerCase();
         let hits = 0;
         for (const token of tokens) if (content.includes(token)) hits += 1;
-        if (hits > 0) scored.push({ memory, hits });
+        if (hits > 0) {
+            scored.push({
+                memory,
+                hits,
+                freshness: proactiveFreshnessKey(recentRanks, memory.id),
+            });
+        }
     }
     scored.sort(
         (left, right) =>
             right.hits - left.hits ||
+            left.freshness - right.freshness ||
             right.memory.importance - left.memory.importance ||
-            right.memory.id - left.memory.id,
+            right.memory.updatedAt - left.memory.updatedAt ||
+            left.memory.id - right.memory.id,
     );
     return scored.slice(0, limit).map((entry) => entry.memory);
 }
