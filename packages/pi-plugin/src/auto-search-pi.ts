@@ -324,14 +324,11 @@ function sensoryRecallSourceText(messages: readonly AgentMessage[], currentRawTe
 	return currentRawText;
 }
 
-function recallUnvoicedOngoingNotesForSensoryText(args: {
+function collectUnvoicedOngoingNotesForSave(args: {
 	db: Database;
 	sessionId: string;
 	projectPath: string;
-	rawText: string;
-	messages: readonly AgentMessage[];
 	assistantText: string;
-	structuredTerms?: readonly string[];
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
@@ -354,7 +351,41 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 		const onlySave = [...saves][0] ?? null;
 		unvoiced = active.filter((note) => note.saveId === onlySave);
 	}
-	unvoiced = unvoiced.filter((note) => !mentioned.has(note.id));
+	return unvoiced.filter((note) => !mentioned.has(note.id));
+}
+
+function sessionSurfacedOngoingNoteIds(db: Database, sessionId: string): Set<number> {
+	const ids = new Set<number>();
+	for (const decision of getAutoSearchHintDecisions(db, sessionId)) {
+		if (decision.decision !== "hint" || typeof decision.text !== "string") continue;
+		for (const match of decision.text.matchAll(/#(\d+)\s+\(ONGOING_NOTE\)/gu)) {
+			const id = Number.parseInt(match[1] ?? "", 10);
+			if (Number.isSafeInteger(id)) ids.add(id);
+		}
+	}
+	return ids;
+}
+
+function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: ReadonlySet<number>): Note | undefined {
+	const candidates = notes.filter((note) => !excludeIds.has(note.id));
+	return (
+		candidates.find((note) => note.ongoingKind === "aftermath") ??
+		candidates.find((note) => note.ongoingKind === "personal_thought") ??
+		candidates[candidates.length - 1]
+	);
+}
+
+function recallUnvoicedOngoingNotesForSensoryText(args: {
+	db: Database;
+	sessionId: string;
+	projectPath: string;
+	rawText: string;
+	messages: readonly AgentMessage[];
+	assistantText: string;
+	structuredTerms?: readonly string[];
+	unvoicedPool?: readonly Note[];
+}): Note[] {
+	const unvoiced = args.unvoicedPool ?? collectUnvoicedOngoingNotesForSave(args);
 	if (unvoiced.length === 0) return [];
 	const terms =
 		args.structuredTerms !== undefined && args.structuredTerms.length > 0
@@ -649,7 +680,20 @@ type SceneCueOutcome =
  * anybody reading their prose.
  * </p>
  */
-function readSceneCueFrame(rawText: string): SceneCueReading {
+function readSceneCueFrame(rawText: string, turnContext?: TurnRecallContext): SceneCueReading {
+	if (turnContext?.sceneFresh !== undefined && turnContext?.sceneCues !== undefined) {
+		if (rawText.includes("<execution-result>") && !turnContext.sceneFresh) {
+			return { kind: "skipped", reason: "receipt_turn" };
+		}
+		if (!turnContext.sceneFresh) return { kind: "skipped", reason: "reading_stale" };
+		return {
+			kind: "frame",
+			frame: Object.freeze({
+				cues: [...turnContext.sceneCues],
+				key: turnContext.sceneCues.join(SCENE_CUE_SEPARATOR),
+			}),
+		};
+	}
 	const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText);
 	const lines = block === null ? [] : (block[1] ?? "").trim().split("\n").map((line) => line.trim());
 	// `刚刚更新` is the producer's own word for `ageTurns === 0`: the reading beside this turn was taken for it.
@@ -683,9 +727,10 @@ function composeSceneCueRecall(
 		sessionId: string;
 		projectPath: string;
 		rawText: string;
+		turnContext?: TurnRecallContext;
 	}>,
 ): SceneCueOutcome {
-	const reading = readSceneCueFrame(args.rawText);
+	const reading = readSceneCueFrame(args.rawText, args.turnContext);
 	if (reading.kind === "skipped") return reading;
 	const { frame } = reading;
 	const changed = sceneCueFrames.get(args.sessionId) !== frame.key;
@@ -1545,6 +1590,16 @@ export async function runAutoSearchHintForPi(args: {
 						turnContext !== undefined
 							? mergeUniqueRecallCues(turnContext.weatherCues, turnContext.cues)
 							: undefined;
+					const assistantText = assistantOutputText(messages);
+					const unvoicedPool =
+						companionBusy && !hasRecallIntent
+							? []
+							: collectUnvoicedOngoingNotesForSave({
+									db,
+									sessionId,
+									projectPath: options.projectPath,
+									assistantText,
+								});
 					const sensoryNotes =
 						companionBusy && !hasRecallIntent
 							? []
@@ -1554,8 +1609,9 @@ export async function runAutoSearchHintForPi(args: {
 									projectPath: options.projectPath,
 									rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
 									messages,
-									assistantText: assistantOutputText(messages),
+									assistantText,
 									structuredTerms: structuredSensoryTerms,
+									unvoicedPool,
 								});
 					const sensoryHits = ongoingSensoryNoteHits(sensoryNotes);
 					const historyHits =
@@ -1578,6 +1634,7 @@ export async function runAutoSearchHintForPi(args: {
 						sessionId,
 						projectPath: options.projectPath,
 						rawText: rawPartsText,
+						turnContext,
 					});
 					if (scene.kind === "skipped") {
 						if (!hasRecallIntent) {
@@ -1667,6 +1724,27 @@ export async function runAutoSearchHintForPi(args: {
 						if (picked.length > 0) {
 							worldDriveBlock = `\n\n${buildWorldDriveRecallBlock(picked[0])}`;
 							payloads.push(worldDriveBlock);
+						}
+					}
+
+					if (
+						!companionBusy &&
+						payloads.length === 0 &&
+						reunion.kind !== "recall" &&
+						(worldDriveTurn !== null || hasChatWorldCueTurn)
+					) {
+						const fallbackNote = pickFallbackUnvoicedOngoingNote(
+							unvoicedPool,
+							sessionSurfacedOngoingNoteIds(db, sessionId),
+						);
+						if (fallbackNote !== undefined) {
+							payloads.push(
+								`\n\n${buildWorldDriveRecallBlock({
+									id: fallbackNote.id,
+									category: "ONGOING_NOTE",
+									content: fallbackNote.content,
+								})}`,
+							);
 						}
 					}
 

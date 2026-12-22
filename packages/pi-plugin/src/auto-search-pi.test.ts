@@ -3091,4 +3091,104 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("drives scene_cues from structured TurnRecallContext.sceneCues and sceneFresh without prose headers", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-struct-scene`;
+		const sid = sessionId("struct-scene");
+		seedScenePool(db, projectPath);
+		const strawberry = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "熟透的草莓可以先收进红箱子，留着做果酱。",
+			importance: 60,
+		});
+		try {
+			const delivered = await deliver(db, sid, projectPath, userMessage("现在去田里转转", 1), "entry-struct-scene", {
+				recallContext: {
+					triggers: ["idle_intention"],
+					cues: ["农场", "草莓"],
+					weatherCues: ["晴天"],
+					companionBusy: false,
+					playerText: "",
+					sceneCues: ["草莓"],
+					sceneFresh: true,
+				},
+			});
+			expect(delivered).toContain(`- #${strawberry.id} (SEMANTIC_MEMORY)`);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("surfaces an unvoiced non-sensory personal_thought once per session on sunny casual chat and avoids nagging turn 2", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-personal-concern`;
+		const sid1 = sessionId("personal-concern-s1");
+		const sid2 = sessionId("personal-concern-s2");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "玩家说下周要考英语四级，最近复习有点紧张。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		const sunnyTick = userMessage("<world-state>\n世界（revision 1，刚刚更新） 11:00；天气：晴天\n</world-state>", 1);
+		try {
+			const tickOut = await deliver(db, sid1, projectPath, sunnyTick, "entry-p-tick", {
+				recallContext: {
+					triggers: ["partner_presence_edge"],
+					cues: ["农场"],
+					weatherCues: ["晴天"],
+					companionBusy: false,
+					playerText: "",
+					sceneCues: [],
+					sceneFresh: true,
+				},
+			});
+			expect(tickOut).toContain(`- #${note.id} (ONGOING_NOTE)`);
+
+			const secondTurnSameSession = await deliver(
+				db,
+				sid1,
+				projectPath,
+				userMessage("今天风挺大的，走吧", 2),
+				"entry-p-second",
+				{
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "今天风挺大的，走吧",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				},
+			);
+			expect(secondTurnSameSession).not.toContain(`- #${note.id} (ONGOING_NOTE)`);
+
+			const freshSession = await deliver(
+				db,
+				sid2,
+				projectPath,
+				userMessage("我回来啦，累死了", 1),
+				"entry-p-fresh",
+				{
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "我回来啦，累死了",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				},
+			);
+			expect(freshSession).toContain(`- #${note.id} (ONGOING_NOTE)`);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });

@@ -97,6 +97,8 @@ export type TurnRecallContext = Readonly<{
 	weatherCues: readonly string[];
 	companionBusy: boolean;
 	playerText: string;
+	sceneCues?: readonly string[];
+	sceneFresh?: boolean;
 }>;
 
 function turnRecallContextMap(): Map<string, TurnRecallContext> {
