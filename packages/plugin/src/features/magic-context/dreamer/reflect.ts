@@ -203,7 +203,7 @@ export function parseReflectLearnings(
 }
 
 export type ReflectNoteAction =
-    | Readonly<{ action: "open"; content: string; ongoingKind: OngoingNoteKind }>
+    | Readonly<{ action: "open"; content: string; ongoingKind: OngoingNoteKind; cues?: string }>
     | Readonly<{ action: "close"; match: string }>;
 
 /**
@@ -226,6 +226,7 @@ export function parseReflectNoteActions(
         const body = (match[2] ?? "").replace(/\s+/gu, " ").trim();
         const actionAttr = /\baction\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
         const kindAttr = /\bkind\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
+        const cuesAttr = /\bcues\s*=\s*"([^"]*)"/i.exec(attrs)?.[1]?.replace(/\s+/gu, " ").trim();
         const ongoingKind: OngoingNoteKind =
             kindAttr === "aftermath" ? "aftermath" : "personal_thought";
         if (
@@ -234,7 +235,12 @@ export function parseReflectNoteActions(
             body.length > 0 &&
             !refusesCrossStoryWorldviewTakeover(body)
         ) {
-            actions.push({ action: "open", content: body, ongoingKind });
+            actions.push({
+                action: "open",
+                content: body,
+                ongoingKind,
+                ...(cuesAttr ? { cues: cuesAttr } : {}),
+            });
             openedKinds.add(ongoingKind);
         } else if (actionAttr === "close") {
             const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? body;
@@ -306,6 +312,7 @@ export function applyReflectNoteActions(
                     projectPath: projectIdentity,
                     content: item.content,
                     ongoingKind: item.ongoingKind,
+                    surfaceCondition: item.cues ?? null,
                     saveId,
                     writtenAtTotalDays: totalDays,
                     replaceActive: false,

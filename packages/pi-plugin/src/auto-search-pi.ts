@@ -408,12 +408,28 @@ function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: Rea
 	const candidates = notes.filter(
 		(note) =>
 			!excludeIds.has(note.id) &&
+			note.surfaceCondition === null &&
 			(note.ongoingKind === "aftermath" || note.ongoingKind === "personal_thought"),
 	);
 	return (
 		candidates.find((note) => note.ongoingKind === "aftermath") ??
 		candidates.find((note) => note.ongoingKind === "personal_thought")
 	);
+}
+
+function ongoingNoteMatchesSensoryTerms(note: Note, terms: readonly string[]): boolean {
+	if (typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0) {
+		const cues = note.surfaceCondition
+			.split(/[,，;；\s]+/u)
+			.map((token) => token.trim().toLowerCase())
+			.filter((token) => token.length > 0);
+		return terms.some((rawTerm) => {
+			const term = rawTerm.toLowerCase();
+			return cues.some((cue) => cue.includes(term) || term.includes(cue));
+		});
+	}
+	const content = note.content.toLowerCase();
+	return terms.some((term) => content.includes(term.toLowerCase()));
 }
 
 function recallUnvoicedOngoingNotesForSensoryText(args: {
@@ -433,10 +449,7 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 			: sensoryRecallTermsFromDeliveredText(sensoryRecallSourceText(args.messages, args.rawText));
 	if (terms.length === 0) return [];
 	return unvoiced
-		.filter((note) => {
-			const content = note.content.toLowerCase();
-			return terms.some((term) => content.includes(term.toLowerCase()));
-		})
+		.filter((note) => ongoingNoteMatchesSensoryTerms(note, terms))
 		.slice(0, 1);
 }
 
@@ -1207,7 +1220,7 @@ function extractWorldDriveRecallCues(rawText: string): string[] {
 const WORLD_DRIVE_MIN_IMPORTANCE = 50;
 const WORLD_DRIVE_MAX_CHARS = 360;
 const WORLD_DRIVE_RECALL_DIRECTION =
-	"（此刻没在忙，若觉得合景就自然带一句，不必硬提或照念原文）";
+	"（此刻没在忙，若觉得合景就顺口自然带一句，别宣称‘我记得你说过’，也别硬提或照念原文）";
 
 function buildWorldDriveRecallBlock(memory: { id: number; category: string; content: string }): string {
 	const head = `- #${memory.id} (${memory.category}): `;

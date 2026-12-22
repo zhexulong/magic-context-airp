@@ -153,6 +153,7 @@ interface OngoingNoteInput {
     content: string;
     anchorOrdinal?: number | null;
     ongoingKind?: OngoingNoteKind | null;
+    surfaceCondition?: string | null;
     saveId?: string | null;
     writtenAtTotalDays?: number | null;
     /** When false, a new note does not dismiss an active note of the same kind and save. */
@@ -445,11 +446,12 @@ export function addNote(
                     }
                     return db
                         .prepare(
-                            "INSERT INTO notes (type, status, content, project_path, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                            "INSERT INTO notes (type, status, content, project_path, surface_condition, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
                         )
                         .get(
                             options.content,
                             ongoing.projectPath,
+                            ongoing.surfaceCondition?.trim() || null,
                             now,
                             now,
                             getHarness(),

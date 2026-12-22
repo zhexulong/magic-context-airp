@@ -824,4 +824,26 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
             ),
         ).toBe(false);
     });
+
+    test("parseReflectNoteActions and applyReflectNoteActions persist optional write-time cues into ongoing note surfaceCondition", () => {
+        const database = freshDb();
+        const parsed = parseReflectNoteActions(
+            `<notes>
+  <note action="open" kind="personal_thought" cues="下雨,雨天,姜茶">记着给你留口热的，真落雨就端上一杯热姜茶。</note>
+</notes>`,
+            "ongoing-interaction",
+        );
+        expect(parsed).toEqual([
+            {
+                action: "open",
+                ongoingKind: "personal_thought",
+                content: "记着给你留口热的，真落雨就端上一杯热姜茶。",
+                cues: "下雨,雨天,姜茶",
+            },
+        ]);
+        applyReflectNoteActions(database, PROJECT, parsed, { saveId: "447088730", totalDays: 5 });
+        const stored = getOngoingNotes(database, PROJECT, { saveId: "447088730" });
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.surfaceCondition).toBe("下雨,雨天,姜茶");
+    });
 });

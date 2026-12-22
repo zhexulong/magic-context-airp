@@ -3346,4 +3346,70 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("withholds condition-bound personal_thought on sunny idle turns and triggers it via write-time surfaceCondition cues when rain arrives", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-conditional-cues`;
+		const sid = sessionId("conditional-cues");
+		// Body intentionally avoids literal "雨" so recall MUST use write-time surfaceCondition cues.
+		const rainyDrink = addNote(db, "ongoing", {
+			projectPath,
+			content: "记得给发小端一杯热姜茶捂手，冰水一概不碰。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+			surfaceCondition: "下雨,雨天",
+		} as never);
+		const sunnyIdleTurn = userMessage(
+			"<world-state>\n世界（revision 1，刚刚更新） 10:00；天气：晴天\n</world-state>",
+			1,
+		);
+		const rainyTurn = userMessage(
+			"<world-state>\n世界（revision 2，刚刚更新） 06:10；天气：雨天\n</world-state>",
+			2,
+		);
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [sunnyIdleTurn],
+				entryIds: ["u-sunny"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["idle_intention"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(sunnyIdleTurn)).not.toContain(rainyDrink.content);
+
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [sunnyIdleTurn, assistantMessage("早风真舒服。", 1_500), rainyTurn],
+				entryIds: ["u-sunny", "a-sunny", "u-rain"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["day_started"],
+						cues: ["农场"],
+						weatherCues: ["雨天"],
+						companionBusy: false,
+						playerText: "",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(rainyTurn)).toContain(rainyDrink.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });
