@@ -3191,4 +3191,134 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("does not mark newly reflected aftermath or personal_thought voiced from pre-creation speech or private ctx_note calls", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-precreation-voicing`;
+		const sid = sessionId("precreation-voicing");
+		const noteCreatedAt = 1_797_957_005_733;
+		const aftermath = addNote(db, "ongoing", {
+			projectPath,
+			content: "昨晚你心里堵、话也冲，我嘴上没让，回头还惦记着这口气顺没顺。",
+			ongoingKind: "aftermath",
+			saveId: "447088730",
+		});
+		const thought = addNote(db, "ongoing", {
+			projectPath,
+			content: "明天你一整天不在，我自个儿排一天，倒想看看不把活排满能闲出点什么来。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		const workPlan = addNote(db, "ongoing", {
+			projectPath,
+			content: "第6天（你进城一整天，自己安排）：铜矿石先留着。",
+		});
+		db.prepare("UPDATE notes SET created_at = ?, updated_at = ? WHERE id IN (?, ?)").run(
+			noteCreatedAt,
+			noteCreatedAt,
+			aftermath.id,
+			thought.id,
+		);
+		const day1SpeechBeforeReflection = assistantMessage(
+			"行，明天你一整天不在，我还省心了。昨晚那事你自己忙你的。",
+			noteCreatedAt - 120_000,
+		);
+		const day2PrivateNoteUpdate = {
+			role: "assistant" as const,
+			content: [
+				{
+					type: "toolCall" as const,
+					id: "call_note_1",
+					name: "ctx_note",
+					arguments: {
+						action: "update",
+						content: "第6天（你进城一整天，自己安排）昨晚心里堵的事先记着，回头排一天清闲。",
+					},
+				},
+			],
+			api: "test-api",
+			provider: "test-provider",
+			model: "test-model",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+			stopReason: "toolUse" as const,
+			timestamp: noteCreatedAt + 10_000,
+		};
+		const day2MorningTurn = userMessage("你那边进展怎么样了？", noteCreatedAt + 20_000);
+		const messagesBeforeSpeaking = [
+			userMessage("明天我进城不在", noteCreatedAt - 130_000),
+			day1SpeechBeforeReflection,
+			day2PrivateNoteUpdate,
+			day2MorningTurn,
+		];
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: messagesBeforeSpeaking,
+				entryIds: ["u-d1", "a-d1", "a-note", "u-d2"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "你那边进展怎么样了？",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			const notesAfterTurn1 = getOngoingNotes(db, projectPath);
+			expect(notesAfterTurn1.find((n) => n.id === aftermath.id)?.voicedSessionId).toBeNull();
+			expect(notesAfterTurn1.find((n) => n.id === thought.id)?.voicedSessionId).toBeNull();
+			expect(notesAfterTurn1.find((n) => n.id === workPlan.id)?.voicedSessionId).toBeNull();
+			expect(textOf(day2MorningTurn)).toContain(aftermath.content);
+			expect(textOf(day2MorningTurn)).not.toContain(workPlan.content);
+
+			const day2SpokenAftermath = {
+				role: "assistant" as const,
+				content: [
+					{
+						type: "toolCall" as const,
+						id: "call_say_2",
+						name: "stardew_say",
+						arguments: { text: "昨晚你心里堵、话也冲，我也一直惦记着你这口气顺没顺。" },
+					},
+				],
+				api: "test-api",
+				provider: "test-provider",
+				model: "test-model",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+				stopReason: "toolUse" as const,
+				timestamp: noteCreatedAt + 30_000,
+			};
+			const day2NextTurn = userMessage("今天风不错", noteCreatedAt + 40_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [day2MorningTurn, day2SpokenAftermath, day2NextTurn],
+				entryIds: ["u-d2", "a-say", "u-d2b"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "今天风不错",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			const notesAfterSpeaking = getOngoingNotes(db, projectPath);
+			expect(notesAfterSpeaking.find((n) => n.id === aftermath.id)?.voicedSessionId).toBe(sid);
+			expect(notesAfterSpeaking.find((n) => n.id === thought.id)?.voicedSessionId).toBeNull();
+			expect(textOf(day2NextTurn)).toContain(thought.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });

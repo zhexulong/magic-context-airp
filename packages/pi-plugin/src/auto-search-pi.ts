@@ -289,15 +289,35 @@ function noteMentionTokens(content: string): readonly string[] {
 	return [...tokens];
 }
 
-function assistantOutputText(messages: readonly AgentMessage[]): string {
+function assistantSpokenTextSince(messages: readonly AgentMessage[], sinceMs: number): string {
 	const parts: string[] = [];
+	const realSince = Number.isFinite(sinceMs) && sinceMs >= 1_000_000_000_000;
 	for (const message of messages) {
-		const candidate = message as { role?: unknown; content?: unknown };
+		const candidate = message as { role?: unknown; content?: unknown; timestamp?: unknown };
 		if (candidate?.role !== "assistant" || !Array.isArray(candidate.content)) continue;
-		for (const part of candidate.content as Array<{ type?: unknown; text?: unknown; arguments?: unknown }>) {
+		const ts =
+			typeof candidate.timestamp === "number" && Number.isFinite(candidate.timestamp)
+				? candidate.timestamp
+				: 0;
+		if (realSince && ts >= 1_000_000_000_000 && ts < sinceMs) continue;
+		for (const part of candidate.content as Array<{
+			type?: unknown;
+			text?: unknown;
+			name?: unknown;
+			arguments?: unknown;
+		}>) {
 			if (part?.type === "text" && typeof part.text === "string") parts.push(part.text);
-			else if (part?.type === "toolCall" && part.arguments !== undefined) {
-				parts.push(typeof part.arguments === "string" ? part.arguments : JSON.stringify(part.arguments));
+			else if (
+				part?.type === "toolCall" &&
+				part.name === "stardew_say" &&
+				part.arguments !== undefined &&
+				part.arguments !== null
+			) {
+				const rawArgs =
+					typeof part.arguments === "string"
+						? part.arguments
+						: (part.arguments as { text?: unknown }).text;
+				if (typeof rawArgs === "string" && rawArgs.length > 0) parts.push(rawArgs);
 			}
 		}
 	}
@@ -324,20 +344,38 @@ function sensoryRecallSourceText(messages: readonly AgentMessage[], currentRawTe
 	return currentRawText;
 }
 
+function noteWasSpokenToPlayer(
+	note: Note,
+	messages: readonly AgentMessage[],
+): boolean {
+	const spoken = assistantSpokenTextSince(messages, note.createdAt).toLowerCase();
+	if (spoken.length === 0) return false;
+	const tokens = noteMentionTokens(note.content);
+	if (tokens.length === 0) return false;
+	const threshold = tokens.length <= 2 ? 1 : 2;
+	let hits = 0;
+	for (const token of tokens) {
+		if (spoken.includes(token.toLowerCase())) {
+			hits += 1;
+			if (hits >= threshold) return true;
+		}
+	}
+	return false;
+}
+
 function collectUnvoicedOngoingNotesForSave(args: {
 	db: Database;
 	sessionId: string;
 	projectPath: string;
-	assistantText: string;
+	messages: readonly AgentMessage[];
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
 		(note) => note.voicedSessionId !== args.sessionId,
 	);
-	const spoken = args.assistantText.toLowerCase();
 	const mentioned = new Set<number>();
 	for (const note of active) {
-		if (noteMentionTokens(note.content).some((token) => spoken.includes(token.toLowerCase()))) {
+		if (noteWasSpokenToPlayer(note, args.messages)) {
 			mentioned.add(note.id);
 			voiceNote(args.db, note.id, { projectPath: args.projectPath, sessionId: args.sessionId });
 		}
@@ -367,11 +405,14 @@ function sessionSurfacedOngoingNoteIds(db: Database, sessionId: string): Set<num
 }
 
 function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: ReadonlySet<number>): Note | undefined {
-	const candidates = notes.filter((note) => !excludeIds.has(note.id));
+	const candidates = notes.filter(
+		(note) =>
+			!excludeIds.has(note.id) &&
+			(note.ongoingKind === "aftermath" || note.ongoingKind === "personal_thought"),
+	);
 	return (
 		candidates.find((note) => note.ongoingKind === "aftermath") ??
-		candidates.find((note) => note.ongoingKind === "personal_thought") ??
-		candidates[candidates.length - 1]
+		candidates.find((note) => note.ongoingKind === "personal_thought")
 	);
 }
 
@@ -381,7 +422,6 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 	projectPath: string;
 	rawText: string;
 	messages: readonly AgentMessage[];
-	assistantText: string;
 	structuredTerms?: readonly string[];
 	unvoicedPool?: readonly Note[];
 }): Note[] {
@@ -1590,7 +1630,6 @@ export async function runAutoSearchHintForPi(args: {
 						turnContext !== undefined
 							? mergeUniqueRecallCues(turnContext.weatherCues, turnContext.cues)
 							: undefined;
-					const assistantText = assistantOutputText(messages);
 					const unvoicedPool =
 						companionBusy && !hasRecallIntent
 							? []
@@ -1598,7 +1637,7 @@ export async function runAutoSearchHintForPi(args: {
 									db,
 									sessionId,
 									projectPath: options.projectPath,
-									assistantText,
+									messages,
 								});
 					const sensoryNotes =
 						companionBusy && !hasRecallIntent
@@ -1609,7 +1648,6 @@ export async function runAutoSearchHintForPi(args: {
 									projectPath: options.projectPath,
 									rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
 									messages,
-									assistantText,
 									structuredTerms: structuredSensoryTerms,
 									unvoicedPool,
 								});
