@@ -772,7 +772,7 @@ function expandWeatherRawText(rawText: string): string {
 	return `${rawText}\n${extras.join(" ")}`;
 }
 
-function extractWeatherAndLocationCues(rawText: string): string[] {
+function extractWeatherCues(rawText: string): string[] {
 	const cues: string[] = [];
 	const seen = new Set<string>();
 	const add = (token: string): void => {
@@ -782,15 +782,24 @@ function extractWeatherAndLocationCues(rawText: string): string[] {
 			cues.push(clean);
 		}
 	};
-	for (const match of rawText.matchAll(/天气[:：]\s*([^\s；;\n<]+)/gu)) {
+	for (const match of rawText.matchAll(/天气[:：]\s*([^\s；;\n<()（）]+)/gu)) {
 		const token = match[1]?.trim() ?? "";
-		if (!token) continue;
+		if (!token || token === "未知") continue;
 		add(token);
 		for (const synonym of WEATHER_CUE_SYNONYMS[token] ?? []) add(synonym);
 	}
+	return cues;
+}
+
+function extractWeatherAndLocationCues(rawText: string): string[] {
+	const cues = extractWeatherCues(rawText);
+	const seen = new Set<string>(cues);
 	for (const match of rawText.matchAll(/位置[:：]\s*([^\s；;\n<()（）]+)/gu)) {
 		const place = match[1]?.trim() ?? "";
-		if (place && place !== "未知") add(place);
+		if (place && place !== "未知" && !seen.has(place)) {
+			seen.add(place);
+			cues.push(place);
+		}
 	}
 	return cues;
 }
@@ -1006,11 +1015,12 @@ function readSceneCueFrame(rawText: string, turnContext?: TurnRecallContext): Sc
 			return { kind: "skipped", reason: "receipt_turn" };
 		}
 		if (!turnContext.sceneFresh) return { kind: "skipped", reason: "reading_stale" };
+		const cues = mergeUniqueRecallCues(turnContext.sceneCues, turnContext.weatherCues ?? []);
 		return {
 			kind: "frame",
 			frame: Object.freeze({
-				cues: [...turnContext.sceneCues],
-				key: turnContext.sceneCues.join(SCENE_CUE_SEPARATOR),
+				cues,
+				key: cues.join(SCENE_CUE_SEPARATOR),
 			}),
 		};
 	}
@@ -1032,11 +1042,14 @@ function readSceneCueFrame(rawText: string, turnContext?: TurnRecallContext): Sc
 	const cues =
 		line === undefined
 			? []
-			: line
-					.slice(SCENE_CUE_HEAD.length)
-					.split(SCENE_CUE_SEPARATOR)
-					.map((cue) => cue.trim())
-					.filter((cue) => cue.length > 0);
+			: mergeUniqueRecallCues(
+					line
+						.slice(SCENE_CUE_HEAD.length)
+						.split(SCENE_CUE_SEPARATOR)
+						.map((cue) => cue.trim())
+						.filter((cue) => cue.length > 0),
+					extractWeatherCues(lines.join("\n")),
+				);
 	return { kind: "frame", frame: Object.freeze({ cues, key: cues.join(SCENE_CUE_SEPARATOR) }) };
 }
 

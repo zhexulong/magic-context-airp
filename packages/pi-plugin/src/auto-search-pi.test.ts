@@ -3899,4 +3899,92 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("recalls rainy-day SEMANTIC_MEMORY via weatherCues in both structured turnContext and <world-state> fallback scene_cues", async () => {
+		const db = createTestDb();
+		const projectPath = `git:scene-cue-weather-${String(Date.now())}`;
+		const sidStructured = sessionId("weather-structured");
+		const sidFallback = sessionId("weather-fallback");
+		for (const filler of [
+			"昨天跟发小一起看了南边水塘边上的野草。",
+			"罗宾木匠铺九点开门，买木头得赶早。",
+			"广场旁边有张长椅可以坐着发呆。",
+		]) {
+			insertMemory(db, { projectPath, category: "INTERACTION_EPISODE", content: filler });
+		}
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "铜矿石、煤炭和小桶里的东西都不卖出。",
+			importance: 75,
+		});
+		const rainyTea = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "下雨天在矿洞或外头走动别着凉，记得顺手泡杯热姜茶暖暖身子。",
+			importance: 80,
+		});
+		try {
+			const sceneObservations: MemoryRecallObservation[] = [];
+			const unregister = registerMemoryRecallObserver(sidStructured, (observation) =>
+				sceneObservations.push(observation),
+			);
+			const structuredFrame = userMessage(
+				[
+					"<world-state>",
+					"世界（revision 10，刚刚更新）",
+					"06:30；天气：雨天；身体: 忙碌",
+					"场景名词：草莓；小桶",
+					"</world-state>",
+				].join("\n"),
+				1,
+			);
+			const structuredDelivered = await deliver(
+				db,
+				sidStructured,
+				projectPath,
+				structuredFrame,
+				"entry-weather-structured-1",
+				{
+					recallContext: {
+						triggers: [],
+						cues: ["草莓", "小桶"],
+						weatherCues: ["雨天", "下雨"],
+						companionBusy: true,
+						playerText: "",
+						sceneCues: ["草莓", "小桶"],
+						sceneFresh: true,
+					},
+				},
+			);
+			unregister();
+			expect(structuredDelivered).toContain("<memory-recall>");
+			expect(structuredDelivered).toContain(`- #${rainyTea.id} (SEMANTIC_MEMORY)`);
+			expect(structuredDelivered).toContain("热姜茶");
+			expect(sceneObservations[0]?.mode).toBe("scene_cues");
+			expect(sceneObservations[0]?.memoryIds).toContain(rainyTea.id);
+
+			const fallbackFrame = userMessage(
+				[
+					"<world-state>",
+					"世界（revision 11，刚刚更新）",
+					"06:40；天气：雨天；身体: 空闲",
+					"场景名词：草莓；小桶",
+					"</world-state>",
+				].join("\n"),
+				2,
+			);
+			const fallbackDelivered = await deliver(
+				db,
+				sidFallback,
+				projectPath,
+				fallbackFrame,
+				"entry-weather-fallback-1",
+			);
+			expect(fallbackDelivered).toContain("<memory-recall>");
+			expect(fallbackDelivered).toContain(`- #${rainyTea.id} (SEMANTIC_MEMORY)`);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });
