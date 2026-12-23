@@ -491,7 +491,7 @@ function collectUnvoicedOngoingNotesForSave(args: {
 		const saves = new Set(active.map((note) => note.saveId).filter((save): save is string => save !== null));
 		if (saves.size > 1) return [];
 		const onlySave = [...saves][0] ?? null;
-		unvoiced = active.filter((note) => note.saveId === onlySave);
+		unvoiced = active.filter((note) => note.saveId === null || note.saveId === onlySave);
 	}
 	return unvoiced.filter((note) => !mentioned.has(note.id) && !surfaceState.cappedIds.has(note.id));
 }
@@ -1040,6 +1040,19 @@ function readSceneCueFrame(rawText: string, turnContext?: TurnRecallContext): Sc
 	return { kind: "frame", frame: Object.freeze({ cues, key: cues.join(SCENE_CUE_SEPARATOR) }) };
 }
 
+function sceneMemoryPoolWatermark(db: Database, projectPath: string): string {
+	const row = db
+		.prepare(
+			`SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(MAX(updated_at), 0) AS max_updated
+			   FROM memories
+			  WHERE project_path = ?
+			    AND status IN ('active', 'permanent')
+			    AND category IN ('SEMANTIC_MEMORY', 'INTERACTION_EPISODE')`,
+		)
+		.get(projectPath) as { cnt?: number; max_id?: number; max_updated?: number } | undefined;
+	return `${String(row?.cnt ?? 0)}:${String(row?.max_id ?? 0)}:${String(row?.max_updated ?? 0)}`;
+}
+
 /** The scene-cue lane's whole decision: one frame in, the payload or the named gate out. */
 function composeSceneCueRecall(
 	args: Readonly<{
@@ -1053,10 +1066,11 @@ function composeSceneCueRecall(
 	const reading = readSceneCueFrame(args.rawText, args.turnContext);
 	if (reading.kind === "skipped") return reading;
 	const { frame } = reading;
-	const changed = sceneCueFrames.get(args.sessionId) !== frame.key;
+	const frameKey = `${frame.key}\u0000${sceneMemoryPoolWatermark(args.db, args.projectPath)}`;
+	const changed = sceneCueFrames.get(args.sessionId) !== frameKey;
 	// The frame is recorded BEFORE the search: a scene that found nothing this turn is still the scene the next frame is
 	// compared against, which is what makes the delta a delta rather than a cache of hits.
-	sceneCueFrames.set(args.sessionId, frame.key);
+	sceneCueFrames.set(args.sessionId, frameKey);
 	if (frame.cues.length === 0) return { kind: "skipped", reason: "no_cues" };
 	if (!changed) return { kind: "skipped", reason: "cues_unchanged" };
 	const kept: MemoryCueRecall[] = [];

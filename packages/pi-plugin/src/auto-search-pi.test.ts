@@ -3818,4 +3818,85 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("keeps saveId=null ongoing personal_thought notes alongside a save-scoped aftermath note and re-runs scene_cues when a new semantic memory lands", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-save-null-and-watermark`;
+		const sid = sessionId("save-null-and-watermark");
+		const previousSaveId = process.env.GAMEBUDDY_SAVE_ID;
+		delete process.env.GAMEBUDDY_SAVE_ID;
+		addNote(db, "ongoing", {
+			projectPath,
+			content: "昨晚心里堵，只想在外头吹会儿风喘口气。",
+			ongoingKind: "aftermath",
+			saveId: "447088730",
+		});
+		const thought = addNote(db, "ongoing", {
+			projectPath,
+			content: "雨天不用浇水，正好不紧不慢地下矿洞多摸两层。",
+			ongoingKind: "personal_thought",
+			saveId: null,
+			surfaceCondition: "下雨,雨天,矿洞,空闲",
+			replaceActive: false,
+		} as never);
+		try {
+			const rainyFrame = userMessage(
+				[
+					"<world-state>",
+					"世界（revision 1，刚刚更新）",
+					"08:00；天气：雨天；身体: 空闲",
+					"场景名词：铜矿石；小桶",
+					"</world-state>",
+				].join("\n"),
+				1,
+			);
+			const firstTurn = await deliver(db, sid, projectPath, rainyFrame, "entry-save-null-1", {
+				recallContext: {
+					triggers: [],
+					cues: ["铜矿石", "小桶"],
+					weatherCues: ["雨天", "下雨"],
+					companionBusy: false,
+					playerText: "",
+					sceneCues: ["铜矿石", "小桶"],
+					sceneFresh: true,
+				},
+			});
+			expect(firstTurn).toContain(thought.content);
+
+			// Background Dreamer adds a new SEMANTIC_MEMORY while the exact same sceneCues persist on the next turn.
+			const oreRule = insertMemory(db, {
+				projectPath,
+				category: "SEMANTIC_MEMORY",
+				content: "铜矿石、煤炭和小桶里的东西都不卖出，攒着打东西用。",
+				importance: 75,
+			});
+			const sameFrameAfterDream = userMessage(
+				[
+					"<world-state>",
+					"世界（revision 2，刚刚更新）",
+					"08:20；天气：雨天；身体: 空闲",
+					"场景名词：铜矿石；小桶",
+					"</world-state>",
+				].join("\n"),
+				2,
+			);
+			const secondTurn = await deliver(db, sid, projectPath, sameFrameAfterDream, "entry-watermark-2", {
+				recallContext: {
+					triggers: [],
+					cues: ["铜矿石", "小桶"],
+					weatherCues: ["雨天", "下雨"],
+					companionBusy: false,
+					playerText: "",
+					sceneCues: ["铜矿石", "小桶"],
+					sceneFresh: true,
+				},
+			});
+			expect(secondTurn).toContain(`- #${oreRule.id} (SEMANTIC_MEMORY)`);
+		} finally {
+			if (previousSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+			else process.env.GAMEBUDDY_SAVE_ID = previousSaveId;
+			closeQuietly(db);
+		}
+	});
 });
