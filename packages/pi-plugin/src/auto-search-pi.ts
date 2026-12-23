@@ -232,11 +232,30 @@ function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: n
 	return intentText.length >= minPromptChars;
 }
 
-const SENSORY_COMMON_HAN = new Set(
-	"天气今明早晚午夜时刻我你他她它的了在是也就都还又和与这那有没不一个上下里来到去说做想会要把被给让看听很太真好吗吧啊呢着过得地分秒大小".split(
-		"",
-	),
-);
+const SENSORY_NEGATION_CLAUSE_PATTERN = /(?:没(?:有)?|别|不要|不去|别去|算了|取消|不是|并非|勿)/u;
+const ONGOING_NOTE_MAX_SURFACES_PER_SESSION = 4;
+
+function stripNegatedClauses(text: string): string {
+	const kept: string[] = [];
+	for (const rawClause of text.split(/[,，。！？!?；;\n]+/u)) {
+		const clause = rawClause.trim();
+		if (clause.length === 0 || SENSORY_NEGATION_CLAUSE_PATTERN.test(clause)) continue;
+		kept.push(clause);
+	}
+	return kept.join(" ");
+}
+
+function expandCueTermSynonyms(term: string, out: Set<string>): void {
+	const trimmed = term.trim();
+	if (trimmed.length === 0) return;
+	out.add(trimmed);
+	for (const [key, synonyms] of Object.entries(WEATHER_CUE_SYNONYMS)) {
+		if (trimmed === key || (key.length >= 2 && trimmed.includes(key))) {
+			out.add(key);
+			for (const synonym of synonyms) out.add(synonym);
+		}
+	}
+}
 
 function sensoryRecallTermsFromDeliveredText(rawPartsText: string): readonly string[] {
 	const terms = new Set<string>();
@@ -247,12 +266,7 @@ function sensoryRecallTermsFromDeliveredText(rawPartsText: string): readonly str
 		const weather = /天气[：:]\s*([^\s；;，,。<>/\\"]{1,12})/u.exec(body);
 		if (weather) {
 			const value = weather[1].trim();
-			if (value.length > 0) {
-				terms.add(value);
-				for (const char of value) {
-					if (/\p{Script=Han}/u.test(char) && !SENSORY_COMMON_HAN.has(char)) terms.add(char);
-				}
-			}
+			if (value.length >= 2) expandCueTermSynonyms(value, terms);
 		}
 		const scene = /场景名词[：:]\s*([^\n<]+)/u.exec(body);
 		if (scene) {
@@ -289,17 +303,15 @@ function noteMentionTokens(content: string): readonly string[] {
 	return [...tokens];
 }
 
-function assistantSpokenTextSince(messages: readonly AgentMessage[], sinceMs: number): string {
+function assistantSpokenTextAfterIndex(
+	messages: readonly AgentMessage[],
+	afterIndex: number,
+): string {
 	const parts: string[] = [];
-	const realSince = Number.isFinite(sinceMs) && sinceMs >= 1_000_000_000_000;
-	for (const message of messages) {
-		const candidate = message as { role?: unknown; content?: unknown; timestamp?: unknown };
+	const start = Math.max(0, afterIndex + 1);
+	for (let index = start; index < messages.length; index += 1) {
+		const candidate = messages[index] as { role?: unknown; content?: unknown } | undefined;
 		if (candidate?.role !== "assistant" || !Array.isArray(candidate.content)) continue;
-		const ts =
-			typeof candidate.timestamp === "number" && Number.isFinite(candidate.timestamp)
-				? candidate.timestamp
-				: 0;
-		if (realSince && ts >= 1_000_000_000_000 && ts < sinceMs) continue;
 		for (const part of candidate.content as Array<{
 			type?: unknown;
 			text?: unknown;
@@ -347,12 +359,18 @@ function sensoryRecallSourceText(messages: readonly AgentMessage[], currentRawTe
 function noteWasSpokenToPlayer(
 	note: Note,
 	messages: readonly AgentMessage[],
+	wasSurfacedInSession: boolean,
+	firstSurfacedIndex: number | undefined,
 ): boolean {
-	const spoken = assistantSpokenTextSince(messages, note.createdAt).toLowerCase();
+	if (!wasSurfacedInSession) return false;
+	const spoken = assistantSpokenTextAfterIndex(
+		messages,
+		firstSurfacedIndex ?? -1,
+	).toLowerCase();
 	if (spoken.length === 0) return false;
 	const tokens = noteMentionTokens(note.content);
 	if (tokens.length === 0) return false;
-	const threshold = tokens.length <= 2 ? 1 : 2;
+	const threshold = tokens.length <= 2 ? tokens.length : 2;
 	let hits = 0;
 	for (const token of tokens) {
 		if (spoken.includes(token.toLowerCase())) {
@@ -363,19 +381,105 @@ function noteWasSpokenToPlayer(
 	return false;
 }
 
+interface SessionOngoingSurfaceState {
+	surfacedIds: Set<number>;
+	firstSurfacedIndexByNoteId: Map<number, number>;
+	cappedIds: Set<number>;
+}
+
+function buildMessageIndexById(
+	messages: readonly AgentMessage[],
+	effectiveEntryIds?: readonly (string | undefined)[] | null,
+	entryIdByRef?: ReadonlyMap<object, string> | null,
+): Map<string, number> {
+	const indexById = new Map<string, number>();
+	for (let index = 0; index < messages.length; index += 1) {
+		const msg = messages[index];
+		const id =
+			entryIdByRef?.get(msg as object) ??
+			effectiveEntryIds?.[index] ??
+			((msg as { id?: unknown }).id as string | undefined);
+		if (typeof id === "string" && id.length > 0 && !indexById.has(id)) {
+			indexById.set(id, index);
+		}
+	}
+	return indexById;
+}
+
+function collectSessionOngoingSurfaceState(
+	db: Database,
+	sessionId: string,
+	messages: readonly AgentMessage[],
+	effectiveEntryIds?: readonly (string | undefined)[] | null,
+	entryIdByRef?: ReadonlyMap<object, string> | null,
+): SessionOngoingSurfaceState {
+	const surfacedIds = new Set<number>();
+	const firstSurfacedIndexByNoteId = new Map<number, number>();
+	const surfaceCountByNoteId = new Map<number, number>();
+	const messageIndexById = buildMessageIndexById(messages, effectiveEntryIds, entryIdByRef);
+	const decisions = getAutoSearchHintDecisions(db, sessionId);
+
+	for (const decision of decisions) {
+		if (decision.decision !== "hint" || typeof decision.text !== "string") continue;
+		const msgIdx = messageIndexById.get(decision.messageId);
+		const seenInDecision = new Set<number>();
+		for (const match of decision.text.matchAll(/#(\d+)\s+\(ONGOING_NOTE\)/gu)) {
+			const id = Number.parseInt(match[1] ?? "", 10);
+			if (!Number.isSafeInteger(id) || seenInDecision.has(id)) continue;
+			seenInDecision.add(id);
+			surfacedIds.add(id);
+			surfaceCountByNoteId.set(id, (surfaceCountByNoteId.get(id) ?? 0) + 1);
+			if (msgIdx !== undefined && !firstSurfacedIndexByNoteId.has(id)) {
+				firstSurfacedIndexByNoteId.set(id, msgIdx);
+			}
+		}
+	}
+
+	for (let index = 0; index < messages.length; index += 1) {
+		const text = userSensoryText(messages[index]!);
+		if (!text.includes("(ONGOING_NOTE)")) continue;
+		for (const match of text.matchAll(/#(\d+)\s+\(ONGOING_NOTE\)/gu)) {
+			const id = Number.parseInt(match[1] ?? "", 10);
+			if (!Number.isSafeInteger(id)) continue;
+			surfacedIds.add(id);
+			if (!firstSurfacedIndexByNoteId.has(id)) {
+				firstSurfacedIndexByNoteId.set(id, index);
+			}
+		}
+	}
+
+	const cappedIds = new Set<number>();
+	for (const [id, count] of surfaceCountByNoteId) {
+		if (count >= ONGOING_NOTE_MAX_SURFACES_PER_SESSION) {
+			cappedIds.add(id);
+		}
+	}
+	return { surfacedIds, firstSurfacedIndexByNoteId, cappedIds };
+}
+
 function collectUnvoicedOngoingNotesForSave(args: {
 	db: Database;
 	sessionId: string;
 	projectPath: string;
 	messages: readonly AgentMessage[];
+	surfaceState?: SessionOngoingSurfaceState;
 }): Note[] {
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
 		(note) => note.voicedSessionId !== args.sessionId,
 	);
+	const surfaceState =
+		args.surfaceState ?? collectSessionOngoingSurfaceState(args.db, args.sessionId, args.messages);
 	const mentioned = new Set<number>();
 	for (const note of active) {
-		if (noteWasSpokenToPlayer(note, args.messages)) {
+		if (
+			noteWasSpokenToPlayer(
+				note,
+				args.messages,
+				surfaceState.surfacedIds.has(note.id),
+				surfaceState.firstSurfacedIndexByNoteId.get(note.id),
+			)
+		) {
 			mentioned.add(note.id);
 			voiceNote(args.db, note.id, { projectPath: args.projectPath, sessionId: args.sessionId });
 		}
@@ -389,19 +493,7 @@ function collectUnvoicedOngoingNotesForSave(args: {
 		const onlySave = [...saves][0] ?? null;
 		unvoiced = active.filter((note) => note.saveId === onlySave);
 	}
-	return unvoiced.filter((note) => !mentioned.has(note.id));
-}
-
-function sessionSurfacedOngoingNoteIds(db: Database, sessionId: string): Set<number> {
-	const ids = new Set<number>();
-	for (const decision of getAutoSearchHintDecisions(db, sessionId)) {
-		if (decision.decision !== "hint" || typeof decision.text !== "string") continue;
-		for (const match of decision.text.matchAll(/#(\d+)\s+\(ONGOING_NOTE\)/gu)) {
-			const id = Number.parseInt(match[1] ?? "", 10);
-			if (Number.isSafeInteger(id)) ids.add(id);
-		}
-	}
-	return ids;
+	return unvoiced.filter((note) => !mentioned.has(note.id) && !surfaceState.cappedIds.has(note.id));
 }
 
 function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: ReadonlySet<number>): Note | undefined {
@@ -417,24 +509,33 @@ function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: Rea
 	);
 }
 
-function cjkBigrams(text: string): Set<string> {
+function cjkNgrams(text: string, size: number): Set<string> {
 	const chars = [...text].filter((ch) => /\p{Script=Han}/u.test(ch));
-	const bigrams = new Set<string>();
-	for (let i = 0; i + 1 < chars.length; i += 1) {
-		bigrams.add(`${chars[i]}${chars[i + 1]}`);
+	const ngrams = new Set<string>();
+	for (let i = 0; i + size <= chars.length; i += 1) {
+		ngrams.add(chars.slice(i, i + size).join(""));
 	}
-	return bigrams;
+	return ngrams;
 }
 
-function cjkBigramDice(a: string, b: string): number {
-	const setA = cjkBigrams(a);
-	const setB = cjkBigrams(b);
-	if (setA.size === 0 || setB.size === 0) return 0;
-	let overlap = 0;
-	for (const gram of setA) {
-		if (setB.has(gram)) overlap += 1;
+function cjkOverlapDice(a: string, b: string): number {
+	const bigramsA = cjkNgrams(a, 2);
+	const bigramsB = cjkNgrams(b, 2);
+	if (bigramsA.size === 0 || bigramsB.size === 0) return 0;
+	let biOverlap = 0;
+	for (const gram of bigramsA) {
+		if (bigramsB.has(gram)) biOverlap += 1;
 	}
-	return (2 * overlap) / (setA.size + setB.size);
+	const biDice = (2 * biOverlap) / (bigramsA.size + bigramsB.size);
+	const triA = cjkNgrams(a, 3);
+	const triB = cjkNgrams(b, 3);
+	if (triA.size === 0 || triB.size === 0) return biDice;
+	let triOverlap = 0;
+	for (const gram of triA) {
+		if (triB.has(gram)) triOverlap += 1;
+	}
+	const triDice = (2 * triOverlap) / (triA.size + triB.size);
+	return Math.max(biDice, triDice);
 }
 
 function cosineSimilarityVectors(a: Float32Array, b: Float32Array): number {
@@ -452,35 +553,74 @@ function cosineSimilarityVectors(a: Float32Array, b: Float32Array): number {
 }
 
 function extractPlayerCueTerms(playerText: string): readonly string[] {
-	const trimmed = playerText.trim();
-	if (trimmed.length === 0) return [];
-	const terms = new Set<string>([trimmed]);
-	for (const token of trimmed.split(/[\s,，。！？!?；;：:]+/u)) {
-		const clean = token.trim();
-		if (clean.length >= 2) terms.add(clean);
+	const clean = stripNegatedClauses(playerText).trim();
+	if (clean.length === 0) return [];
+	const terms = new Set<string>();
+	for (const token of clean.split(/[\s,，。！？!?；;：:]+/u)) {
+		const trimmed = token.trim();
+		if (trimmed.length >= 2) expandCueTermSynonyms(trimmed, terms);
 	}
 	return [...terms];
 }
 
-function ongoingNoteMatchesSensoryTerms(note: Note, terms: readonly string[]): boolean {
-	if (typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0) {
-		const cues = note.surfaceCondition
-			.split(/[,，;；\s]+/u)
-			.map((token) => token.trim().toLowerCase())
-			.filter((token) => token.length > 0);
-		return terms.some((rawTerm) => {
-			const term = rawTerm.toLowerCase();
-			return cues.some(
-				(cue) => cue.includes(term) || term.includes(cue) || cjkBigramDice(cue, term) >= 0.5,
-			);
-		});
-	}
-	const content = note.content.toLowerCase();
-	return terms.some((term) => content.includes(term.toLowerCase()));
+function cueListFromNote(note: Note): string[] {
+	if (typeof note.surfaceCondition !== "string" || note.surfaceCondition.trim().length === 0) return [];
+	return note.surfaceCondition
+		.split(/[,，;；\s]+/u)
+		.map((token) => token.trim().toLowerCase())
+		.filter((token) => token.length >= 2);
 }
 
-const SENSORY_EMBED_COSINE_MIN = 0.62;
-const SENSORY_EMBED_TIMEOUT_MS = 200;
+function scoreSensoryNoteLexicalMatch(
+	note: Note,
+	envTerms: readonly string[],
+	playerTerms: readonly string[],
+): number {
+	const cues = cueListFromNote(note);
+	if (cues.length > 0) {
+		let bestScore = 0;
+		for (const rawTerm of envTerms) {
+			const term = rawTerm.trim().toLowerCase();
+			if (term.length < 2) continue;
+			for (const cue of cues) {
+				if (cue === term) bestScore = Math.max(bestScore, 1.0);
+				else if (cue.includes(term) || term.includes(cue)) bestScore = Math.max(bestScore, 0.9);
+				else {
+					const dice = cjkOverlapDice(cue, term);
+					if (dice >= 0.5) bestScore = Math.max(bestScore, dice);
+				}
+			}
+		}
+		for (const rawTerm of playerTerms) {
+			const term = rawTerm.trim().toLowerCase();
+			if (term.length < 2) continue;
+			for (const cue of cues) {
+				if (cue === term) bestScore = Math.max(bestScore, 0.72);
+				else if (cue.includes(term) || (term.length >= 4 && term.includes(cue))) {
+					bestScore = Math.max(bestScore, 0.65);
+				} else {
+					const dice = cjkOverlapDice(cue, term);
+					if (dice >= 0.65) bestScore = Math.max(bestScore, dice * 0.75);
+				}
+			}
+		}
+		return bestScore;
+	}
+	const content = note.content.toLowerCase();
+	for (const term of envTerms) {
+		const normalized = term.trim().toLowerCase();
+		if (normalized.length >= 2 && content.includes(normalized)) return 0.75;
+	}
+	return 0;
+}
+
+function ongoingNoteMatchesSensoryTerms(note: Note, terms: readonly string[]): boolean {
+	return scoreSensoryNoteLexicalMatch(note, terms, []) > 0;
+}
+
+const SENSORY_EMBED_COSINE_ENV_MIN = 0.62;
+const SENSORY_EMBED_COSINE_PLAYER_MIN = 0.78;
+const SENSORY_EMBED_TIMEOUT_MS = 180;
 
 async function recallUnvoicedOngoingNotesForSensoryText(args: {
 	db: Database;
@@ -488,19 +628,33 @@ async function recallUnvoicedOngoingNotesForSensoryText(args: {
 	projectPath: string;
 	rawText: string;
 	messages: readonly AgentMessage[];
-	structuredTerms?: readonly string[];
+	envTerms?: readonly string[];
+	playerTerms?: readonly string[];
+	cleanPlayerText?: string;
 	unvoicedPool?: readonly Note[];
 	signal?: AbortSignal;
 }): Promise<Note[]> {
 	const unvoiced = args.unvoicedPool ?? collectUnvoicedOngoingNotesForSave(args);
 	if (unvoiced.length === 0) return [];
-	const terms =
-		args.structuredTerms !== undefined && args.structuredTerms.length > 0
-			? args.structuredTerms
-			: sensoryRecallTermsFromDeliveredText(sensoryRecallSourceText(args.messages, args.rawText));
-	if (terms.length === 0) return [];
-	const lexicalMatches = unvoiced.filter((note) => ongoingNoteMatchesSensoryTerms(note, terms));
-	if (lexicalMatches.length > 0) return lexicalMatches.slice(0, 1);
+	const fallbackTerms = sensoryRecallTermsFromDeliveredText(
+		sensoryRecallSourceText(args.messages, args.rawText),
+	);
+	const rawEnvTerms = args.envTerms !== undefined ? args.envTerms : fallbackTerms;
+	const expandedEnv = new Set<string>();
+	for (const term of rawEnvTerms) {
+		if (term.trim().length >= 2) expandCueTermSynonyms(term, expandedEnv);
+	}
+	const envTerms = [...expandedEnv];
+	const playerTerms = args.playerTerms ?? [];
+	const cleanPlayerText = (args.cleanPlayerText ?? "").trim();
+
+	if (envTerms.length === 0 && playerTerms.length === 0) return [];
+
+	const lexicalScored = unvoiced
+		.map((note) => ({ note, score: scoreSensoryNoteLexicalMatch(note, envTerms, playerTerms) }))
+		.filter((entry) => entry.score > 0)
+		.sort((a, b) => b.score - a.score);
+	if (lexicalScored.length > 0) return [lexicalScored[0]!.note];
 
 	const conditioned = unvoiced.filter(
 		(note) => typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0,
@@ -512,21 +666,51 @@ async function recallUnvoicedOngoingNotesForSensoryText(args: {
 			promise.catch(() => null),
 			new Promise<null>((resolve) => setTimeout(() => resolve(null), SENSORY_EMBED_TIMEOUT_MS)),
 		]);
-	const queryEmbed = await withTimeout(
-		embedTextForProject(args.projectPath, terms.join(" "), args.signal, "query"),
-	);
-	if (!queryEmbed || queryEmbed.vector.length === 0) return [];
+
+	const envQuery = envTerms.join(" ").trim();
+	const envEmbed =
+		envQuery.length >= 2
+			? await withTimeout(embedTextForProject(args.projectPath, envQuery, args.signal, "query"))
+			: null;
+	const playerEmbed =
+		cleanPlayerText.length >= 2
+			? await withTimeout(embedTextForProject(args.projectPath, cleanPlayerText, args.signal, "query"))
+			: null;
+	if (
+		(!envEmbed || envEmbed.vector.length === 0) &&
+		(!playerEmbed || playerEmbed.vector.length === 0)
+	) {
+		return [];
+	}
 
 	let best: { note: Note; score: number } | undefined;
-	for (const note of conditioned.slice(-4)) {
-		const cueText = note.surfaceCondition!.replace(/[,，;；]+/gu, " ").trim();
-		const cueEmbed = await withTimeout(
-			embedTextForProject(args.projectPath, cueText, args.signal, "query"),
-		);
-		if (!cueEmbed || cueEmbed.vector.length === 0) continue;
-		const score = cosineSimilarityVectors(queryEmbed.vector, cueEmbed.vector);
-		if (score >= SENSORY_EMBED_COSINE_MIN && (best === undefined || score > best.score)) {
-			best = { note, score };
+	for (const note of conditioned.slice(-6)) {
+		let cueVector: Float32Array | null =
+			Array.isArray(note.surfaceConditionEmbedding) && note.surfaceConditionEmbedding.length > 0
+				? new Float32Array(note.surfaceConditionEmbedding)
+				: null;
+		if (cueVector === null) {
+			const cueText = note.surfaceCondition!.replace(/[,，;；]+/gu, " ").trim();
+			const cueEmbed = await withTimeout(
+				embedTextForProject(args.projectPath, cueText, args.signal, "query"),
+			);
+			if (cueEmbed && cueEmbed.vector.length > 0) cueVector = cueEmbed.vector;
+		}
+		if (cueVector === null || cueVector.length === 0) continue;
+
+		let noteScore = 0;
+		if (envEmbed && envEmbed.vector.length === cueVector.length) {
+			const cosEnv = cosineSimilarityVectors(envEmbed.vector, cueVector);
+			if (cosEnv >= SENSORY_EMBED_COSINE_ENV_MIN) noteScore = Math.max(noteScore, cosEnv);
+		}
+		if (playerEmbed && playerEmbed.vector.length === cueVector.length) {
+			const cosPlayer = cosineSimilarityVectors(playerEmbed.vector, cueVector);
+			if (cosPlayer >= SENSORY_EMBED_COSINE_PLAYER_MIN) {
+				noteScore = Math.max(noteScore, cosPlayer * 0.85);
+			}
+		}
+		if (noteScore > 0 && (best === undefined || noteScore > best.score)) {
+			best = { note, score: noteScore };
 		}
 	}
 	return best ? [best.note] : [];
@@ -536,7 +720,7 @@ function ongoingSensoryNoteHits(notes: readonly Note[]): readonly { id: number; 
 	return notes.map((note) => ({
 		id: note.id,
 		category: "ONGOING_NOTE",
-		content: `${note.content}（心里正惦记着这件小事，眼前这场雨/景致正对上：这回合只要开口说话，就先自然带出这半句，再聊别的，别只报任务进度；不用照念原句。若不发言，留到下次）`,
+		content: `${note.content}（心里正惦记着这件小事，眼前景致正对上：这回合只要开口说话，就先自然带出这半句，再聊别的，别只报任务进度；不用照念原句。若不发言，留到下次）`,
 	}));
 }
 
@@ -557,8 +741,12 @@ function buildOngoingInlineRecallBlock(
 }
 
 const WEATHER_CUE_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
-	雨天: ["下雨", "落雨", "淋雨"],
-	下雨: ["雨天", "落雨"],
+	雨天: ["下雨", "下小雨", "小雨", "大雨", "落雨", "淋雨"],
+	下雨: ["雨天", "下小雨", "小雨", "大雨", "落雨"],
+	下小雨: ["下雨", "雨天", "小雨", "落雨"],
+	小雨: ["下雨", "雨天", "下小雨", "落雨"],
+	大雨: ["下雨", "雨天", "暴雨", "落雨"],
+	暴雨: ["下雨", "雨天", "大雨"],
 	雷雨: ["打雷", "下雨", "雨天"],
 	绿雨: ["下雨", "雨天"],
 	雪天: ["下雪"],
@@ -1190,10 +1378,11 @@ function buildReunionRecallBlock(memory: { id: number; category: string; content
 
 // --- end reunion greeting -----------------------------------------------------------------------------------------
 
+const ONGOING_INLINE_MAX_TOTAL_RECALL_ITEMS = 4;
+
 function combineRecallPayloads(payloads: readonly string[]): string {
 	if (payloads.length === 0) return "";
-	if (payloads.length === 1) return payloads[0];
-	const lines: string[] = [];
+	const entries: { key: string; line: string; priority: number }[] = [];
 	const seen = new Set<string>();
 	for (const payload of payloads) {
 		const trimmed = payload.trim();
@@ -1202,16 +1391,31 @@ function combineRecallPayloads(payloads: readonly string[]): string {
 				? trimmed.slice(SCENE_CUE_RECALL_OPEN.length, -SCENE_CUE_RECALL_CLOSE.length).trim()
 				: trimmed;
 		for (const line of inner.split("\n")) {
+			if (line.length === 0) continue;
 			const match = /^-\s*#(\d+)\s+\(([^)]+)\)/u.exec(line);
 			const key = match === null ? line : `id:${match[1]}:${match[2]}`;
-			if (line.length > 0 && !seen.has(key)) {
-				seen.add(key);
-				lines.push(line);
-			}
+			if (seen.has(key)) continue;
+			seen.add(key);
+			const category = match?.[2] ?? "";
+			const priority =
+				category === "ONGOING_NOTE"
+					? 4
+					: line.includes("此刻没在忙") || line.includes("默契喜好") || line.includes("刚照面")
+						? 3
+						: category === "SEMANTIC_MEMORY" || category === "INTERACTION_EPISODE"
+							? 2
+							: 1;
+			entries.push({ key, line, priority });
 		}
 	}
-	if (lines.length === 0) return "";
-	return `\n\n${SCENE_CUE_RECALL_OPEN}${lines.join("\n")}${SCENE_CUE_RECALL_CLOSE}`;
+	if (entries.length === 0) return "";
+	const ranked =
+		entries.length <= ONGOING_INLINE_MAX_TOTAL_RECALL_ITEMS
+			? entries
+			: [...entries]
+					.sort((a, b) => b.priority - a.priority)
+					.slice(0, ONGOING_INLINE_MAX_TOTAL_RECALL_ITEMS);
+	return `\n\n${SCENE_CUE_RECALL_OPEN}${ranked.map((entry) => entry.line).join("\n")}${SCENE_CUE_RECALL_CLOSE}`;
 }
 
 function recalledIdsFromPayloads(payloads: readonly string[]): Set<number> {
@@ -1718,14 +1922,23 @@ export async function runAutoSearchHintForPi(args: {
 						turnContext !== undefined
 							? turnContext.companionBusy
 							: isCompanionBusyInDeliveredText(rawPartsText);
-					const structuredSensoryTerms =
+					const cleanPlayerCueText = stripNegatedClauses(
+						turnContext !== undefined ? turnContext.playerText : intentText,
+					);
+					const sensoryEnvTerms =
 						turnContext !== undefined
-							? mergeUniqueRecallCues(
-									turnContext.weatherCues,
-									turnContext.cues,
-									extractPlayerCueTerms(turnContext.playerText),
-								)
+							? mergeUniqueRecallCues(turnContext.weatherCues, turnContext.cues)
 							: undefined;
+					const sensoryPlayerTerms = extractPlayerCueTerms(
+						turnContext !== undefined ? turnContext.playerText : intentText,
+					);
+					const surfaceState = collectSessionOngoingSurfaceState(
+						db,
+						sessionId,
+						messages,
+						effectiveEntryIds,
+						entryIdByRef,
+					);
 					const unvoicedPool =
 						companionBusy && !hasRecallIntent
 							? []
@@ -1734,6 +1947,7 @@ export async function runAutoSearchHintForPi(args: {
 									sessionId,
 									projectPath: options.projectPath,
 									messages,
+									surfaceState,
 								});
 					const sensoryNotes =
 						companionBusy && !hasRecallIntent
@@ -1744,7 +1958,9 @@ export async function runAutoSearchHintForPi(args: {
 									projectPath: options.projectPath,
 									rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
 									messages,
-									structuredTerms: structuredSensoryTerms,
+									envTerms: sensoryEnvTerms,
+									playerTerms: sensoryPlayerTerms,
+									cleanPlayerText: cleanPlayerCueText,
 									unvoicedPool,
 								});
 					const sensoryHits = ongoingSensoryNoteHits(sensoryNotes);
@@ -1820,11 +2036,16 @@ export async function runAutoSearchHintForPi(args: {
 							trigger === "day_started" ||
 							trigger === "companion_arrival",
 					);
+					const isTrivialChatReply =
+						intentText.length < ONGOING_INLINE_MIN_CJK_CHARS ||
+						ONGOING_INLINE_TRIVIAL_GREETING.test(intentText) ||
+						/^(?:嗯+|好的?|行吧?|走吧|来了|没事|知道了)[！!。.~～\s]*$/iu.test(intentText);
+					const hasStructuredEnvCues =
+						turnContext !== undefined &&
+						(turnContext.cues.length > 0 || turnContext.weatherCues.length > 0);
 					const hasChatWorldCueTurn =
 						hasRecallIntent ||
-						(reunion.kind !== "recall" &&
-							intentText.length > 0 &&
-							!/^(?:好的?|嗯+|哦+|ok)[！!。.~～\s]*$/iu.test(intentText));
+						(reunion.kind !== "recall" && (!isTrivialChatReply || hasStructuredEnvCues));
 					const worldDriveTurn = companionBusy
 						? null
 						: turnContext !== undefined
@@ -1835,7 +2056,11 @@ export async function runAutoSearchHintForPi(args: {
 					if (worldDriveTurn !== null) {
 						const cues =
 							turnContext !== undefined
-								? mergeUniqueRecallCues(turnContext.cues, turnContext.weatherCues)
+								? mergeUniqueRecallCues(
+										turnContext.cues,
+										turnContext.weatherCues,
+										sensoryPlayerTerms,
+									)
 								: mergeUniqueRecallCues(
 										extractWorldDriveRecallCues(rawPartsText),
 										extractWeatherAndLocationCues(rawPartsText),
@@ -1858,7 +2083,8 @@ export async function runAutoSearchHintForPi(args: {
 
 					const allowFallbackUnvoicedOngoingNote =
 						turnContext !== undefined
-							? worldTriggerFromHost !== undefined || (hasChatWorldCueTurn && !/[?？]/u.test(intentText))
+							? worldTriggerFromHost !== undefined ||
+								(hasChatWorldCueTurn && !isTrivialChatReply && !/[?？]/u.test(intentText))
 							: worldDriveTurn !== null || hasChatWorldCueTurn;
 					if (
 						!companionBusy &&
@@ -1868,7 +2094,7 @@ export async function runAutoSearchHintForPi(args: {
 					) {
 						const fallbackNote = pickFallbackUnvoicedOngoingNote(
 							unvoicedPool,
-							sessionSurfacedOngoingNoteIds(db, sessionId),
+							surfaceState.surfacedIds,
 						);
 						if (fallbackNote !== undefined) {
 							payloads.push(

@@ -61,6 +61,7 @@ export interface Note {
     ongoingKind: OngoingNoteKind | null;
     saveId: string | null;
     writtenAtTotalDays: number | null;
+    surfaceConditionEmbedding: readonly number[] | null;
 }
 
 export interface GetOngoingNotesOptions {
@@ -93,6 +94,7 @@ export interface UpdateNoteOptions {
     sessionId?: string | null;
     projectPath?: string | null;
     surfaceCondition?: string | null;
+    surfaceConditionEmbedding?: readonly number[] | null;
     status?: NoteStatus;
     lastCheckedAt?: number | null;
     readyAt?: number | null;
@@ -139,6 +141,7 @@ interface NoteRow {
     ongoing_kind?: string | null;
     save_id?: string | null;
     written_at_total_days?: number | null;
+    surface_condition_embedding?: string | null;
 }
 
 interface SessionNoteInput {
@@ -154,6 +157,7 @@ interface OngoingNoteInput {
     anchorOrdinal?: number | null;
     ongoingKind?: OngoingNoteKind | null;
     surfaceCondition?: string | null;
+    surfaceConditionEmbedding?: readonly number[] | null;
     saveId?: string | null;
     writtenAtTotalDays?: number | null;
     /** When false, a new note does not dismiss an active note of the same kind and save. */
@@ -218,6 +222,27 @@ function isNoteRow(row: unknown): row is NoteRow {
     );
 }
 
+function parseNoteEmbeddingJson(raw: unknown): readonly number[] | null {
+    if (typeof raw !== "string" || raw.trim().length === 0) return null;
+    try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed) || parsed.length === 0) return null;
+        const vec: number[] = [];
+        for (const item of parsed) {
+            if (typeof item !== "number" || !Number.isFinite(item)) return null;
+            vec.push(item);
+        }
+        return vec;
+    } catch {
+        return null;
+    }
+}
+
+function noteEmbeddingColumnExists(db: Database): boolean {
+    const columns = db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>;
+    return columns.some((column) => column.name === "surface_condition_embedding");
+}
+
 function toNote(row: NoteRow): Note {
     return {
         id: row.id,
@@ -267,6 +292,7 @@ function toNote(row: NoteRow): Note {
                 : null,
         saveId: toNullableString(row.save_id),
         writtenAtTotalDays: toNullableNumber(row.written_at_total_days),
+        surfaceConditionEmbedding: parseNoteEmbeddingJson(row.surface_condition_embedding),
     };
 }
 
@@ -444,22 +470,43 @@ export function addNote(
                             ).run(now, prior.id);
                         }
                     }
-                    return db
-                        .prepare(
-                            "INSERT INTO notes (type, status, content, project_path, surface_condition, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-                        )
-                        .get(
-                            options.content,
-                            ongoing.projectPath,
-                            ongoing.surfaceCondition?.trim() || null,
-                            now,
-                            now,
-                            getHarness(),
-                            ongoing.anchorOrdinal ?? null,
-                            kind,
-                            saveId,
-                            writtenAtTotalDays,
-                        );
+                    const embeddingJson = Array.isArray(ongoing.surfaceConditionEmbedding)
+                        ? JSON.stringify(ongoing.surfaceConditionEmbedding)
+                        : null;
+                    return noteEmbeddingColumnExists(db)
+                        ? db
+                              .prepare(
+                                  "INSERT INTO notes (type, status, content, project_path, surface_condition, surface_condition_embedding, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                              )
+                              .get(
+                                  options.content,
+                                  ongoing.projectPath,
+                                  ongoing.surfaceCondition?.trim() || null,
+                                  embeddingJson,
+                                  now,
+                                  now,
+                                  getHarness(),
+                                  ongoing.anchorOrdinal ?? null,
+                                  kind,
+                                  saveId,
+                                  writtenAtTotalDays,
+                              )
+                        : db
+                              .prepare(
+                                  "INSERT INTO notes (type, status, content, project_path, surface_condition, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                              )
+                              .get(
+                                  options.content,
+                                  ongoing.projectPath,
+                                  ongoing.surfaceCondition?.trim() || null,
+                                  now,
+                                  now,
+                                  getHarness(),
+                                  ongoing.anchorOrdinal ?? null,
+                                  kind,
+                                  saveId,
+                                  writtenAtTotalDays,
+                              );
                 })()
               : db
                     .prepare(
@@ -644,7 +691,7 @@ export function updateNote(
     if (!existing) {
         return null;
     }
-    if (updates.surfaceCondition !== undefined && existing.type !== "smart") {
+    if (updates.surfaceCondition !== undefined && existing.type !== "smart" && existing.type !== "ongoing") {
         return null;
     }
 
@@ -668,6 +715,24 @@ export function updateNote(
     if (updates.status !== undefined && !smartConditionChanged) {
         sets.push("status = ?");
         params.push(updates.status);
+    }
+
+    if (existing.type === "ongoing") {
+        if (updates.surfaceCondition !== undefined) {
+            sets.push("surface_condition = ?");
+            params.push(updates.surfaceCondition?.trim() || null);
+            if (updates.surfaceConditionEmbedding === undefined && noteEmbeddingColumnExists(db)) {
+                sets.push("surface_condition_embedding = NULL");
+            }
+        }
+        if (updates.surfaceConditionEmbedding !== undefined && noteEmbeddingColumnExists(db)) {
+            sets.push("surface_condition_embedding = ?");
+            params.push(
+                Array.isArray(updates.surfaceConditionEmbedding)
+                    ? JSON.stringify(updates.surfaceConditionEmbedding)
+                    : null,
+            );
+        }
     }
 
     if (existing.type === "smart") {
@@ -742,6 +807,17 @@ export function updateNote(
         .prepare(`UPDATE notes SET ${sets.join(", ")} WHERE id = ? RETURNING *`)
         .get(...params);
     return isNoteRow(result) ? toNote(result) : null;
+}
+
+export function updateOngoingNoteCueEmbedding(
+    db: Database,
+    noteId: number,
+    embedding: readonly number[] | null,
+): void {
+    if (!noteEmbeddingColumnExists(db)) return;
+    const encoded = Array.isArray(embedding) && embedding.length > 0 ? JSON.stringify(embedding) : null;
+    db.prepare("UPDATE notes SET surface_condition_embedding = ?, updated_at = ? WHERE id = ? AND type = 'ongoing'")
+        .run(encoded, Date.now(), noteId);
 }
 
 export function dismissNotes(

@@ -3394,6 +3394,13 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             ensureColumn(db, "notes", "written_at_total_days", "INTEGER");
         },
     },
+    {
+        version: 10_007,
+        description: "write-time cue embedding vector for ongoing personal_thought notes",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "surface_condition_embedding", "TEXT");
+        },
+    },
 ];
 
 /** Everything that applies to this build: upstream's lane, then the fork's. */

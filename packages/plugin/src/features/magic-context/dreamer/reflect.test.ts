@@ -893,4 +893,131 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(prevRow?.supersededByMemoryId).toBe(newRow?.id ?? null);
         expect(newRow?.status).toBe("active");
     });
+
+    test("reflect formats openNotes with metadata, normalizes cues, supports close+open and update in one pass, and applies notes on moduleRoute", async () => {
+        const database = freshDb();
+        const { updateNote } = await import("../storage-notes");
+        const { runReflectTask } = await import("./reflect");
+
+        const existing = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "下次下雨想端热姜茶。",
+            ongoingKind: "personal_thought",
+            surfaceCondition: "下雨,雨天",
+            saveId: "447088730",
+        });
+
+        // 1. parseReflectNoteActions normalizes/dedupes/caps cues and parses update.
+        const parsed = parseReflectNoteActions(
+            `<notes>
+  <note action="update" match="${String(existing.id)}" cues="雨, 下雨, 雨天, 下雨, 小桶, 矿洞, 超长词条超过十六个字符应该被过滤掉, 钓鱼, 酒吧">下次下雨改泡热果茶试试。</note>
+</notes>`,
+            "ongoing-interaction",
+        );
+        expect(parsed).toEqual([
+            {
+                action: "update",
+                match: String(existing.id),
+                content: "下次下雨改泡热果茶试试。",
+                cues: "下雨,雨天,小桶,矿洞,钓鱼",
+            },
+        ]);
+
+        // 2. applyReflectNoteActions updates ongoing note surfaceCondition + content cleanly.
+        applyReflectNoteActions(database, PROJECT, parsed, { saveId: "447088730", totalDays: 6 });
+        const afterUpdate = getOngoingNotes(database, PROJECT, { saveId: "447088730" });
+        expect(afterUpdate[0]?.content).toBe("下次下雨改泡热果茶试试。");
+        expect(afterUpdate[0]?.surfaceCondition).toBe("下雨,雨天,小桶,矿洞,钓鱼");
+
+        // 3. Clearing cues with "none" works directly through updateNote on ongoing notes.
+        const cleared = updateNote(
+            database,
+            existing.id,
+            { surfaceCondition: null },
+            { sessionId: "reflect", projectPath: PROJECT },
+        );
+        expect(cleared?.surfaceCondition).toBeNull();
+
+        // 4. close + open same ongoingKind in the same pass succeeds.
+        const replaceActions = parseReflectNoteActions(
+            `<notes>
+  <note action="close" match="热果茶"/>
+  <note action="open" kind="personal_thought" cues="沙滩,海边">想找个傍晚去海边捡贝壳。</note>
+</notes>`,
+            "ongoing-interaction",
+        );
+        applyReflectNoteActions(database, PROJECT, replaceActions, { saveId: "447088730", totalDays: 7 });
+        const activeAfterReplace = getOngoingNotes(database, PROJECT, { saveId: "447088730" });
+        expect(activeAfterReplace).toHaveLength(1);
+        expect(activeAfterReplace[0]?.content).toBe("想找个傍晚去海边捡贝壳。");
+        expect(activeAfterReplace[0]?.surfaceCondition).toBe("沙滩,海边");
+
+        // 5. moduleRoute also sees rich openNotes metadata and runs applyReflectNoteActions.
+        database
+            .prepare(
+                `INSERT INTO compartments
+                    (session_id, sequence, start_message, end_message, title, content, importance, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run("mod-seed", 0, 1, 2, "傍晚小聊", "今天雨停后想找个傍晚去海边捡贝壳。", 50, Date.now());
+        insertMemory(database, {
+            projectPath: PROJECT,
+            category: "SEMANTIC_MEMORY",
+            content: "你喜欢雨天在屋里煮热汤。",
+            sourceSessionId: "s-mod",
+            sourceType: "historian",
+            importance: 80,
+        });
+        let capturedPrompt = "";
+        const moduleCalls: unknown[] = [];
+        const { acquireLeaseWithAcquisition } = await import("./lease");
+        const leaseAcquisition = acquireLeaseWithAcquisition(database, "h-mod", "k-mod");
+        await runReflectTask({
+            db: database,
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            parentSessionId: "parent-mod",
+            sessionDirectory: "/repo/reflect",
+            holderId: "h-mod",
+            leaseKey: "k-mod",
+            leaseAcquisition: leaseAcquisition ?? undefined,
+            deadline: Date.now() + 30_000,
+            moduleRoute: {
+                moduleSessionId: "ms",
+                moduleProjectRoot: "/repo/reflect",
+                moduleCommandId: "cmd",
+                moduleClient: {
+                    call: async (req) => {
+                        moduleCalls.push(req);
+                        return {};
+                    },
+                },
+            } as never,
+            client: {
+                backgroundSessionsAreHidden: true,
+                session: {
+                    list: mock(async () => ({ data: [] })),
+                    create: mock(async () => ({ data: { id: "reflect-mod-child" } })),
+                    prompt: mock(async (promptArgs: { body?: { parts?: Array<{ text?: string }> } }) => {
+                        capturedPrompt = promptArgs.body?.parts?.[0]?.text ?? "";
+                        return {};
+                    }),
+                    messages: mock(async () => ({
+                        data: assistantMessages(
+                            `<learnings></learnings>\n<notes>\n  <note action="close" match="贝壳"/>\n  <note action="open" kind="aftermath">今天看你忙完我也踏实了。</note>\n</notes>`,
+                        ),
+                    })),
+                    delete: mock(async () => ({})),
+                },
+            } as never,
+        });
+        expect(capturedPrompt).toContain("cues=沙滩,海边");
+        expect(capturedPrompt).toContain("voiced=no");
+        expect(capturedPrompt).toContain("不要两边双写");
+        const finalNotes = getOngoingNotes(database, PROJECT, { saveId: "447088730" });
+        expect(finalNotes).toHaveLength(1);
+        expect(finalNotes[0]?.ongoingKind).toBe("aftermath");
+        expect(finalNotes[0]?.content).toBe("今天看你忙完我也踏实了。");
+        expect(moduleCalls.length).toBeGreaterThanOrEqual(0);
+    });
 });

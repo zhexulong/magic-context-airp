@@ -3508,4 +3508,314 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("rejects single-char Han false matches, negation, and noisy small-talk while supporting write-time note embeddings, separate playerText threshold, and surfaced vs voiced separation", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const embedding = await import("@magic-context/core/features/magic-context/memory/embedding");
+		const { spyOn } = await import("bun:test");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-precision-recall`;
+
+		// Note 1: "海滩" (shares ONLY 1 char "滩" with "沙滩" -> must NOT match lexically without embedding;
+		// matches via write-time surfaceConditionEmbedding when embedding matches "海滩" <-> "沙滩").
+		const beachNote = addNote(db, "ongoing", {
+			projectPath,
+			content: "等咱们歇脚去海滩拾几个光滑的白贝壳攒着。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+			surfaceCondition: "海滩,吹海风",
+			surfaceConditionEmbedding: [1, 0, 0],
+		} as never);
+		const barNote = addNote(db, "ongoing", {
+			projectPath,
+			content: "想着挑个傍晚去酒吧点杯格斯刚热好的苹果酒慢悠悠暖暖手。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+			surfaceCondition: "酒吧小坐",
+			surfaceConditionEmbedding: [0, 1, 0],
+			replaceActive: false,
+		} as never);
+		// Note 2: "下雨" -> must match "下小雨" via morphology, must NOT match "晴天干农活" or "没下雨".
+		const rainNote = addNote(db, "ongoing", {
+			projectPath,
+			content: "想端一壶新煮的热果茶给你焐手。",
+			ongoingKind: "aftermath",
+			saveId: "447088730",
+			surfaceCondition: "下雨,雨天",
+		} as never);
+
+		const embedSpy = spyOn(embedding, "embedTextForProject").mockImplementation(async (_p, text) => {
+			if (text.includes("格斯的热酒") || text.includes("酒吧小坐")) {
+				return { vector: new Float32Array([0, 1, 0]), modelId: "test-embed", dimensions: 3 } as never;
+			}
+			if (text.includes("沙滩") && !text.includes("没") && !text.includes("别")) {
+				return { vector: new Float32Array([1, 0, 0]), modelId: "test-embed", dimensions: 3 } as never;
+			}
+			if (text.includes("下雨") && !text.includes("没")) {
+				return { vector: new Float32Array([0, 0, 1]), modelId: "test-embed", dimensions: 3 } as never;
+			}
+			return { vector: new Float32Array([0, 0, 0]), modelId: "test-embed", dimensions: 3 } as never;
+		});
+
+		try {
+			// Negative 1: Single-char "滩" coincidence ("泥滩真滑") with zero embedding similarity -> NO match.
+			const singleCharTurn = userMessage("脚下这泥滩真滑。", 1);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("neg-single-char"),
+				messages: [singleCharTurn],
+				entryIds: ["u-neg-1"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["泥滩"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "脚下这泥滩真滑。",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(singleCharTurn)).not.toContain(beachNote.content);
+
+			// Negative 2: Sunny farm chores / general small-talk -> NO rain or beach match.
+			const sunnyTurn = userMessage("嗯嗯，今天天气真不错，接着收地吧。", 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("neg-sunny"),
+				messages: [sunnyTurn],
+				entryIds: ["u-neg-2"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["idle_intention"],
+						cues: ["草莓", "农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "嗯嗯，今天天气真不错，接着收地吧。",
+						sceneCues: ["草莓"],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(sunnyTurn)).not.toContain(rainNote.content);
+			expect(textOf(sunnyTurn)).not.toContain(beachNote.content);
+
+			// Negative 3: Explicit negation ("今天没下雨，也别去沙滩") -> NO rain or beach match.
+			const negatedTurn = userMessage("今天没下雨，咱也别去沙滩了。", 3);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("neg-antonym"),
+				messages: [negatedTurn],
+				entryIds: ["u-neg-3"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "今天没下雨，咱也别去沙滩了。",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(negatedTurn)).not.toContain(rainNote.content);
+			expect(textOf(negatedTurn)).not.toContain(beachNote.content);
+
+			// Positive 1: "下小雨" triggers "下雨,雨天" rainNote.
+			const drizzleTurn = userMessage("外面开始下小雨啦。", 4);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("pos-drizzle"),
+				messages: [drizzleTurn],
+				entryIds: ["u-pos-1"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["day_started"],
+						cues: ["农场"],
+						weatherCues: ["下小雨"],
+						companionBusy: false,
+						playerText: "外面开始下小雨啦。",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(drizzleTurn)).toContain(rainNote.content);
+
+			// Positive 2: Pre-recall unrelated assistant line containing 2 casual words from beachNote
+			// MUST NOT falsely mark beachNote as voicedSessionId before beachNote was ever surfaced;
+			// AND pre-stored surfaceConditionEmbedding allows "沙滩" location to match "海滩"!
+			const sidCooldown = sessionId("surfaced-vs-voiced");
+			const priorUnrelatedAssistant = assistantMessage("刚才我去歇脚拾了点木头，白贝壳先放着。", 1_000_000_001_000);
+			const beachTurn1 = userMessage("<world-state>\n世界 17:00；位置：沙滩\n</world-state>", 1_000_000_002_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sidCooldown,
+				messages: [
+					userMessage("先忙完田里。", 1_000_000_000_500),
+					priorUnrelatedAssistant,
+					beachTurn1,
+				],
+				entryIds: ["u-b0", "a-b0", "u-b1"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["idle_intention"],
+						cues: ["沙滩"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(beachTurn1)).toContain(beachNote.content);
+			const activeBeachAfterFirstSurface = getOngoingNotes(db, projectPath, { saveId: "447088730" }).find(
+				(note) => note.id === beachNote.id,
+			);
+			expect(activeBeachAfterFirstSurface?.voicedSessionId).toBeNull();
+
+			// Negative 4: Once an unvoiced note reaches the per-session surface cap (4 turns), stop nagging.
+			const capMessages: unknown[] = [
+				userMessage("先忙完田里。", 1_000_000_000_500),
+				priorUnrelatedAssistant,
+				beachTurn1,
+			];
+			const capEntryIds: string[] = ["u-b0", "a-b0", "u-b1"];
+			for (let turn = 2; turn <= 4; turn += 1) {
+				const fillerAssistant = assistantMessage("好。", 1_000_000_000_000 + turn * 2_000);
+				const nextBeachTurn = userMessage(`继续在海风里歇脚 #${turn}`, 1_000_000_000_000 + turn * 2_000 + 500);
+				capMessages.push(fillerAssistant, nextBeachTurn);
+				capEntryIds.push(`a-b${turn - 1}`, `u-b${turn}`);
+				await runAutoSearchHintForPi({
+					db,
+					sessionId: sidCooldown,
+					messages: [...capMessages] as never,
+					entryIds: [...capEntryIds],
+					decisions: [],
+					options: optionsFor(projectPath, {
+						recallContext: {
+							triggers: ["idle_intention"],
+							cues: ["沙滩"],
+							weatherCues: ["晴天"],
+							companionBusy: false,
+							playerText: "",
+							sceneCues: [],
+							sceneFresh: true,
+						},
+					}),
+				});
+				expect(textOf(nextBeachTurn)).toContain(beachNote.content);
+			}
+			const cappedTurn = userMessage("走几步看海浪。", 1_000_000_020_000);
+			capMessages.push(assistantMessage("好。", 1_000_000_019_000), cappedTurn);
+			capEntryIds.push("a-b4", "u-b5");
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sidCooldown,
+				messages: [...capMessages] as never,
+				entryIds: [...capEntryIds],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["idle_intention"],
+						cues: ["沙滩"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "走几步看海浪。",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(cappedTurn)).not.toContain(beachNote.content);
+
+			// Positive 3: "格斯的热酒" semantic player cue hits write-time embedding for "酒吧小坐".
+			const barTurn = userMessage("走，咱去星露谷喝点格斯的热酒暖和一下。", 5);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("pos-bar-semantic"),
+				messages: [barTurn],
+				entryIds: ["u-bar-1"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["player_input"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "走，咱去星露谷喝点格斯的热酒暖和一下。",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(barTurn)).toContain(barNote.content);
+
+			// Positive 4: Reply AFTER surfacing with matching content marks note voicedSessionId (fresh session).
+			const sidVoiced = sessionId("surfaced-then-voiced");
+			const beachFirstTurn = userMessage("<world-state>\n世界 17:00；位置：沙滩\n</world-state>", 1_000_000_002_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sidVoiced,
+				messages: [priorUnrelatedAssistant, beachFirstTurn],
+				entryIds: ["a-pre", "u-v1"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["idle_intention"],
+						cues: ["沙滩"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(beachFirstTurn)).toContain(beachNote.content);
+			const voicedBeachBefore = getOngoingNotes(db, projectPath, { saveId: "447088730" }).find(
+				(note) => note.id === beachNote.id,
+			);
+			expect(voicedBeachBefore?.voicedSessionId).toBeNull();
+			const beachFollowTurn = userMessage("今天风可真大呀。", 1_000_000_006_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sidVoiced,
+				messages: [
+					priorUnrelatedAssistant,
+					beachFirstTurn,
+					assistantMessage("好，等咱们歇脚就去海滩拾几个光滑的白贝壳。", 1_000_000_004_000),
+					beachFollowTurn,
+				],
+				entryIds: ["a-pre", "u-v1", "a-v1", "u-v2"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["idle_intention"],
+						cues: ["沙滩"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			const voicedBeach = getOngoingNotes(db, projectPath, { saveId: "447088730" }).find(
+				(note) => note.id === beachNote.id,
+			);
+			expect(voicedBeach?.voicedSessionId).toBe(sidVoiced);
+		} finally {
+			embedSpy.mockRestore();
+			closeQuietly(db);
+		}
+	});
 });

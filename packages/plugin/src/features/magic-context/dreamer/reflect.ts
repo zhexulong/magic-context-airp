@@ -13,6 +13,7 @@ import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import type { MemoryDomain } from "../memory/domain";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
+import { embedTextForProject } from "../memory/embedding";
 import { getMemoriesByProject } from "../memory/storage-memory";
 import { recordChildInvocation } from "../subagent-token-capture";
 import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
@@ -31,6 +32,8 @@ import {
     dismissNote,
     getOngoingNotes,
     type OngoingNoteKind,
+    updateNote,
+    updateOngoingNoteCueEmbedding,
 } from "../storage-notes";
 import {
     buildReflectPrompt,
@@ -204,7 +207,31 @@ export function parseReflectLearnings(
 
 export type ReflectNoteAction =
     | Readonly<{ action: "open"; content: string; ongoingKind: OngoingNoteKind; cues?: string }>
+    | Readonly<{ action: "update"; match: string; content?: string; cues?: string | null }>
     | Readonly<{ action: "close"; match: string }>;
+
+const MAX_REFLECT_CUES = 5;
+const MIN_REFLECT_CUE_CHARS = 2;
+const MAX_REFLECT_CUE_CHARS = 16;
+
+function normalizeReflectCues(raw?: string): string | undefined {
+    if (typeof raw !== "string") return undefined;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return undefined;
+    if (trimmed.toLowerCase() === "none") return "none";
+    const result: string[] = [];
+    const seen = new Set<string>();
+    for (const part of trimmed.split(/[,，;；、\s]+/u)) {
+        const token = part.trim();
+        if (token.length < MIN_REFLECT_CUE_CHARS || token.length > MAX_REFLECT_CUE_CHARS) continue;
+        const lowered = token.toLowerCase();
+        if (seen.has(lowered)) continue;
+        seen.add(lowered);
+        result.push(token);
+        if (result.length >= MAX_REFLECT_CUES) break;
+    }
+    return result.length > 0 ? result.join(",") : undefined;
+}
 
 /**
  * Parse optional `<notes>` instructions for cross-session unresolved emotional/relational threads.
@@ -226,7 +253,8 @@ export function parseReflectNoteActions(
         const body = (match[2] ?? "").replace(/\s+/gu, " ").trim();
         const actionAttr = /\baction\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
         const kindAttr = /\bkind\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
-        const cuesAttr = /\bcues\s*=\s*"([^"]*)"/i.exec(attrs)?.[1]?.replace(/\s+/gu, " ").trim();
+        const rawCues = /\bcues\s*=\s*"([^"]*)"/i.exec(attrs)?.[1];
+        const normalizedCues = normalizeReflectCues(rawCues);
         const ongoingKind: OngoingNoteKind =
             kindAttr === "aftermath" ? "aftermath" : "personal_thought";
         if (
@@ -235,13 +263,31 @@ export function parseReflectNoteActions(
             body.length > 0 &&
             !refusesCrossStoryWorldviewTakeover(body)
         ) {
+            const validCues =
+                normalizedCues && normalizedCues !== "none" ? normalizedCues : undefined;
             actions.push({
                 action: "open",
                 content: body,
                 ongoingKind,
-                ...(cuesAttr ? { cues: cuesAttr } : {}),
+                ...(validCues ? { cues: validCues } : {}),
             });
             openedKinds.add(ongoingKind);
+        } else if (actionAttr === "update") {
+            const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? "";
+            const nextContent = body.length > 0 ? body : undefined;
+            if (matchAttr.length === 0 || (nextContent !== undefined && refusesCrossStoryWorldviewTakeover(nextContent))) {
+                continue;
+            }
+            const nextCues =
+                normalizedCues === "none" ? null : normalizedCues;
+            if (nextContent !== undefined || nextCues !== undefined) {
+                actions.push({
+                    action: "update",
+                    match: matchAttr,
+                    ...(nextContent !== undefined ? { content: nextContent } : {}),
+                    ...(nextCues !== undefined ? { cues: nextCues } : {}),
+                });
+            }
         } else if (actionAttr === "close") {
             const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? body;
             if (matchAttr.length > 0) actions.push({ action: "close", match: matchAttr });
@@ -267,8 +313,8 @@ export function applyReflectNoteActions(
     projectIdentity: string,
     actions: readonly ReflectNoteAction[],
     context?: Readonly<{ saveId?: string | null; totalDays?: number | null }>,
-): void {
-    if (actions.length === 0) return;
+): Array<{ noteId: number; cues: string }> {
+    if (actions.length === 0) return [];
     const saveId =
         context?.saveId !== undefined
             ? context.saveId
@@ -286,12 +332,42 @@ export function applyReflectNoteActions(
     const recentDismissedThoughts = getOngoingNotes(db, projectIdentity, { status: "dismissed" })
         .filter((note) => note.ongoingKind === "personal_thought" && inScope(note))
         .slice(-20);
+    const notesNeedingEmbedding: Array<{ noteId: number; cues: string }> = [];
     for (const item of actions) {
         if (item.action === "close") {
-            const hit = active.find(
+            const idx = active.findIndex(
                 (note) => note.content.includes(item.match) || String(note.id) === item.match,
             );
-            if (hit) dismissNote(db, hit.id, { projectPath: projectIdentity, sessionId: "reflect" });
+            if (idx >= 0) {
+                const hit = active[idx]!;
+                dismissNote(db, hit.id, { projectPath: projectIdentity, sessionId: "reflect" });
+                active.splice(idx, 1);
+            }
+        } else if (item.action === "update") {
+            const idx = active.findIndex(
+                (note) => note.content.includes(item.match) || String(note.id) === item.match,
+            );
+            if (idx >= 0) {
+                const hit = active[idx]!;
+                const updated = updateNote(
+                    db,
+                    hit.id,
+                    {
+                        ...(item.content !== undefined ? { content: item.content } : {}),
+                        ...(item.cues !== undefined ? { surfaceCondition: item.cues } : {}),
+                    },
+                    { sessionId: "reflect", projectPath: projectIdentity },
+                );
+                if (updated) {
+                    active[idx] = updated;
+                    if (updated.surfaceCondition) {
+                        notesNeedingEmbedding.push({
+                            noteId: updated.id,
+                            cues: updated.surfaceCondition,
+                        });
+                    }
+                }
+            }
         } else if (item.action === "open") {
             const duplicateActive = active.some(
                 (note) =>
@@ -308,7 +384,7 @@ export function applyReflectNoteActions(
                 );
             const activeSameKind = active.some((note) => note.ongoingKind === item.ongoingKind);
             if (!duplicateActive && !duplicateDismissedThought && !activeSameKind) {
-                addNote(db, "ongoing", {
+                const created = addNote(db, "ongoing", {
                     projectPath: projectIdentity,
                     content: item.content,
                     ongoingKind: item.ongoingKind,
@@ -317,9 +393,17 @@ export function applyReflectNoteActions(
                     writtenAtTotalDays: totalDays,
                     replaceActive: false,
                 });
+                active.push(created);
+                if (created.surfaceCondition) {
+                    notesNeedingEmbedding.push({
+                        noteId: created.id,
+                        cues: created.surfaceCondition,
+                    });
+                }
             }
         }
     }
+    return notesNeedingEmbedding;
 }
 
 export interface ReflectTaskArgs {
@@ -375,7 +459,10 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
 
     const openNotes =
         args.memoryDomain === "ongoing-interaction"
-            ? getOngoingNotes(args.db, args.projectIdentity).map((note) => note.content)
+            ? getOngoingNotes(args.db, args.projectIdentity).map(
+                  (note) =>
+                      `[id=${String(note.id)} kind=${note.ongoingKind ?? "personal_thought"} cues=${note.surfaceCondition ?? "none"} voiced=${note.voicedSessionId ? "yes" : "no"}] ${note.content}`,
+              )
             : [];
 
     const prompt = buildReflectPrompt({
@@ -514,6 +601,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         result.learnings = learnings.length;
         const sourceSessionId = "reflect";
         let rejectedReasons: string[] = [];
+        let pendingNoteEmbeddings: Array<{ noteId: number; cues: string }> = [];
         if (args.moduleRoute) {
             // Module-managed project: the module owns these rows, so the reflection
             // must never also write them with the TypeScript store.
@@ -540,6 +628,14 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                         : [],
                 ),
             });
+            if (args.memoryDomain === "ongoing-interaction" && parsedAnswer.noteActions.length > 0) {
+                pendingNoteEmbeddings = runLeaseGuardedWrite(
+                    args.db,
+                    args.holderId,
+                    args.leaseKey,
+                    () => applyReflectNoteActions(args.db, args.projectIdentity, parsedAnswer.noteActions),
+                );
+            }
         } else {
             const applied = runLeaseGuardedWrite(
                 args.db,
@@ -558,7 +654,11 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                         memoryDomain: args.memoryDomain,
                     });
                     if (args.memoryDomain === "ongoing-interaction") {
-                        applyReflectNoteActions(args.db, args.projectIdentity, parsedAnswer.noteActions);
+                        pendingNoteEmbeddings = applyReflectNoteActions(
+                            args.db,
+                            args.projectIdentity,
+                            parsedAnswer.noteActions,
+                        );
                     }
                     return memoryApply;
                 },
@@ -566,6 +666,21 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
             result.memoryWritten = applied.memoryWritten;
             result.rejected += applied.rejected.length;
             rejectedReasons = applied.rejected.map((entry) => entry.reason);
+        }
+        for (const item of pendingNoteEmbeddings) {
+            try {
+                const embedded = await embedTextForProject(
+                    args.projectIdentity,
+                    item.cues.replace(/[,，;；]+/gu, " "),
+                    abortController.signal,
+                    "passage",
+                );
+                if (embedded && embedded.vector.length > 0) {
+                    updateOngoingNoteCueEmbedding(args.db, item.noteId, Array.from(embedded.vector));
+                }
+            } catch {
+                // Best-effort write-time embedding: lexical/morphological matching always remains active.
+            }
         }
         const rejectedSuffix =
             rejectedReasons.length > 0 ? ` rejectedReasons=${rejectedReasons.join(",")}` : "";
