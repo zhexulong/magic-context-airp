@@ -3412,4 +3412,100 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("withholds condition-bound personal_thought from unconditioned reunion greetings, matches playerText + embedding cues semantically, and keeps player_chat_context recall active alongside FTS hits", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const { insertMemory } = await import("@magic-context/core/features/magic-context/memory/storage-memory");
+		const embedding = await import("@magic-context/core/features/magic-context/memory/embedding");
+		const { spyOn } = await import("bun:test");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-recall-seams`;
+		const sid = sessionId("recall-seams");
+
+		const beachNote = addNote(db, "ongoing", {
+			projectPath,
+			content: "找个傍晚去听浪吹风，把那只贝壳顺手带给你。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+			surfaceCondition: "海边,吹风",
+		} as never);
+		const rainyMemory = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "下雨天别浇地了，咱俩去星露谷酒吧喝碗热姜茶暖暖身子。",
+			sourceSessionId: "s-prev",
+			sourceType: "dreamer",
+			importance: 85,
+		});
+		insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "前天我们在木工店附近散步聊天。",
+			sourceSessionId: "s-prev",
+			sourceType: "dreamer",
+			importance: 30,
+		});
+
+		const embedSpy = spyOn(embedding, "embedTextForProject").mockImplementation(async (_p, text) => {
+			if (text.includes("海边") || text.includes("沙滩")) {
+				return { vector: new Float32Array([1, 0, 0]), modelId: "test-embed", dimensions: 3 } as never;
+			}
+			return { vector: new Float32Array([0, 1, 0]), modelId: "test-embed", dimensions: 3 } as never;
+		});
+
+		try {
+			// 1. Sunny reunion arrival must NOT surface a condition-bound ("海边,吹风") note.
+			const reunionTurn = userMessage(
+				"<world-facts>\n刚刚回到游戏世界。\n</world-facts>\n我上线啦，今天农场晴空万里。",
+				1,
+			);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [reunionTurn],
+				entryIds: ["u-reunion"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: ["companion_arrival"],
+						cues: ["农场"],
+						weatherCues: ["晴天"],
+						companionBusy: false,
+						playerText: "我上线啦，今天农场晴空万里。",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(reunionTurn)).not.toContain(beachNote.content);
+
+			const sid2 = sessionId("recall-seams-chat");
+			// 2. Semantic embedding match via playerText ("沙滩" matching surfaceCondition "海边,吹风") +
+			// player_chat_context weather recall even when an incidental low-importance FTS hit ("散步") exists.
+			const chatTurn = userMessage("走，咱去沙滩散步看雨！", 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid2,
+				messages: [chatTurn],
+				entryIds: ["u-chat"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						triggers: [],
+						cues: [],
+						weatherCues: ["雨天"],
+						companionBusy: false,
+						playerText: "走，咱去沙滩散步看雨！",
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				}),
+			});
+			expect(textOf(chatTurn)).toContain(beachNote.content);
+			expect(textOf(chatTurn)).toContain(rainyMemory.content);
+		} finally {
+			embedSpy.mockRestore();
+			closeQuietly(db);
+		}
+	});
 });

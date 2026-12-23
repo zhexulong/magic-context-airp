@@ -417,6 +417,51 @@ function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: Rea
 	);
 }
 
+function cjkBigrams(text: string): Set<string> {
+	const chars = [...text].filter((ch) => /\p{Script=Han}/u.test(ch));
+	const bigrams = new Set<string>();
+	for (let i = 0; i + 1 < chars.length; i += 1) {
+		bigrams.add(`${chars[i]}${chars[i + 1]}`);
+	}
+	return bigrams;
+}
+
+function cjkBigramDice(a: string, b: string): number {
+	const setA = cjkBigrams(a);
+	const setB = cjkBigrams(b);
+	if (setA.size === 0 || setB.size === 0) return 0;
+	let overlap = 0;
+	for (const gram of setA) {
+		if (setB.has(gram)) overlap += 1;
+	}
+	return (2 * overlap) / (setA.size + setB.size);
+}
+
+function cosineSimilarityVectors(a: Float32Array, b: Float32Array): number {
+	if (a.length === 0 || a.length !== b.length) return 0;
+	let dot = 0;
+	let normA = 0;
+	let normB = 0;
+	for (let i = 0; i < a.length; i += 1) {
+		dot += a[i]! * b[i]!;
+		normA += a[i]! * a[i]!;
+		normB += b[i]! * b[i]!;
+	}
+	const denom = Math.sqrt(normA) * Math.sqrt(normB);
+	return denom > 0 ? dot / denom : 0;
+}
+
+function extractPlayerCueTerms(playerText: string): readonly string[] {
+	const trimmed = playerText.trim();
+	if (trimmed.length === 0) return [];
+	const terms = new Set<string>([trimmed]);
+	for (const token of trimmed.split(/[\s,，。！？!?；;：:]+/u)) {
+		const clean = token.trim();
+		if (clean.length >= 2) terms.add(clean);
+	}
+	return [...terms];
+}
+
 function ongoingNoteMatchesSensoryTerms(note: Note, terms: readonly string[]): boolean {
 	if (typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0) {
 		const cues = note.surfaceCondition
@@ -425,14 +470,19 @@ function ongoingNoteMatchesSensoryTerms(note: Note, terms: readonly string[]): b
 			.filter((token) => token.length > 0);
 		return terms.some((rawTerm) => {
 			const term = rawTerm.toLowerCase();
-			return cues.some((cue) => cue.includes(term) || term.includes(cue));
+			return cues.some(
+				(cue) => cue.includes(term) || term.includes(cue) || cjkBigramDice(cue, term) >= 0.5,
+			);
 		});
 	}
 	const content = note.content.toLowerCase();
 	return terms.some((term) => content.includes(term.toLowerCase()));
 }
 
-function recallUnvoicedOngoingNotesForSensoryText(args: {
+const SENSORY_EMBED_COSINE_MIN = 0.62;
+const SENSORY_EMBED_TIMEOUT_MS = 200;
+
+async function recallUnvoicedOngoingNotesForSensoryText(args: {
 	db: Database;
 	sessionId: string;
 	projectPath: string;
@@ -440,7 +490,8 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 	messages: readonly AgentMessage[];
 	structuredTerms?: readonly string[];
 	unvoicedPool?: readonly Note[];
-}): Note[] {
+	signal?: AbortSignal;
+}): Promise<Note[]> {
 	const unvoiced = args.unvoicedPool ?? collectUnvoicedOngoingNotesForSave(args);
 	if (unvoiced.length === 0) return [];
 	const terms =
@@ -448,9 +499,37 @@ function recallUnvoicedOngoingNotesForSensoryText(args: {
 			? args.structuredTerms
 			: sensoryRecallTermsFromDeliveredText(sensoryRecallSourceText(args.messages, args.rawText));
 	if (terms.length === 0) return [];
-	return unvoiced
-		.filter((note) => ongoingNoteMatchesSensoryTerms(note, terms))
-		.slice(0, 1);
+	const lexicalMatches = unvoiced.filter((note) => ongoingNoteMatchesSensoryTerms(note, terms));
+	if (lexicalMatches.length > 0) return lexicalMatches.slice(0, 1);
+
+	const conditioned = unvoiced.filter(
+		(note) => typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0,
+	);
+	if (conditioned.length === 0) return [];
+
+	const withTimeout = <T>(promise: Promise<T>): Promise<T | null> =>
+		Promise.race([
+			promise.catch(() => null),
+			new Promise<null>((resolve) => setTimeout(() => resolve(null), SENSORY_EMBED_TIMEOUT_MS)),
+		]);
+	const queryEmbed = await withTimeout(
+		embedTextForProject(args.projectPath, terms.join(" "), args.signal, "query"),
+	);
+	if (!queryEmbed || queryEmbed.vector.length === 0) return [];
+
+	let best: { note: Note; score: number } | undefined;
+	for (const note of conditioned.slice(-4)) {
+		const cueText = note.surfaceCondition!.replace(/[,，;；]+/gu, " ").trim();
+		const cueEmbed = await withTimeout(
+			embedTextForProject(args.projectPath, cueText, args.signal, "query"),
+		);
+		if (!cueEmbed || cueEmbed.vector.length === 0) continue;
+		const score = cosineSimilarityVectors(queryEmbed.vector, cueEmbed.vector);
+		if (score >= SENSORY_EMBED_COSINE_MIN && (best === undefined || score > best.score)) {
+			best = { note, score };
+		}
+	}
+	return best ? [best.note] : [];
 }
 
 function ongoingSensoryNoteHits(notes: readonly Note[]): readonly { id: number; category: string; content: string }[] {
@@ -1055,7 +1134,7 @@ function composeReunionGreetingRecall(
 	}
 	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 	const unvoiced = getOngoingNotes(args.db, args.projectPath, { saveId: activeSaveId }).filter(
-		(note) => note.voicedSessionId !== args.sessionId,
+		(note) => note.voicedSessionId !== args.sessionId && note.surfaceCondition === null,
 	);
 	const pickedNote = unvoiced.length > 0 ? unvoiced[unvoiced.length - 1] : undefined;
 	if (pickedNote !== undefined) {
@@ -1641,7 +1720,11 @@ export async function runAutoSearchHintForPi(args: {
 							: isCompanionBusyInDeliveredText(rawPartsText);
 					const structuredSensoryTerms =
 						turnContext !== undefined
-							? mergeUniqueRecallCues(turnContext.weatherCues, turnContext.cues)
+							? mergeUniqueRecallCues(
+									turnContext.weatherCues,
+									turnContext.cues,
+									extractPlayerCueTerms(turnContext.playerText),
+								)
 							: undefined;
 					const unvoicedPool =
 						companionBusy && !hasRecallIntent
@@ -1655,7 +1738,7 @@ export async function runAutoSearchHintForPi(args: {
 					const sensoryNotes =
 						companionBusy && !hasRecallIntent
 							? []
-							: recallUnvoicedOngoingNotesForSensoryText({
+							: await recallUnvoicedOngoingNotesForSensoryText({
 									db,
 									sessionId,
 									projectPath: options.projectPath,
@@ -1745,15 +1828,10 @@ export async function runAutoSearchHintForPi(args: {
 					const worldDriveTurn = companionBusy
 						? null
 						: turnContext !== undefined
-							? (worldTriggerFromHost ??
-								(hasChatWorldCueTurn && memoryHits.length === 0
-									? "player_chat_context"
-									: null))
+							? (worldTriggerFromHost ?? (hasChatWorldCueTurn ? "player_chat_context" : null))
 							: (detectWorldDriveTurnKind(rawPartsText) ??
 								detectWorldArrivalOrDayCueTurn(rawPartsText) ??
-								(hasChatWorldCueTurn && memoryHits.length === 0
-									? "player_chat_context"
-									: null));
+								(hasChatWorldCueTurn ? "player_chat_context" : null));
 					if (worldDriveTurn !== null) {
 						const cues =
 							turnContext !== undefined

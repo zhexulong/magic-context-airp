@@ -846,4 +846,51 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(stored).toHaveLength(1);
         expect(stored[0]?.surfaceCondition).toBe("下雨,雨天,姜茶");
     });
+
+    test("reflect state-delta supersedes prior contradicting SEMANTIC_MEMORY when supersedes matches and keeps prompt open-ended on cues", async () => {
+        const database = freshDb();
+        const { insertMemory, getMemoriesByProject } = await import("../memory/storage-memory");
+        const { applyRetrospectiveLearnings, parseRetrospectiveLearnings } = await import("./retrospective-learnings");
+        const { buildReflectPrompt } = await import("./task-prompts");
+
+        const oldMem = insertMemory(database, {
+            projectPath: PROJECT,
+            category: "SEMANTIC_MEMORY",
+            content: "你下雨天从不喝冰美式，只喜欢喝热美式。",
+            sourceSessionId: "s-prev",
+            sourceType: "dreamer",
+            importance: 80,
+        });
+        const prompt = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: [{ category: "SEMANTIC_MEMORY", content: oldMem.content }],
+        });
+        expect(prompt).toContain("supersedes=");
+        expect(prompt).toContain("沙滩");
+
+        const parsed = parseRetrospectiveLearnings(
+            `<learnings>
+  <learning route="memory" category="SEMANTIC_MEMORY" supersedes="喝热美式">现在改爱喝热姜茶，下雨天不碰美式和冰水。</learning>
+</learnings>`,
+            "ongoing-interaction",
+        );
+        expect(parsed[0]?.supersedes).toBe("喝热美式");
+        const applyResult = applyRetrospectiveLearnings({
+            db: database,
+            projectIdentity: PROJECT,
+            sourceSessionId: "reflect",
+            learnings: parsed,
+            userMemoryCollectionEnabled: false,
+            source: "reflect",
+            memoryDomain: "ongoing-interaction",
+        });
+        expect(applyResult.memoryWritten).toBe(1);
+        const rows = getMemoriesByProject(database, PROJECT, ["active", "permanent", "archived"]);
+        const prevRow = rows.find((row) => row.id === oldMem.id);
+        const newRow = rows.find((row) => row.id !== oldMem.id);
+        expect(prevRow?.status).toBe("archived");
+        expect(prevRow?.supersededByMemoryId).toBe(newRow?.id ?? null);
+        expect(newRow?.status).toBe("active");
+    });
 });

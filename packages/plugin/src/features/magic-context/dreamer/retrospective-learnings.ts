@@ -7,7 +7,12 @@ import {
 } from "../memory/domain";
 import { computeNormalizedHash } from "../memory/normalize-hash";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
-import { getMemoriesByProject, getMemoryByHash, insertMemory } from "../memory/storage-memory";
+import {
+    getMemoriesByProject,
+    getMemoryByHash,
+    insertMemory,
+    supersededMemory,
+} from "../memory/storage-memory";
 import { extractDistinctiveCjkQueryTokens } from "../memory/storage-memory-fts";
 import type { MemoryCategory } from "../memory/types";
 import { insertUserMemoryCandidates } from "../user-memory/storage-user-memory";
@@ -26,6 +31,7 @@ export interface ParsedRetrospectiveLearning {
     route: RetrospectiveLearningRoute;
     content: string;
     category?: MemoryCategory;
+    supersedes?: string;
 }
 
 export interface RetrospectiveApplyResult {
@@ -73,7 +79,13 @@ export function parseRetrospectiveLearnings(
         if (route === "memory") {
             const category = attrs.category;
             if (!categories.includes(category)) continue;
-            learnings.push({ route, category: category as MemoryCategory, content });
+            const supersedes = attrs.supersedes?.trim();
+            learnings.push({
+                route,
+                category: category as MemoryCategory,
+                content,
+                ...(supersedes ? { supersedes } : {}),
+            });
         } else {
             learnings.push({ route, content });
         }
@@ -218,12 +230,13 @@ export function applyRetrospectiveLearnings(args: {
     // runs). A duplicate is a no-op, never a fatal UNIQUE throw that would abort
     // the whole apply and retry the same window.
     const seenContent = new Set<string>();
-    const keptSemanticContents =
+    const activeSemanticMemories =
         args.memoryDomain === "ongoing-interaction"
-            ? getMemoriesByProject(args.db, args.projectIdentity)
-                  .filter((memory) => memory.category === "SEMANTIC_MEMORY")
-                  .map((memory) => memory.content)
+            ? getMemoriesByProject(args.db, args.projectIdentity).filter(
+                  (memory) => memory.category === "SEMANTIC_MEMORY",
+              )
             : [];
+    const keptSemanticContents = activeSemanticMemories.map((memory) => memory.content);
 
     for (const learning of args.learnings) {
         const dedupeKey = `${learning.route}:${learning.category ?? ""}:${learning.content}`;
@@ -258,13 +271,14 @@ export function applyRetrospectiveLearnings(args: {
             );
             if (existing) continue;
             if (
+                !learning.supersedes &&
                 args.memoryDomain === "ongoing-interaction" &&
                 learning.category === "SEMANTIC_MEMORY" &&
                 keptSemanticContents.some((prev) => areNearDuplicateStatements(prev, learning.content))
             ) {
                 continue;
             }
-            insertMemory(args.db, {
+            const inserted = insertMemory(args.db, {
                 projectPath: args.projectIdentity,
                 category: learning.category,
                 content: learning.content,
@@ -285,6 +299,17 @@ export function applyRetrospectiveLearnings(args: {
                 learning.category === "SEMANTIC_MEMORY"
             ) {
                 keptSemanticContents.push(learning.content);
+                if (learning.supersedes) {
+                    for (const prev of activeSemanticMemories) {
+                        if (
+                            prev.id !== inserted.id &&
+                            (prev.content.includes(learning.supersedes) ||
+                                areNearDuplicateStatements(prev.content, learning.supersedes))
+                        ) {
+                            supersededMemory(args.db, prev.id, inserted.id);
+                        }
+                    }
+                }
             }
             result.memoryWritten += 1;
             continue;

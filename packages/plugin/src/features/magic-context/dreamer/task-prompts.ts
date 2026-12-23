@@ -375,11 +375,11 @@ export function buildReflectPrompt(args: {
             : "";
     const semanticGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding."
+            ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes=\"short distinctive substring of the old line\" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one."
             : "";
     const noteOutputGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? `\nIf this conversation leaves an overnight emotional echo (kind="aftermath", 1-day TTL, never a task) and/or at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or resolves one listed above, you may include:\n<notes>\n  <note action="open" kind="aftermath">optional overnight echo (max 1)</note>\n  <note action="open" kind="personal_thought" cues="optional trigger words when bound to rain/place/fatigue; omit for any relaxed moment">optional personal thought in your own voice (max 1)</note>\n  <note action="close" match="short substring from the resolved hook above"/>\n</notes>`
+            ? `\nIf this conversation leaves an overnight emotional echo (kind="aftermath", 1-day TTL, never a task) and/or at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or resolves one listed above, you may include:\n<notes>\n  <note action="open" kind="aftermath">optional overnight echo (max 1)</note>\n  <note action="open" kind="personal_thought" cues="open free-text comma cues when bound to any scene, weather, place, activity, or state (e.g. 下雨,雨天,姜茶 or 沙滩,海边,贝壳 or 体力,累,歇脚); omit only for any relaxed moment">optional personal thought in your own voice (max 1)</note>\n  <note action="close" match="short substring from the resolved hook above"/>\n</notes>`
             : "";
     return `## Task: Reflection
 
