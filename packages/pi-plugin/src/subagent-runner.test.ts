@@ -21,6 +21,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	closeDatabase,
 	openDatabase,
@@ -629,6 +630,7 @@ describe("subagent-runner pure helpers", () => {
 			const invocation = __test.resolvePiInvocation({
 				execPath: "/runtime/node",
 				argv1: cliPath,
+				platform: "linux",
 				resolvePackageJson: () => null,
 			});
 			expect(invocation.command).toBe("pi");
@@ -642,6 +644,7 @@ describe("subagent-runner pure helpers", () => {
 		const invocation = __test.resolvePiInvocation({
 			execPath: "/runtime/node",
 			argv1: "/not-a-pi-host/cli.js",
+			platform: "linux",
 			resolvePackageJson: () => null,
 		});
 		expect(invocation.command).toBe("pi");
@@ -660,6 +663,7 @@ describe("subagent-runner pure helpers", () => {
 			const invocation = __test.resolvePiInvocation({
 				execPath: "/runtime/node",
 				argv1: fixture.entry,
+				platform: "linux",
 				resolvePackageJson: () => null,
 			});
 			expect(invocation.command).toBe("pi");
@@ -669,33 +673,42 @@ describe("subagent-runner pure helpers", () => {
 		}
 	});
 
-	it.each([
-		[".EXE", "/Pi/pi.exe", "/Pi/pi.exe", []],
-		[".CMD", "/Pi/pi.cmd", "cmd.exe", ["/d", "/s", "/c", "/Pi/pi.cmd"]],
-		[
-			".PS1",
-			"/Pi/pi.ps1",
-			"powershell.exe",
-			["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "/Pi/pi.ps1"],
-		],
-	])("uses the PATHEXT-resolved %s Pi command without shell:true", (extension, expectedPath, command, prefixArgs) => {
-		const invocation = __test.resolvePiInvocation({
-			execPath: "/runtime/node.exe",
-			argv1: "/not-a-pi-host/cli.js",
-			platform: "win32",
-			env: { PATH: "/Pi", PATHEXT: extension },
-			resolvePackageJson: () => null,
-			fs: {
-				existsSync: (path) => path === expectedPath,
-				statSync: () => ({ isFile: () => true }),
-			},
-		});
-		expect(invocation.command).toBe(command);
-		expect(invocation.prefixArgs).toEqual(prefixArgs);
-		expect(invocation.fallbackDiagnostic).toContain(
-			`Windows PATHEXT resolved ${expectedPath}`,
-		);
-	});
+	it.each([".EXE", ".CMD", ".PS1"] as const)(
+		"uses the PATHEXT-resolved %s Pi command without shell:true",
+		(extension) => {
+			const expectedPath = join("/Pi", `pi${extension.toLowerCase()}`);
+			const invocation = __test.resolvePiInvocation({
+				execPath: "/runtime/node.exe",
+				argv1: "/not-a-pi-host/cli.js",
+				platform: "win32",
+				env: { PATH: "/Pi", PATHEXT: extension },
+				resolvePackageJson: () => null,
+				fs: {
+					existsSync: (path) => path === expectedPath,
+					statSync: () => ({ isFile: () => true }),
+				},
+			});
+			if (extension === ".CMD") {
+				expect(invocation.command).toBe("cmd.exe");
+				expect(invocation.prefixArgs).toEqual(["/d", "/s", "/c", expectedPath]);
+			} else if (extension === ".PS1") {
+				expect(invocation.command).toBe("powershell.exe");
+				expect(invocation.prefixArgs).toEqual([
+					"-NoLogo",
+					"-NoProfile",
+					"-NonInteractive",
+					"-File",
+					expectedPath,
+				]);
+			} else {
+				expect(invocation.command).toBe(expectedPath);
+				expect(invocation.prefixArgs).toEqual([]);
+			}
+			expect(invocation.fallbackDiagnostic).toContain(
+				`Windows PATHEXT resolved ${expectedPath}`,
+			);
+		},
+	);
 	it("builds argv with the system prompt path and primary model, without the message", () => {
 		expect(
 			buildArgsForTest({
@@ -825,7 +838,7 @@ describe("subagent-runner pure helpers", () => {
 		};
 		const agentDir =
 			targetHarness === "omp"
-				? "/tmp/omp-extension-entry-agent"
+				? join(tmpdir(), "omp-extension-entry-agent")
 				: join(homedir(), ".pi", "agent");
 		if (targetHarness === "omp") {
 			process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -844,10 +857,11 @@ describe("subagent-runner pure helpers", () => {
 			"builtin:provider",
 		];
 		const absoluteEntry = `${tmpdir()}/absolute/../provider.ts`;
+		const fileUrl = pathToFileURL(join(tmpdir(), "file-url-provider.ts"));
 		const entries = [
 			...sourceEntries,
 			"~/provider.ts",
-			"file:///tmp/file-url-provider.ts",
+			fileUrl.href,
 			"./relative-provider.ts",
 			absoluteEntry,
 		];
@@ -873,7 +887,7 @@ describe("subagent-runner pure helpers", () => {
 			expect(resolvedEntries.slice(0, entries.length)).toEqual([
 				...expectedSourceEntries,
 				join(homedir(), "provider.ts"),
-				"/tmp/file-url-provider.ts",
+				fileURLToPath(fileUrl),
 				join(agentDir, "relative-provider.ts"),
 				absoluteEntry,
 			]);
@@ -921,7 +935,7 @@ describe("subagent-runner pure helpers", () => {
 			JSON.stringify({ name: "@oh-my-pi/pi-coding-agent" }),
 		);
 		process.env.PI_PACKAGE_DIR = root;
-		process.env.PI_CODING_AGENT_DIR = "/tmp/omp-profile/agent";
+		process.env.PI_CODING_AGENT_DIR = join(tmpdir(), "omp-profile", "agent");
 		try {
 			const args = buildArgsForTest(
 				{ ...baseOptions, model: "anthropic/claude-sonnet" },
@@ -930,7 +944,7 @@ describe("subagent-runner pure helpers", () => {
 			const firstExtension = args.indexOf("--extension");
 			expect(args.slice(firstExtension, firstExtension + 2)).toEqual([
 				"--extension",
-				"/tmp/omp-profile/agent/provider-package",
+				join(process.env.PI_CODING_AGENT_DIR, "provider-package"),
 			]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -1616,7 +1630,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				},
 			]),
 		).toBe(
-			'["pi",["--print","--mode","json","--no-session","--no-skills","--no-prompt-templates","--no-context-files","--no-tools","--system-prompt","<prompt>"],{"windowsHide":true,"cwd":"/recorded/work","env":[["PATH","/recorded-host/bin:/usr/bin"],["MAGIC_CONTEXT_PI_SUBAGENT","1"],["MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE","<prompt>"],["MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL",null],["MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE",null],["MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY",null],["MAGIC_CONTEXT_SUBAGENT_OUTPUT_CEILING","32000"]],"stdio":["pipe","pipe","pipe"]}]',
+			'["pi",["--print","--mode","json","--no-session","--no-skills","--no-prompt-templates","--no-context-files","--no-tools","--system-prompt","<prompt>"],{"windowsHide":true,"cwd":"/recorded/work","env":[["PATH","/recorded-host/bin:/usr/bin"],["MAGIC_CONTEXT_PI_SUBAGENT","1"],["MAGIC_CONTEXT_DECLARED_PROJECT_IDENTITY",null],["MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE","<prompt>"],["MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL",null],["MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE",null],["MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY",null],["MAGIC_CONTEXT_SUBAGENT_OUTPUT_CEILING","32000"]],"stdio":["pipe","pipe","pipe"]}]',
 		);
 	});
 
