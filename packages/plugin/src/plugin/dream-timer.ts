@@ -164,6 +164,13 @@ interface ProjectRegistration {
         sessionId: string,
     ) => Promise<RawMessageProvider | null> | RawMessageProvider | null;
     transformMode?: "ts" | "rust";
+    readReflectFrictionSummary?: (args: {
+        since: number;
+        projectIdentity: string;
+    }) => readonly string[] | Promise<readonly string[]>;
+    resolveReflectNoteContext?: (
+        projectIdentity: string,
+    ) => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
     onDreamerProgress?: (progress: DreamTaskProgress | null, completedTask?: DreamTaskName) => void;
     moduleClient?: ClassifyModuleClient & {
         authorityStatus?: (args: {
@@ -730,6 +737,8 @@ async function sweepProject(
             retinaHandoff: reg.retinaHandoff,
             smartNotesEnabled: reg.smartNotesEnabled,
             transformMode: reg.transformMode,
+            readReflectFrictionSummary: reg.readReflectFrictionSummary,
+            resolveReflectNoteContext: reg.resolveReflectNoteContext,
             moduleClient: reg.moduleClient,
             onProgress: (progress, completedTask) =>
                 reg.onDreamerProgress?.(progress, completedTask),

@@ -217,6 +217,13 @@ export interface DreamTaskExecutorDeps {
     ) => { spent: number; finalizeFired: boolean } | undefined;
     /** Optional callback for tests and host integrations to resolve the smallest usable input window across child model attempts. */
     resolveRetrospectiveUsableInputTokens?: (models: readonly ModelInput[]) => number | undefined;
+    readReflectFrictionSummary?: (args: {
+        since: number;
+        projectIdentity: string;
+    }) => readonly string[] | Promise<readonly string[]>;
+    resolveReflectNoteContext?: (
+        projectIdentity: string,
+    ) => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
     moduleClient?: ClassifyModuleClient & {
         authorityStatus?: (args: {
             context_store_uuid: string;
@@ -1318,6 +1325,8 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
 
             if (config.task === "reflect") {
                 const memoryBefore = getMemoryCountsByStatus(db, projectIdentity);
+                const readFriction = deps.readReflectFrictionSummary;
+                const resolveNoteCtx = deps.resolveReflectNoteContext;
                 await runReflectTask({
                     db,
                     projectIdentity,
@@ -1330,6 +1339,12 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     leaseAcquisition,
                     memoryDomain: deps.memoryDomain ?? "coding-project",
                     moduleRoute,
+                    readReflectFrictionSummary: readFriction
+                        ? ({ since }) => readFriction({ since, projectIdentity })
+                        : undefined,
+                    resolveNoteContext: resolveNoteCtx
+                        ? () => resolveNoteCtx(projectIdentity)
+                        : undefined,
                     model: config.model,
                     fallbackModels: config.fallbackModels,
                     language: config.language ?? deps.language,

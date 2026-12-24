@@ -422,6 +422,10 @@ export interface ReflectTaskArgs {
     memoryDomain: MemoryDomain;
     /** Set when the Rust module owns this project's memories; it gets the writes. */
     moduleRoute?: DreamerModuleRoute;
+    readReflectFrictionSummary?: (args: {
+        since: number;
+    }) => readonly string[] | Promise<readonly string[]>;
+    resolveNoteContext?: () => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
     language?: string;
@@ -437,9 +441,14 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
     const result: ReflectTaskResult = { learnings: 0, memoryWritten: 0, rejected: 0 };
 
     const lastRunAt = getTaskScheduleState(args.db, args.projectIdentity, "reflect")?.lastRunAt;
-    const windowMemories = readReflectWindow(args.db, args.projectIdentity, lastRunAt ?? 0);
-    if (windowMemories.length === 0) {
-        log("[dreamer] reflect: no durable memory to reflect on");
+    const since = lastRunAt ?? 0;
+    const windowMemories = readReflectWindow(args.db, args.projectIdentity, since);
+    const frictionSummary =
+        args.memoryDomain === "ongoing-interaction" && args.readReflectFrictionSummary
+            ? await args.readReflectFrictionSummary({ since })
+            : [];
+    if (windowMemories.length === 0 && frictionSummary.length === 0) {
+        log("[dreamer] reflect: no durable memory or friction to reflect on");
         return result;
     }
 
@@ -470,7 +479,9 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         memoryDomain: args.memoryDomain,
         memories,
         openNotes,
+        frictionSummary,
     });
+    const noteContext = args.resolveNoteContext?.();
 
     let agentSessionId: string | null = null;
     let promptSettled = false;
@@ -633,7 +644,13 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                     args.db,
                     args.holderId,
                     args.leaseKey,
-                    () => applyReflectNoteActions(args.db, args.projectIdentity, parsedAnswer.noteActions),
+                    () =>
+                        applyReflectNoteActions(
+                            args.db,
+                            args.projectIdentity,
+                            parsedAnswer.noteActions,
+                            noteContext,
+                        ),
                 );
             }
         } else {
@@ -658,6 +675,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                             args.db,
                             args.projectIdentity,
                             parsedAnswer.noteActions,
+                            noteContext,
                         );
                     }
                     return memoryApply;

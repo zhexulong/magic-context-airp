@@ -1020,4 +1020,72 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(finalNotes[0]?.content).toBe("今天看你忙完我也踏实了。");
         expect(moduleCalls.length).toBeGreaterThanOrEqual(0);
     });
+
+    test("buildReflectPrompt renders objective physical friction without inventing solutions or crow blame", () => {
+        const prompt = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: [],
+            frictionSummary: [
+                "[作物减损] 第4天地里少了 2 株（乌鸦 1 · 不明 1）",
+                "[动作阻塞] break_rock 卡住（stone_requires_upgrade）",
+            ],
+        });
+        expect(prompt).toContain("Objective physical friction observed since last reflection");
+        expect(prompt).toContain("[作物减损] 第4天地里少了 2 株（乌鸦 1 · 不明 1）");
+        expect(prompt).toContain("stardew_look_up");
+        expect(prompt).toContain("lostUnattributed");
+    });
+
+    test("runReflectTask wakes on unread physical friction with zero dialogue and writes scoped saveId/totalDays from noteContext", async () => {
+        const database = freshDb();
+        let capturedPrompt = "";
+        const { acquireLeaseWithAcquisition } = await import("./lease");
+        const { runReflectTask } = await import("./reflect");
+        const leaseAcquisition = acquireLeaseWithAcquisition(database, "h-fric", "k-fric");
+        await runReflectTask({
+            db: database,
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            parentSessionId: "parent-fric",
+            sessionDirectory: "/repo/reflect",
+            holderId: "h-fric",
+            leaseKey: "k-fric",
+            leaseAcquisition: leaseAcquisition ?? undefined,
+            deadline: Date.now() + 30_000,
+            readReflectFrictionSummary: () => [
+                "[作物减损] 第4天地里少了 2 株（乌鸦 1 · 不明 1）",
+            ],
+            resolveNoteContext: () => ({ saveId: "save_step4_99", totalDays: 4 }),
+            client: {
+                backgroundSessionsAreHidden: true,
+                session: {
+                    list: mock(async () => ({ data: [] })),
+                    create: mock(async () => ({ data: { id: "reflect-fric-child" } })),
+                    prompt: mock(async (promptArgs: { body?: { parts?: Array<{ text?: string }> } }) => {
+                        capturedPrompt = promptArgs.body?.parts?.[0]?.text ?? "";
+                        return {};
+                    }),
+                    messages: mock(async () => ({
+                        data: assistantMessages(
+                            `<learnings></learnings>\n<notes>\n  <note action="open" kind="personal_thought" cues="农场,作物,乌鸦">明天早上先看看地里少苗的事，再查查看有没有什么法子防着。</note>\n</notes>`,
+                        ),
+                    })),
+                    delete: mock(async () => ({})),
+                },
+            } as never,
+        });
+        expect(capturedPrompt).toContain("[作物减损] 第4天地里少了 2 株（乌鸦 1 · 不明 1）");
+        const scopedNotes = getOngoingNotes(database, PROJECT, {
+            saveId: "save_step4_99",
+            currentTotalDays: 4,
+        });
+        expect(scopedNotes).toHaveLength(1);
+        expect(scopedNotes[0]?.saveId).toBe("save_step4_99");
+        expect(scopedNotes[0]?.writtenAtTotalDays).toBe(4);
+        expect(scopedNotes[0]?.surfaceCondition).toBe("农场,作物,乌鸦");
+        expect(
+            getOngoingNotes(database, PROJECT, { saveId: "other_save", currentTotalDays: 4 }),
+        ).toHaveLength(0);
+    });
 });

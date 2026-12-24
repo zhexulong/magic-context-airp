@@ -356,6 +356,7 @@ export function buildReflectPrompt(args: {
     memoryDomain: MemoryDomain;
     memories: readonly ReflectPromptMemory[];
     openNotes?: readonly string[];
+    frictionSummary?: readonly string[];
 }): string {
     const categories = factCategoriesForDomain(args.memoryDomain);
     const kept = args.memories.filter((memory) => memory.kind !== "session_dialogue");
@@ -373,20 +374,29 @@ export function buildReflectPrompt(args: {
         args.memoryDomain === "ongoing-interaction" && openNotes.length > 0
             ? `\n\n### Unresolved hooks currently carried across sessions\n${openNotes.map((line) => `- ${line}`).join("\n")}`
             : "";
+    const frictionSummary = args.frictionSummary ?? [];
+    const frictionSection =
+        args.memoryDomain === "ongoing-interaction" && frictionSummary.length > 0
+            ? `\n\n### Objective physical friction observed since last reflection\n${frictionSummary.map((line) => `- ${line}`).join("\n")}`
+            : "";
     const semanticGuidance =
         args.memoryDomain === "ongoing-interaction"
             ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes=\"short distinctive substring of the old line\" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one."
             : "";
+    const frictionGuidance =
+        args.memoryDomain === "ongoing-interaction" && frictionSummary.length > 0
+            ? "\nFor physical friction above: treat each line strictly as objective telemetry, never as a task or strategy guide. Never blame `不明` (`lostUnattributed`) on crows and never invent recipes, costs, or placements offline — live recipe/shop/tile checks belong to runtime tools (`stardew_look_up` / `stardew_observe`). At most hold one brief curiosity or follow-up check in `personal_thought` with concrete observable `cues`."
+            : "";
     const noteOutputGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? `\nStanding vs transient split (不要两边双写): standing rules/habits go in SEMANTIC_MEMORY only (e.g. 下雨天喜欢喝热姜茶), while temporary/next-time scene wishes or emotional echoes go in <notes> only (e.g. 下次下雨想端一壶新热果茶试试) — never duplicate the same statement in both.\nIf this conversation leaves an overnight emotional echo (kind="aftermath", 1-day TTL, never a task) and/or at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or updates/resolves one listed above, you may include:\n<notes>\n  <note action="open" kind="aftermath">optional overnight echo (max 1)</note>\n  <note action="open" kind="personal_thought" cues="2-5 short free-text comma cues when bound to any scene, weather, place, activity, or state (e.g. 下雨,雨天,姜茶 or 沙滩,海边,贝壳 or 体力,累,歇脚); omit only for any relaxed moment">optional personal thought in your own voice (max 1)</note>\n  <note action="update" match="id or short substring from hook above" cues="updated cues or none">optional updated wording</note>\n  <note action="close" match="id or short substring from resolved hook above"/>\n</notes>`
+            ? `\nStanding vs transient split (不要两边双写): standing rules/habits go in SEMANTIC_MEMORY only (e.g. 下雨天喜欢喝热姜茶), while temporary/next-time scene wishes or emotional echoes go in <notes> only (e.g. 下次下雨想端一壶新热果茶试试) — never duplicate the same statement in both.${frictionGuidance}\nIf this conversation leaves an overnight emotional echo (kind="aftermath", 1-day TTL, never a task) and/or at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or updates/resolves one listed above, you may include:\n<notes>\n  <note action="open" kind="aftermath">optional overnight echo (max 1)</note>\n  <note action="open" kind="personal_thought" cues="2-5 short free-text comma cues when bound to any scene, weather, place, activity, or state (e.g. 下雨,雨天,姜茶 or 沙滩,海边,贝壳 or 体力,累,歇脚); omit only for any relaxed moment">optional personal thought in your own voice (max 1)</note>\n  <note action="update" match="id or short substring from hook above" cues="updated cues or none">optional updated wording</note>\n  <note action="close" match="id or short substring from resolved hook above"/>\n</notes>`
             : "";
     return `## Task: Reflection
 
 **Project:** ${args.projectIdentity}
 
 ### What you already keep
-${memoryList}${dialogueSection}${notesSection}
+${memoryList}${dialogueSection}${notesSection}${frictionSection}
 
 ### Categories you may use
 ${categories.join(", ")}

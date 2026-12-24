@@ -91,6 +91,13 @@ export interface PiDreamerOptions {
 		since_days: number;
 		max_commits: number;
 	};
+	readReflectFrictionSummary?: (args: {
+		since: number;
+		projectIdentity: string;
+	}) => readonly string[] | Promise<readonly string[]>;
+	resolveReflectNoteContext?: (
+		projectIdentity: string,
+	) => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
 	/**
 	 * G5: fired after dreamer publishes content that may affect
 	 * <project-docs>, <user-profile>, or <key-files>. Implementation
@@ -341,6 +348,8 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		smartNotesEnabled: opts.smartNotesEnabled,
 		mural: opts.mural,
 		ensureRegistered: ensureProjectRegisteredFromPiDirectory,
+		readReflectFrictionSummary: opts.readReflectFrictionSummary,
+		resolveReflectNoteContext: opts.resolveReflectNoteContext,
 		// Pi retrospectives read JSONL messages and context.db activity, not
 		// OpenCode's message store. Scheduled and manual runs use this provider.
 		retrospectiveRawProvider: () =>
@@ -439,6 +448,8 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				retinaHandoff: manualOpts.retinaHandoff,
 				smartNotesEnabled: manualOpts.smartNotesEnabled,
 				mural,
+				readReflectFrictionSummary: manualOpts.readReflectFrictionSummary,
+				resolveReflectNoteContext: manualOpts.resolveReflectNoteContext,
 			}),
 			task,
 		});
