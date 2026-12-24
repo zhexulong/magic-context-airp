@@ -2855,6 +2855,158 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 		}
 	});
 
+	it("surfaces one unvoiced note during a non-labor modal hold (LevelUpMenu) instead of blanket busy suppression", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-modal-busy`;
+		const sid = sessionId("modal-busy");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "等忙完这阵，想给发小泡杯热姜茶暖暖手。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		const modalTurn = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 1，刚刚更新） 09:00；1年第3天 春季；天气：晴天；身体: 忙 · 持有: modal/LevelUpMenu · 可由指令接管: 是 · 下一步: 响应弹窗可解除",
+				"</world-state>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const delivered = await deliver(db, sid, projectPath, modalTurn, "entry-modal-busy", {
+				recallContext: {
+					triggers: [],
+					cues: [],
+					weatherCues: ["晴天"],
+					companionBusy: true,
+					playerText: "",
+					sceneCues: [],
+					sceneFresh: true,
+				},
+			});
+			expect(delivered).toContain("ONGOING_NOTE");
+			expect(delivered).toContain(note.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("surfaces an unresolved aftermath during an event cutscene hold instead of blanket busy suppression", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-event-busy`;
+		const sid = sessionId("event-busy");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "昨晚话赶话冲了你，我心里还堵着没顺过来。",
+			ongoingKind: "aftermath",
+			saveId: "447088730",
+		});
+		const eventTurn = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 1，刚刚更新） 12:30；1年第3天 春季；天气：晴天；身体: 忙 · 持有: event · 可由指令接管: 否 · 下一步: 下一回合",
+				"</world-state>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const delivered = await deliver(db, sid, projectPath, eventTurn, "entry-event-busy", {
+				recallContext: {
+					triggers: [],
+					cues: [],
+					weatherCues: ["晴天"],
+					companionBusy: true,
+					playerText: "",
+					sceneCues: [],
+					sceneFresh: true,
+				},
+			});
+			expect(delivered).toContain("ONGOING_NOTE");
+			expect(delivered).toContain(note.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("surfaces one unvoiced note on a salient partner_presence_edge trigger while active labor is busy", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-salient-busy`;
+		const sid = sessionId("salient-busy");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "等忙完这阵，想给发小泡杯热姜茶暖暖手。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+		});
+		const busyTurn = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 1，刚刚更新） 10:10；1年第8天 春季；天气：晴天；位置: 农场；身体: 推进程序 [程序#1·5s] (余 3/4 步)",
+				"</world-state>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const delivered = await deliver(db, sid, projectPath, busyTurn, "entry-salient-busy", {
+				recallContext: {
+					triggers: ["partner_presence_edge"],
+					cues: ["草帽"],
+					weatherCues: ["晴天"],
+					companionBusy: true,
+					playerText: "",
+					sceneCues: [],
+					sceneFresh: true,
+				},
+			});
+			expect(delivered).toContain("ONGOING_NOTE");
+			expect(delivered).toContain(note.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("surfaces an unresolved aftermath during active labor even without a salient trigger while keeping ambient thoughts held", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-labor-aftermath-busy`;
+		const sid = sessionId("labor-aftermath-busy");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "昨晚话赶话冲了你，我心里还堵着没顺过来。",
+			ongoingKind: "aftermath",
+			saveId: "447088730",
+		});
+		const busyTurn = userMessage(
+			[
+				"<world-state>",
+				"世界（revision 1，刚刚更新） 10:10；1年第8天 春季；天气：晴天；位置: 农场；身体: 推进程序 [程序#1·5s] (余 3/4 步)",
+				"</world-state>",
+			].join("\n"),
+			1,
+		);
+		try {
+			const delivered = await deliver(db, sid, projectPath, busyTurn, "entry-labor-aftermath", {
+				recallContext: {
+					triggers: [],
+					cues: [],
+					weatherCues: ["晴天"],
+					companionBusy: true,
+					playerText: "",
+					sceneCues: [],
+					sceneFresh: true,
+				},
+			});
+			expect(delivered).toContain("ONGOING_NOTE");
+			expect(delivered).toContain(note.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("recalls scene cues and contextual partner memories during casual multi-character chat instead of dropping them", async () => {
 		const db = createTestDb();
 		const projectPath = `git:compose-${String(Date.now())}-casual-scene-partner`;
@@ -3342,6 +3494,90 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			expect(notesAfterSpeaking.find((n) => n.id === aftermath.id)?.voicedSessionId).toBe(sid);
 			expect(notesAfterSpeaking.find((n) => n.id === thought.id)?.voicedSessionId).toBeNull();
 			expect(textOf(day2NextTurn)).toContain(thought.content);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("does not voice an unresolved aftermath on a weak two-bigram overlap and waits for a genuine callback", async () => {
+		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-aftermath-weak-mention`;
+		const sid = sessionId("aftermath-weak-mention");
+		const aftermath = addNote(db, "ongoing", {
+			projectPath,
+			content: "昨晚你心里堵、话也冲，我嘴上没让，回头还惦记着这口气顺没顺。",
+			ongoingKind: "aftermath",
+			saveId: "447088730",
+			writtenAtTotalDays: 1,
+		});
+		const presenceTurn = userMessage(
+			"<world-state>\n世界（revision 2，刚刚更新） 12:10；天气：晴天；身体: 空闲\n</world-state>",
+			1_000_000_020_000,
+		);
+		const presenceRecall = {
+			triggers: ["partner_presence_edge"] as const,
+			cues: ["农舍"],
+			weatherCues: ["晴天"],
+			companionBusy: false,
+			playerText: "",
+			sceneCues: [],
+			sceneFresh: true,
+		};
+		try {
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [presenceTurn],
+				entryIds: ["u-presence"],
+				decisions: [],
+				options: optionsFor(projectPath, { recallContext: presenceRecall }),
+			});
+			expect(textOf(presenceTurn)).toContain(aftermath.content);
+
+			const weakTurn = userMessage("今天风不错。", 1_000_000_030_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [presenceTurn, assistantMessage("昨晚话也说得重。", 1_000_000_025_000), weakTurn],
+				entryIds: ["u-presence", "a-weak", "u-weak"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						...presenceRecall,
+						triggers: ["player_input"],
+						playerText: "今天风不错。",
+					},
+				}),
+			});
+			expect(
+				getOngoingNotes(db, projectPath).find((note) => note.id === aftermath.id)?.voicedSessionId,
+			).toBeNull();
+
+			const genuineTurn = userMessage("再歇会儿。", 1_000_000_040_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [
+					presenceTurn,
+					assistantMessage("昨晚话也说得重。", 1_000_000_025_000),
+					weakTurn,
+					assistantMessage("昨晚你心里堵、话也冲，我心里也惦记着这口气顺没顺。", 1_000_000_035_000),
+					genuineTurn,
+				],
+				entryIds: ["u-presence", "a-weak", "u-weak", "a-genuine", "u-genuine"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						...presenceRecall,
+						triggers: ["player_input"],
+						playerText: "再歇会儿。",
+					},
+				}),
+			});
+			expect(
+				getOngoingNotes(db, projectPath).find((note) => note.id === aftermath.id)?.voicedSessionId,
+			).toBe(sid);
 		} finally {
 			closeQuietly(db);
 		}

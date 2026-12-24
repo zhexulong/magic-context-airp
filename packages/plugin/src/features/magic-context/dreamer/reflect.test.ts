@@ -1021,6 +1021,23 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(moduleCalls.length).toBeGreaterThanOrEqual(0);
     });
 
+    test("buildReflectPrompt restricts aftermath to unresolved interpersonal carryover and forbids peaceful goodnight or chore summaries", () => {
+        const prompt = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: [],
+        });
+        expect(prompt).toContain("unresolved interpersonal friction");
+        expect(prompt).toContain("coldness");
+        expect(prompt).toContain("offense");
+        expect(prompt).toContain("hurt feelings");
+        expect(prompt).toContain("unresolved tension");
+        expect(prompt).toContain("peaceful goodnight");
+        expect(prompt).toContain("farm-chore");
+        expect(prompt).toContain("SEMANTIC_MEMORY / INTERACTION_EPISODE");
+        expect(prompt).toContain("when an interpersonal conflict, coldness, or offense happened, still keep a brief factual record");
+    });
+
     test("buildReflectPrompt renders objective physical friction without inventing solutions or crow blame", () => {
         const prompt = buildReflectPrompt({
             projectIdentity: PROJECT,

@@ -370,7 +370,8 @@ function noteWasSpokenToPlayer(
 	if (spoken.length === 0) return false;
 	const tokens = noteMentionTokens(note.content);
 	if (tokens.length === 0) return false;
-	const threshold = tokens.length <= 2 ? tokens.length : 2;
+	const threshold =
+		tokens.length <= 2 ? tokens.length : note.ongoingKind === "aftermath" ? 3 : 2;
 	let hits = 0;
 	for (const token of tokens) {
 		if (spoken.includes(token.toLowerCase())) {
@@ -758,6 +759,56 @@ function isCompanionBusyInDeliveredText(rawText: string): boolean {
 	return /(?:^|[；\n])\s*身体:\s*(?:推进程序|执行中|忙)|(?:^|[;\n])\s*body:\s*(?:advancing|running|busy)\b/u.test(
 		rawText,
 	);
+}
+
+function isNonLaborCompanionHold(rawText: string): boolean {
+	return (
+		/(?:^|[；;\n])\s*身体[:：]\s*忙\s*·\s*持有[:：]\s*(?:modal|event)(?:\/[^\s·；;]*)?/u.test(
+			rawText,
+		) ||
+		/(?:^|[;\n])\s*body:\s*busy\s*·\s*held by:\s*(?:modal|event)(?:\/[^\s·;]*)?/u.test(
+			rawText,
+		)
+	);
+}
+
+const SALIENT_RECALL_CUE_PATTERN =
+	/(?:体力|力竭|exhausted|low stamina|作物|crops|乌鸦|crow|帽|衣|裤|裙|鞋|靴|穿戴|装扮|换装|服装|outfit|hat|shirt|pants|skirt|boots)/iu;
+
+function hasSalientRecallEdge(
+	turnContext: TurnRecallContext | undefined,
+	rawText: string,
+): boolean {
+	if (turnContext !== undefined) {
+		if (
+			turnContext.triggers.some(
+				(trigger) =>
+					trigger === "partner_presence_edge" ||
+					trigger === "companion_arrival" ||
+					trigger === "day_started",
+			)
+		) {
+			return true;
+		}
+		if (turnContext.cues.some((cue) => SALIENT_RECALL_CUE_PATTERN.test(cue))) {
+			return true;
+		}
+	}
+	if (/(?:昨天地里少了|crop_field_ledger|作物减损)/u.test(rawText)) {
+		return true;
+	}
+	if (detectWorldDriveTurnKind(rawText) === "partner_presence_edge") {
+		return true;
+	}
+	if (detectWorldArrivalOrDayCueTurn(rawText) !== null) {
+		return true;
+	}
+	for (const line of rawText.split("\n")) {
+		if (/同伴动态/u.test(line) && SALIENT_RECALL_CUE_PATTERN.test(line)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function expandWeatherRawText(rawText: string): string {
@@ -1966,30 +2017,38 @@ export async function runAutoSearchHintForPi(args: {
 						effectiveEntryIds,
 						entryIdByRef,
 					);
-					const unvoicedPool =
-						companionBusy && !hasRecallIntent
-							? []
-							: collectUnvoicedOngoingNotesForSave({
-									db,
-									sessionId,
-									projectPath: options.projectPath,
-									messages,
-									surfaceState,
-								});
-					const sensoryNotes =
-						companionBusy && !hasRecallIntent
-							? []
-							: await recallUnvoicedOngoingNotesForSensoryText({
-									db,
-									sessionId,
-									projectPath: options.projectPath,
-									rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
-									messages,
-									envTerms: sensoryEnvTerms,
-									playerTerms: sensoryPlayerTerms,
-									cleanPlayerText: cleanPlayerCueText,
-									unvoicedPool,
-								});
+					const rawUnvoicedPool = collectUnvoicedOngoingNotesForSave({
+						db,
+						sessionId,
+						projectPath: options.projectPath,
+						messages,
+						surfaceState,
+					});
+					const nonLaborBusyHold = companionBusy && isNonLaborCompanionHold(rawPartsText);
+					const salientBusyEdge =
+						companionBusy && hasSalientRecallEdge(turnContext, rawPartsText);
+					const hasUnvoicedAftermath = rawUnvoicedPool.some(
+						(note) => note.ongoingKind === "aftermath",
+					);
+					const busyAllowsProactiveRecall =
+						nonLaborBusyHold || salientBusyEdge || hasUnvoicedAftermath;
+					const busySuppressionActive = companionBusy && !hasRecallIntent;
+					const unvoicedPool = !busySuppressionActive
+						? rawUnvoicedPool
+						: nonLaborBusyHold || salientBusyEdge
+							? rawUnvoicedPool
+							: rawUnvoicedPool.filter((note) => note.ongoingKind === "aftermath");
+					const sensoryNotes = await recallUnvoicedOngoingNotesForSensoryText({
+						db,
+						sessionId,
+						projectPath: options.projectPath,
+						rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
+						messages,
+						envTerms: sensoryEnvTerms,
+						playerTerms: sensoryPlayerTerms,
+						cleanPlayerText: cleanPlayerCueText,
+						unvoicedPool,
+					});
 					const sensoryHits = ongoingSensoryNoteHits(sensoryNotes);
 					const historyHits =
 						hasRecallIntent && memoryHits.length + sensoryNotes.length < ONGOING_INLINE_MAX_MEMORIES
@@ -2052,7 +2111,9 @@ export async function runAutoSearchHintForPi(args: {
 					}
 
 					const sensoryBlock =
-						!hasRecallIntent && !companionBusy ? buildOngoingInlineRecallBlock(sensoryHits) : "";
+						!hasRecallIntent && (!companionBusy || busyAllowsProactiveRecall)
+							? buildOngoingInlineRecallBlock(sensoryHits)
+							: "";
 					if (sensoryBlock) payloads.push(`\n\n${sensoryBlock}`);
 
 					let worldDriveBlock = "";
@@ -2113,11 +2174,13 @@ export async function runAutoSearchHintForPi(args: {
 							? worldTriggerFromHost !== undefined ||
 								(hasChatWorldCueTurn && !isTrivialChatReply && !/[?？]/u.test(intentText))
 							: worldDriveTurn !== null || hasChatWorldCueTurn;
+					const allowFallbackNow = companionBusy
+						? !hasRecallIntent && busyAllowsProactiveRecall
+						: allowFallbackUnvoicedOngoingNote;
 					if (
-						!companionBusy &&
 						payloads.length === 0 &&
 						reunion.kind !== "recall" &&
-						allowFallbackUnvoicedOngoingNote
+						allowFallbackNow
 					) {
 						const fallbackNote = pickFallbackUnvoicedOngoingNote(
 							unvoicedPool,

@@ -571,7 +571,9 @@ export function getOngoingNotes(
 
 /**
  * Bounded drain for game-scoped ongoing notes:
- * - aftermath expires after 1 game day (or on a later day once voiced in a session)
+ * - aftermath expires after one full game day (ageDays > 1); a cross-surface or
+ *   earlier-session voicing mention must not dismiss it before the Day +1 Game
+ *   session has received it
  * - personal_thought expires after 3 game days
  */
 export function pruneOngoingNotes(
@@ -593,9 +595,7 @@ export function pruneOngoingNotes(
         if (typeof note.writtenAtTotalDays !== "number") continue;
         if (note.writtenAtTotalDays > options.currentTotalDays) continue;
         const ageDays = options.currentTotalDays - note.writtenAtTotalDays;
-        const expiredAftermath =
-            note.ongoingKind === "aftermath" &&
-            (ageDays > 1 || (ageDays >= 1 && note.voicedSessionId !== null));
+        const expiredAftermath = note.ongoingKind === "aftermath" && ageDays > 1;
         const expiredThought = note.ongoingKind === "personal_thought" && ageDays > 3;
         if (expiredAftermath || expiredThought) {
             dismissed += stmt.run(now, note.id).changes;

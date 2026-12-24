@@ -227,4 +227,27 @@ describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pru
         expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toEqual([]);
         expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).length).toBe(1);
     });
+
+    it("keeps a cross-surface voiced day-1 aftermath through day 2 and bounds it by TTL ageDays > 1", () => {
+        const db = openDb();
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚话赶话冲了你，我心里还堵着没顺过来。",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 1,
+        });
+        voiceNote(db, aftermath.id, {
+            projectPath: CONTINUITY,
+            sessionId: "chat-cross-01a2a1ba",
+        });
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 2 })).toBe(0);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 2 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([aftermath.id]);
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toBe(1);
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toEqual([]);
+    });
 });
