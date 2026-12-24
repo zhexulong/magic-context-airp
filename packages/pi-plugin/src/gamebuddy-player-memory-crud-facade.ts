@@ -62,6 +62,17 @@ export type GameBuddyPlayerMemoryCrudFacade =
 				input: GameBuddyPlayerMemoryReadInput &
 					Readonly<{ stateToken: string }>,
 			): Promise<GameBuddyPlayerMemoryReadView>;
+			/**
+			 * Lock the row: `permanent` status, which the companion's own lifecycle may not archive or
+			 * supersede. The lock is the player's own act, so only the player's management path reaches it.
+			 */
+			pin(
+				input: GameBuddyPlayerMemoryReadInput & Readonly<{ stateToken: string }>,
+			): Promise<GameBuddyPlayerMemoryReadView>;
+			/** Release the lock: the row returns to `active`. */
+			unpin(
+				input: GameBuddyPlayerMemoryReadInput & Readonly<{ stateToken: string }>,
+			): Promise<GameBuddyPlayerMemoryReadView>;
 		}>;
 
 export function createGameBuddyPlayerMemoryCrudFacade(
@@ -171,6 +182,50 @@ export function createGameBuddyPlayerMemoryCrudFacade(
 			});
 			if (reread.status !== "archived") {
 				throw new Error("gamebuddy_memory_archive_readback_failed");
+			}
+			return reread;
+		},
+		async pin(input) {
+			assertMemoryProfileMatch(args, input);
+			const facade = await open();
+			const entry = facade
+				.list(projectPath)
+				.find((candidate) => candidate.stateToken === input.stateToken);
+			if (!entry) throw new Error("gamebuddy_memory_not_found");
+			const result = facade.pin({
+				projectPath,
+				id: entry.memory.id,
+				stateToken: input.stateToken,
+				actor: player,
+			});
+			const reread = await read.getMemory({
+				...input,
+				stateToken: result.stateToken,
+			});
+			if (reread.status !== "permanent") {
+				throw new Error("gamebuddy_memory_pin_readback_failed");
+			}
+			return reread;
+		},
+		async unpin(input) {
+			assertMemoryProfileMatch(args, input);
+			const facade = await open();
+			const entry = facade
+				.list(projectPath)
+				.find((candidate) => candidate.stateToken === input.stateToken);
+			if (!entry) throw new Error("gamebuddy_memory_not_found");
+			const result = facade.unpin({
+				projectPath,
+				id: entry.memory.id,
+				stateToken: input.stateToken,
+				actor: player,
+			});
+			const reread = await read.getMemory({
+				...input,
+				stateToken: result.stateToken,
+			});
+			if (reread.status !== "active") {
+				throw new Error("gamebuddy_memory_unpin_readback_failed");
 			}
 			return reread;
 		},
