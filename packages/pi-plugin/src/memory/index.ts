@@ -12,9 +12,12 @@ export {
 } from "../gamebuddy-experience-episode";
 
 export {
+	dismissGameBuddyOngoingNote,
 	listGameBuddyOngoingNotes,
+	listGameBuddyOngoingNotesForManagement,
 	pruneGameBuddyOngoingNotes,
 	recordGameBuddyOngoingNote,
+	setGameBuddyOngoingNoteLocked,
 	type GameBuddyOngoingNoteView,
 } from "../gamebuddy-ongoing-notes";
 

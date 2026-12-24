@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import {
 	addNote,
+	dismissNote,
 	getOngoingNotes,
 	type OngoingNoteKind,
 	pruneOngoingNotes,
@@ -15,6 +16,7 @@ export type GameBuddyOngoingNoteView = Readonly<{
 	saveId: string | null;
 	writtenAtTotalDays: number | null;
 	voicedSessionId: string | null;
+	playerLocked: boolean;
 }>;
 
 export async function recordGameBuddyOngoingNote(
@@ -49,6 +51,7 @@ export async function recordGameBuddyOngoingNote(
 		saveId: note.saveId,
 		writtenAtTotalDays: note.writtenAtTotalDays,
 		voicedSessionId: note.voicedSessionId,
+		playerLocked: note.playerLocked,
 	});
 }
 
@@ -82,9 +85,87 @@ export async function listGameBuddyOngoingNotes(
 				saveId: note.saveId,
 				writtenAtTotalDays: note.writtenAtTotalDays,
 				voicedSessionId: note.voicedSessionId,
+				playerLocked: note.playerLocked,
 			}),
 		),
 	);
+}
+
+/**
+ * Every active ongoing note of the continuity, across save partitions, for the player's Memory panel.
+ *
+ * The game callers pass a saveId because the companion may only see the loaded save's notes; the panel is
+ * the player's audit surface and must show the save-scoped entries too, each with its own saveId, so the
+ * player can tell which thoughts belong to a save.
+ */
+export async function listGameBuddyOngoingNotesForManagement(input: Readonly<{
+	continuityId: string;
+	runtimeCwd: string;
+}>): Promise<readonly GameBuddyOngoingNoteView[]> {
+	const db = await openDatabaseAsync(
+		join(input.runtimeCwd, "data", "cortexkit", "magic-context", "context.db"),
+	);
+	if (!db) return Object.freeze([]);
+	const projectPath = resolveGameBuddyMemoryProjectPath(
+		input.runtimeCwd,
+		input.continuityId,
+	);
+	return Object.freeze(
+		getOngoingNotes(db, projectPath, {}).map((note) =>
+			Object.freeze({
+				id: note.id,
+				content: note.content,
+				ongoingKind: note.ongoingKind,
+				saveId: note.saveId,
+				writtenAtTotalDays: note.writtenAtTotalDays,
+				voicedSessionId: note.voicedSessionId,
+				playerLocked: note.playerLocked,
+			}),
+		),
+	);
+}
+
+/** Dismiss one ongoing note the player removed; scoped to the continuity's project partition. */
+export async function dismissGameBuddyOngoingNote(input: Readonly<{
+	continuityId: string;
+	runtimeCwd: string;
+	noteId: number;
+}>): Promise<boolean> {
+	const db = await openDatabaseAsync(
+		join(input.runtimeCwd, "data", "cortexkit", "magic-context", "context.db"),
+	);
+	if (!db) return false;
+	const projectPath = resolveGameBuddyMemoryProjectPath(
+		input.runtimeCwd,
+		input.continuityId,
+	);
+	return dismissNote(db, input.noteId, { sessionId: "", projectPath });
+}
+
+/**
+ * Set or release the player's lock. A locked ongoing note is exempt from `pruneOngoingNotes`: the day-count
+ * expiry is the companion's own life clock, and the player's keep is the one thing it must not override.
+ */
+export async function setGameBuddyOngoingNoteLocked(input: Readonly<{
+	continuityId: string;
+	runtimeCwd: string;
+	noteId: number;
+	locked: boolean;
+}>): Promise<boolean> {
+	const db = await openDatabaseAsync(
+		join(input.runtimeCwd, "data", "cortexkit", "magic-context", "context.db"),
+	);
+	if (!db) return false;
+	const projectPath = resolveGameBuddyMemoryProjectPath(
+		input.runtimeCwd,
+		input.continuityId,
+	);
+	const result = db
+		.prepare(
+			"UPDATE notes SET player_locked = ?, updated_at = ? WHERE id = ? AND type = 'ongoing' AND project_path = ?",
+		)
+		.run(input.locked ? 1 : 0, Date.now(), input.noteId, projectPath);
+	return result.changes > 0;
 }
 
 export async function pruneGameBuddyOngoingNotes(

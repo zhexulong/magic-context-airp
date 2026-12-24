@@ -61,6 +61,11 @@ export interface Note {
     ongoingKind: OngoingNoteKind | null;
     saveId: string | null;
     writtenAtTotalDays: number | null;
+    /**
+     * The player's own lock: an ongoing note set here is exempt from the bounded drain (`pruneOngoingNotes`),
+     * so a thought the player wants to keep is not expired by the day count the companion's own life uses.
+     */
+    playerLocked: boolean;
 }
 
 export interface GetOngoingNotesOptions {
@@ -139,6 +144,7 @@ interface NoteRow {
     ongoing_kind?: string | null;
     save_id?: string | null;
     written_at_total_days?: number | null;
+    player_locked?: number | null;
 }
 
 interface SessionNoteInput {
@@ -264,6 +270,7 @@ function toNote(row: NoteRow): Note {
                 : null,
         saveId: toNullableString(row.save_id),
         writtenAtTotalDays: toNullableNumber(row.written_at_total_days),
+        playerLocked: row.player_locked === 1,
     };
 }
 
@@ -535,6 +542,9 @@ export function pruneOngoingNotes(
         "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
     );
     for (const note of active) {
+        // A note the player locked is outside the bounded drain: the expiry below is the companion's own life
+        // clock, and the player's keep is the one thing it must not override.
+        if (note.playerLocked) continue;
         if (typeof options.saveId === "string" && note.saveId !== null && note.saveId !== options.saveId) {
             continue;
         }

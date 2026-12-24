@@ -3394,6 +3394,13 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             ensureColumn(db, "notes", "written_at_total_days", "INTEGER");
         },
     },
+    {
+        version: 10_007,
+        description: "player lock on an ongoing note, exempt from the bounded drain",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "player_locked", "INTEGER NOT NULL DEFAULT 0");
+        },
+    },
 ];
 
 /** Everything that applies to this build: upstream's lane, then the fork's. */
