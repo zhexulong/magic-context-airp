@@ -601,14 +601,14 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(prompt).toContain("记得问问手腕还酸不酸");
     });
 
-    test("applyReflectNoteActions closes an aftermath note through the faded stance transition", () => {
+    test("applyReflectNoteActions refuses to close or fade an aftermath note", () => {
         const database = freshDb();
         const aftermath = addNote(database, "ongoing", {
             projectPath: PROJECT,
             content: "昨晚冲你发火，事后心里还不踏实。",
             ongoingKind: "aftermath",
             saveId: "save_a",
-            writtenAtTotalDays: 3,
+            writtenAtTotalDays: 5,
         });
         expect(
             parseReflectNoteActions(
@@ -621,20 +621,47 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
             database,
             PROJECT,
             [{ action: "close", match: "发火", reason: "已经说开" }],
-            { saveId: "save_a", totalDays: 3, learnings: [] },
+            { saveId: "save_a", totalDays: 5, learnings: [] },
         );
-        const dismissed = getOngoingNotes(database, PROJECT, {
-            status: "dismissed",
+        const stillActive = getOngoingNotes(database, PROJECT, {
+            status: "active",
             saveId: "save_a",
         }).find((note) => note.id === aftermath.id);
-        expect(dismissed?.status).toBe("dismissed");
-        expect(dismissed?.stanceState).toBe("faded");
-        expect(dismissed?.stanceActor).toBe("dreamer");
-        expect(dismissed?.stanceSourceTurnId).toBe("reflect");
-        expect(dismissed?.stanceEvidence).toBe("已经说开");
-        expect(dismissed?.invalidationReason).toBe("faded");
-        expect(dismissed?.invalidAtDay).toBe(3);
-        expect(dismissed?.invalidationEvidence).toBeNull();
+        expect(stillActive?.status).toBe("active");
+        expect(stillActive?.stanceState).toBe("unresolved");
+        expect(stillActive?.invalidAtDay).toBeNull();
+        expect(stillActive?.invalidationReason).toBeNull();
+        expect(
+            getOngoingNotes(database, PROJECT, {
+                status: "dismissed",
+                saveId: "save_a",
+            }).find((note) => note.id === aftermath.id),
+        ).toBeUndefined();
+    });
+
+    test("applyReflectNoteActions refuses to close a player_locked personal_thought", () => {
+        const database = freshDb();
+        const locked = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "记得明天问问手腕还酸不酸。",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 5,
+        });
+        database.prepare("UPDATE notes SET player_locked = 1 WHERE id = ?").run(locked.id);
+
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [{ action: "close", match: "手腕", reason: "reflect_close" }],
+            { saveId: "save_a", totalDays: 5, learnings: [] },
+        );
+        const stillActive = getOngoingNotes(database, PROJECT, {
+            status: "active",
+            saveId: "save_a",
+        }).find((note) => note.id === locked.id);
+        expect(stillActive?.status).toBe("active");
+        expect(stillActive?.invalidAtDay).toBeNull();
     });
 
 test("applyReflectNoteActions closes a personal_thought with fulfilled invalidation anchored at totalDays", () => {

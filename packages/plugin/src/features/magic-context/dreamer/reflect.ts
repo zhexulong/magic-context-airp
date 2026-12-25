@@ -623,25 +623,19 @@ export function applyReflectNoteActions(
             );
             if (idx >= 0) {
                 const hit = active[idx]!;
-                if (hit.ongoingKind === "aftermath") {
-                    invalidateOngoingNote(db, {
-                        projectPath: projectIdentity,
-                        noteId: hit.id,
-                        atTotalDays: totalDays,
-                        reason: "faded",
-                        actor: "dreamer",
-                        sourceTurnId: context?.sourceTurnId?.trim() || "reflect",
-                        evidence: item.reason || "reflect_close",
-                    });
-                } else {
-                    invalidateOngoingNote(db, {
-                        projectPath: projectIdentity,
-                        noteId: hit.id,
-                        atTotalDays: totalDays,
-                        reason: "fulfilled",
-                        evidence: item.reason || "reflect_close",
-                    });
+                // Aftermath lifecycle is single-authority (explicit reconciliation evidence,
+                // time-based TTL prune, or explicit player dismissal); Dreamer reflect never
+                // closes/fades it unilaterally (nor any player-locked note).
+                if (hit.ongoingKind === "aftermath" || hit.playerLocked) {
+                    continue;
                 }
+                invalidateOngoingNote(db, {
+                    projectPath: projectIdentity,
+                    noteId: hit.id,
+                    atTotalDays: totalDays,
+                    reason: "fulfilled",
+                    evidence: item.reason || "reflect_close",
+                });
                 active.splice(idx, 1);
             }
         } else if (item.action === "update") {
@@ -798,10 +792,16 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
 
     const openNotes =
         args.memoryDomain === "ongoing-interaction"
-            ? getOngoingNotes(args.db, args.projectIdentity).map(
-                  (note) =>
-                      `[id=${String(note.id)} kind=${note.ongoingKind ?? "personal_thought"} trigger=${note.triggerKind ?? "none"} cues=${note.surfaceCondition ?? "none"} voiced=${note.voicedSessionId ? "yes" : "no"}] ${note.content}`,
-              )
+            ? getOngoingNotes(args.db, args.projectIdentity).map((note) => {
+                  const kind = note.ongoingKind ?? "personal_thought";
+                  const lifecycleTag =
+                      kind === "aftermath"
+                          ? ` stance=${note.stanceState ?? "unresolved"} (read-only; do not close)`
+                          : note.playerLocked
+                            ? " (locked; do not close)"
+                            : "";
+                  return `[id=${String(note.id)} kind=${kind} trigger=${note.triggerKind ?? "none"} cues=${note.surfaceCondition ?? "none"} voiced=${note.voicedSessionId ? "yes" : "no"}${lifecycleTag}] ${note.content}`;
+              })
             : [];
 
     const prompt = buildReflectPrompt({
