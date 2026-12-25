@@ -62,6 +62,16 @@ export type GameBuddyPlayerMemoryCrudFacade =
 				input: GameBuddyPlayerMemoryReadInput &
 					Readonly<{ stateToken: string }>,
 			): Promise<GameBuddyPlayerMemoryReadView>;
+			/** Restore an archived row back to `active`. */
+			restore(
+				input: GameBuddyPlayerMemoryReadInput &
+					Readonly<{ stateToken: string }>,
+			): Promise<GameBuddyPlayerMemoryReadView>;
+			/** Permanently remove a row along with its embeddings and FTS entries. */
+			delete(
+				input: GameBuddyPlayerMemoryReadInput &
+					Readonly<{ stateToken: string }>,
+			): Promise<void>;
 			/**
 			 * Lock the row: `permanent` status, which the companion's own lifecycle may not archive or
 			 * supersede. The lock is the player's own act, so only the player's management path reaches it.
@@ -184,6 +194,48 @@ export function createGameBuddyPlayerMemoryCrudFacade(
 				throw new Error("gamebuddy_memory_archive_readback_failed");
 			}
 			return reread;
+		},
+		async restore(input) {
+			assertMemoryProfileMatch(args, input);
+			const facade = await open();
+			const entry = facade
+				.list(projectPath)
+				.find((candidate) => candidate.stateToken === input.stateToken);
+			if (!entry) throw new Error("gamebuddy_memory_not_found");
+			const result = facade.restore({
+				projectPath,
+				id: entry.memory.id,
+				stateToken: input.stateToken,
+				actor: player,
+			});
+			const reread = await read.getMemory({
+				...input,
+				stateToken: result.stateToken,
+			});
+			if (reread.status !== "active") {
+				throw new Error("gamebuddy_memory_restore_readback_failed");
+			}
+			return reread;
+		},
+		async delete(input) {
+			assertMemoryProfileMatch(args, input);
+			const facade = await open();
+			const entry = facade
+				.list(projectPath)
+				.find((candidate) => candidate.stateToken === input.stateToken);
+			if (!entry) throw new Error("gamebuddy_memory_not_found");
+			facade.deleteEntry({
+				projectPath,
+				id: entry.memory.id,
+				stateToken: input.stateToken,
+				actor: player,
+			});
+			const stillPresent = facade
+				.list(projectPath)
+				.some((candidate) => candidate.memory.id === entry.memory.id);
+			if (stillPresent) {
+				throw new Error("gamebuddy_memory_delete_readback_failed");
+			}
 		},
 		async pin(input) {
 			assertMemoryProfileMatch(args, input);

@@ -332,4 +332,55 @@ describe("GameBuddy player Memory CRUD facade", () => {
 			}),
 		).toThrow("invalid_memory_profile_binding");
 	});
+
+	test("restore returns archived memory to active and delete physically purges memories and embeddings", async () => {
+		const { Database } = await import("bun:sqlite");
+		root = await createTestTempDirFromPath(join(tmpdir(), "mc-player-crud-del-"));
+		const facade = createGameBuddyPlayerMemoryCrudFacade({
+			continuityId: "cont_delete_restore",
+			runtimeCwd: root!,
+			profileId: "profile_del",
+			profileRevision: 1,
+		});
+		const binding = {
+			continuityId: "cont_delete_restore",
+			profileId: "profile_del",
+			profileRevision: 1,
+		};
+		const created = await facade.create({ ...binding, content: "待归档再恢复的记忆" });
+		const archived = await facade.archive({ ...binding, stateToken: created.stateToken });
+		expect(archived.status).toBe("archived");
+
+		const restored = await facade.restore({ ...binding, stateToken: archived.stateToken });
+		expect(restored.status).toBe("active");
+
+		const dbPath = join(root!, "data", "cortexkit", "magic-context", "context.db");
+		const db = new Database(dbPath);
+		const row = db
+			.prepare("SELECT id FROM memories WHERE content = ?")
+			.get("待归档再恢复的记忆") as { id: number };
+		db.prepare(
+			"INSERT INTO memory_embeddings (memory_id, embedding, model_id) VALUES (?, ?, 'bge-small-zh')",
+		).run(row.id, new Uint8Array(8));
+		db.close();
+
+		const archivedAgain = await facade.archive({
+			...binding,
+			stateToken: restored.stateToken,
+		});
+		await facade.delete({ ...binding, stateToken: archivedAgain.stateToken });
+
+		const after = await facade.listMemories(binding);
+		expect(after.some((item) => item.content === "待归档再恢复的记忆")).toBe(false);
+		const verifyDb = new Database(dbPath, { readonly: true });
+		expect(
+			verifyDb.prepare("SELECT COUNT(*) AS count FROM memories WHERE id = ?").get(row.id),
+		).toEqual({ count: 0 });
+		expect(
+			verifyDb
+				.prepare("SELECT COUNT(*) AS count FROM memory_embeddings WHERE memory_id = ?")
+				.get(row.id),
+		).toEqual({ count: 0 });
+		verifyDb.close();
+	});
 });
