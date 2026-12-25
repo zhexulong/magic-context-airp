@@ -16,9 +16,10 @@ import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { runMigrations } from "./migrations";
+import { FORK_MIGRATION_VERSION_FLOOR, runMigrations } from "./migrations";
 import { initializeDatabase } from "./storage-db";
 import {
+    AFTERMATH_MAX_AGE_DAYS,
     addNote,
     dismissNote,
     getActiveAftermathNote,
@@ -264,7 +265,7 @@ describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pru
     });
 });
 
-describe("migration v10008 and aftermath stance state machine", () => {
+describe("migration v10009 and aftermath stance state machine", () => {
     it("adds the stance columns to an existing notes table, backfills active aftermath, and is replay-safe", () => {
         const { db } = fileDb("migrate-stance");
         const existing = addNote(db, "ongoing", {
@@ -282,7 +283,7 @@ describe("migration v10008 and aftermath stance state machine", () => {
         ]) {
             db.exec(`ALTER TABLE notes DROP COLUMN ${column}`);
         }
-        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_008);
+        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_009);
         const columnsBefore = (
             db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
         ).map((row) => row.name);
@@ -309,7 +310,7 @@ describe("migration v10008 and aftermath stance state machine", () => {
         expect(getNotes(db, { projectPath: CONTINUITY, type: "ongoing" })[0]?.stanceState).toBe(
             "unresolved",
         );
-        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_008);
+        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_009);
         expect(() => runMigrations(db)).not.toThrow();
     });
 
@@ -451,5 +452,144 @@ describe("migration v10008 and aftermath stance state machine", () => {
         expect(dismissed?.status).toBe("dismissed");
         expect(dismissed?.stanceState).toBe("faded");
         expect(dismissed?.stanceActor).toBe("dismiss");
+    });
+});
+
+describe("merged migrations 10_007 through 10_010", () => {
+    it("upgrades a pre-10_007 notes table to the full merged column set with strictly increasing versions", () => {
+        const { db } = fileDb("migrate-merged");
+        const existing = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "旧版本写入的余波",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        for (const column of [
+            "embedding_model_id",
+            "trigger_kind",
+            "stance_evidence",
+            "stance_source_turn_id",
+            "stance_actor",
+            "stance_state",
+            "surface_condition_embedding",
+            "player_locked",
+        ]) {
+            db.exec(`ALTER TABLE notes DROP COLUMN ${column}`);
+        }
+        for (const version of [10_007, 10_008, 10_009, 10_010]) {
+            db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(version);
+        }
+        const columnsBefore = (
+            db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
+        ).map((row) => row.name);
+        for (const column of [
+            "player_locked",
+            "surface_condition_embedding",
+            "stance_state",
+            "trigger_kind",
+            "embedding_model_id",
+        ]) {
+            expect(columnsBefore).not.toContain(column);
+        }
+
+        expect(() => runMigrations(db)).not.toThrow();
+
+        const columnsAfter = (
+            db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
+        ).map((row) => row.name);
+        expect(columnsAfter).toEqual(
+            expect.arrayContaining([
+                "player_locked",
+                "surface_condition_embedding",
+                "stance_state",
+                "stance_actor",
+                "stance_source_turn_id",
+                "stance_evidence",
+                "trigger_kind",
+                "embedding_model_id",
+            ]),
+        );
+        const migrated = getNotes(db, { projectPath: CONTINUITY, type: "ongoing" }).find(
+            (note) => note.id === existing.id,
+        );
+        expect(migrated?.playerLocked).toBe(false);
+        expect(migrated?.stanceState).toBe("unresolved");
+
+        const versions = (
+            db
+                .prepare(
+                    "SELECT version FROM schema_migrations WHERE version >= ? ORDER BY version ASC",
+                )
+                .all(FORK_MIGRATION_VERSION_FLOOR) as Array<{ version: number }>
+        ).map((row) => row.version);
+        expect(versions).toEqual([...new Set(versions)]);
+        expect(versions).toEqual([...versions].sort((left, right) => left - right));
+        expect(versions).toEqual(expect.arrayContaining([10_007, 10_008, 10_009, 10_010]));
+
+        // Replaying the renumbered migrations is idempotent rather than failing on existing columns.
+        for (const version of [10_007, 10_008, 10_009, 10_010]) {
+            db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(version);
+        }
+        expect(() => runMigrations(db)).not.toThrow();
+    });
+});
+
+describe("player lock exempts ongoing notes from the bounded drain", () => {
+    it("never fades or dismisses a player-locked aftermath note older than AFTERMATH_MAX_AGE_DAYS", () => {
+        const db = openDb();
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "玩家舍不得淡去的余波",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 1,
+        });
+        db.prepare("UPDATE notes SET player_locked = 1 WHERE id = ?").run(aftermath.id);
+
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 1 + AFTERMATH_MAX_AGE_DAYS + 100 })).toBe(0);
+        const kept = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "active",
+        }).find((note) => note.id === aftermath.id);
+        expect(kept?.status).toBe("active");
+        expect(kept?.stanceState).toBe("unresolved");
+        expect(kept?.playerLocked).toBe(true);
+
+        db.prepare("UPDATE notes SET player_locked = 0 WHERE id = ?").run(aftermath.id);
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toBe(1);
+        const faded = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "dismissed",
+        }).find((note) => note.id === aftermath.id);
+        expect(faded?.status).toBe("dismissed");
+        expect(faded?.stanceState).toBe("faded");
+    });
+
+    it("never dismisses a player-locked personal thought past its TTL", () => {
+        const db = openDb();
+        const thought = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "玩家锁住的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 1,
+        });
+        db.prepare("UPDATE notes SET player_locked = 1 WHERE id = ?").run(thought.id);
+
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toBe(0);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([thought.id]);
+
+        db.prepare("UPDATE notes SET player_locked = 0 WHERE id = ?").run(thought.id);
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toBe(1);
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toEqual(
+            [],
+        );
     });
 });

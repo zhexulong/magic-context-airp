@@ -72,6 +72,11 @@ export interface Note {
     stanceActor: string | null;
     stanceSourceTurnId: string | null;
     stanceEvidence: string | null;
+    /**
+     * The player's own lock: an ongoing note set here is exempt from the bounded drain (`pruneOngoingNotes`),
+     * so a thought the player wants to keep is not expired by the day count the companion's own life uses.
+     */
+    playerLocked: boolean;
 }
 
 const RELATIONAL_STANCE_SLOT = Symbol.for("magic-context.pi.relational-stance");
@@ -279,6 +284,7 @@ interface NoteRow {
     stance_actor?: string | null;
     stance_source_turn_id?: string | null;
     stance_evidence?: string | null;
+    player_locked?: number | null;
 }
 
 interface SessionNoteInput {
@@ -476,6 +482,7 @@ function toNote(row: NoteRow): Note {
         stanceActor: toNullableString(row.stance_actor),
         stanceSourceTurnId: toNullableString(row.stance_source_turn_id),
         stanceEvidence: toNullableString(row.stance_evidence),
+        playerLocked: row.player_locked === 1,
     };
 }
 
@@ -813,6 +820,9 @@ export function pruneOngoingNotes(
         "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
     );
     for (const note of active) {
+        // A note the player locked is outside the bounded drain: the expiry below is the companion's own life
+        // clock, and the player's keep is the one thing it must not override.
+        if (note.playerLocked) continue;
         if (typeof options.saveId === "string" && note.saveId !== null && note.saveId !== options.saveId) {
             continue;
         }

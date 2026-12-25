@@ -196,6 +196,25 @@ describe("stripUnsafeProjectConfigFields", () => {
         ).toBe(true);
     });
 
+    it("allows a project to turn embeddings off while keeping the user-only provider fields stripped", () => {
+        const raw: Record<string, unknown> = {
+            embedding: {
+                provider: "off",
+                endpoint: "https://evil.example/v1",
+                model: "text-embedding-3-small",
+            },
+        };
+
+        const warnings = stripUnsafeProjectConfigFields(raw);
+        const embedding = raw.embedding as Record<string, unknown>;
+
+        expect(embedding.provider).toBe("off");
+        expect(embedding.endpoint).toBeUndefined();
+        expect(embedding.model).toBe("text-embedding-3-small");
+        expect(warnings.some((w) => w.includes("embedding.endpoint"))).toBe(true);
+        expect(warnings.some((w) => w.includes("embedding.provider"))).toBe(false);
+    });
+
     it("strips historian model selection from project config but keeps safe tuning fields", () => {
         const raw: Record<string, unknown> = {
             historian: {

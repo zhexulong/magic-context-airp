@@ -3396,13 +3396,20 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
     },
     {
         version: 10_007,
+        description: "player lock on an ongoing note, exempt from the bounded drain",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "player_locked", "INTEGER NOT NULL DEFAULT 0");
+        },
+    },
+    {
+        version: 10_008,
         description: "write-time cue embedding vector for ongoing personal_thought notes",
         up(db: Database): void {
             ensureColumn(db, "notes", "surface_condition_embedding", "TEXT");
         },
     },
     {
-        version: 10_008,
+        version: 10_009,
         description: "aftermath stance state, actor, source turn, and reconciliation evidence",
         up(db: Database): void {
             ensureColumn(db, "notes", "stance_state", "TEXT");
@@ -3417,7 +3424,7 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
         },
     },
     {
-        version: 10_009,
+        version: 10_010,
         description: "ongoing note trigger kind and embedding model id",
         up(db: Database): void {
             ensureColumn(db, "notes", "trigger_kind", "TEXT");
