@@ -34,12 +34,11 @@ import {
 import { getTaskScheduleState } from "./storage-task-schedule";
 import {
     addNote,
-    dismissNote,
     getOngoingNotes,
+    invalidateOngoingNote,
     type Note,
     type NoteTriggerKind,
     type OngoingNoteKind,
-    transitionAftermathStance,
     updateNote,
     updateOngoingNoteCueEmbedding,
 } from "../storage-notes";
@@ -625,16 +624,23 @@ export function applyReflectNoteActions(
             if (idx >= 0) {
                 const hit = active[idx]!;
                 if (hit.ongoingKind === "aftermath") {
-                    transitionAftermathStance(db, {
+                    invalidateOngoingNote(db, {
                         projectPath: projectIdentity,
                         noteId: hit.id,
-                        to: "faded",
+                        atTotalDays: totalDays,
+                        reason: "faded",
                         actor: "dreamer",
                         sourceTurnId: context?.sourceTurnId?.trim() || "reflect",
                         evidence: item.reason || "reflect_close",
                     });
                 } else {
-                    dismissNote(db, hit.id, { projectPath: projectIdentity, sessionId: "reflect" });
+                    invalidateOngoingNote(db, {
+                        projectPath: projectIdentity,
+                        noteId: hit.id,
+                        atTotalDays: totalDays,
+                        reason: "fulfilled",
+                        evidence: item.reason || "reflect_close",
+                    });
                 }
                 active.splice(idx, 1);
             }

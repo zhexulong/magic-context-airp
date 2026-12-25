@@ -632,6 +632,45 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(dismissed?.stanceActor).toBe("dreamer");
         expect(dismissed?.stanceSourceTurnId).toBe("reflect");
         expect(dismissed?.stanceEvidence).toBe("已经说开");
+        expect(dismissed?.invalidationReason).toBe("faded");
+        expect(dismissed?.invalidAtDay).toBe(3);
+        expect(dismissed?.invalidationEvidence).toBeNull();
+    });
+
+test("applyReflectNoteActions closes a personal_thought with fulfilled invalidation anchored at totalDays", () => {
+        const database = freshDb();
+        const thought = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "下次下雨想端热姜茶。",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 3,
+        });
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [{ action: "close", match: "姜茶", reason: "已经喝到了" }],
+            { saveId: "save_a", totalDays: 6, learnings: [] },
+        );
+        const dismissed = getOngoingNotes(database, PROJECT, {
+            status: "dismissed",
+            saveId: "save_a",
+        }).find((note) => note.id === thought.id);
+        expect(dismissed?.status).toBe("dismissed");
+        expect(dismissed?.invalidationReason).toBe("fulfilled");
+        expect(dismissed?.invalidAtDay).toBe(6);
+        expect(dismissed?.invalidationEvidence).toBe("已经喝到了");
+        expect(dismissed?.stanceEvidence).toBeNull();
+        expect(
+            getOngoingNotes(database, PROJECT, { saveId: "save_a", currentTotalDays: 6 }).map(
+                (note) => note.id,
+            ),
+        ).not.toContain(thought.id);
+        expect(
+            getOngoingNotes(database, PROJECT, { saveId: "save_a", currentTotalDays: 4 }).map(
+                (note) => note.id,
+            ),
+        ).toContain(thought.id);
     });
 
     test("applyReflectNoteActions inherits GAMEBUDDY_SAVE_ID and GAMEBUDDY_TOTAL_DAYS when context is omitted", () => {

@@ -8,6 +8,7 @@ import { _resetHarnessForTesting } from "@magic-context/core/shared/harness";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	dismissGameBuddyOngoingNote,
+	listGameBuddyOngoingNotes,
 	listGameBuddyOngoingNotesForManagement,
 	pruneGameBuddyOngoingNotes,
 	setGameBuddyOngoingNoteLocked,
@@ -79,7 +80,9 @@ describe("GameBuddy ongoing note management alongside aftermath stance", () => {
 			(note) => note.id === aftermath.id,
 		);
 		expect(kept?.status).toBe("active");
-		expect(kept?.stanceState).toBe("unresolved");
+		expect(kept?.stanceState).toBe("faded");
+		expect(kept?.invalidAtDay).toBeNull();
+		expect(kept?.invalidationReason).toBeNull();
 
 		expect(
 			await setGameBuddyOngoingNoteLocked({
@@ -110,8 +113,55 @@ describe("GameBuddy ongoing note management alongside aftermath stance", () => {
 		expect(dismissed?.status).toBe("dismissed");
 		expect(dismissed?.stanceState).toBe("faded");
 		expect(dismissed?.stanceActor).toBe("dismiss");
+		expect(dismissed?.invalidationReason).toBe("player_dismissed");
+		expect(dismissed?.invalidAtDay).toBeNull();
+		expect(dismissed?.invalidationEvidence).toBeNull();
+		expect(dismissed?.supersededByNoteId).toBeNull();
 		expect(
 			await listGameBuddyOngoingNotesForManagement({ continuityId, runtimeCwd: root }),
 		).toEqual([]);
+	});
+
+	test("exposes temporal invalidation fields and respects game-day visibility on the view", async () => {
+		root = createTestTempDirFromPath(join(tmpdir(), "gamebuddy-ongoing-temporal-"));
+		const db = await openDatabaseAsync(
+			join(root, "data", "cortexkit", "magic-context", "context.db"),
+		);
+		if (!db) throw new Error("gamebuddy_memory_storage_unavailable");
+		const projectPath = resolveGameBuddyMemoryProjectPath(root, continuityId);
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "第5天写下的念想",
+			ongoingKind: "personal_thought",
+			saveId: "save_a",
+			writtenAtTotalDays: 5,
+		});
+		const { invalidateOngoingNote } = await import(
+			"@magic-context/core/features/magic-context/storage-notes"
+		);
+		invalidateOngoingNote(db, {
+			projectPath,
+			noteId: note.id,
+			atTotalDays: 12,
+			reason: "ttl_expired",
+		});
+
+		expect(
+			await listGameBuddyOngoingNotes({
+				continuityId,
+				runtimeCwd: root,
+				saveId: "save_a",
+				currentTotalDays: 12,
+			}),
+		).toEqual([]);
+		const resurrected = await listGameBuddyOngoingNotes({
+			continuityId,
+			runtimeCwd: root,
+			saveId: "save_a",
+			currentTotalDays: 8,
+		});
+		expect(resurrected.map((view) => [view.id, view.invalidAtDay, view.invalidationReason])).toEqual([
+			[note.id, 12, "ttl_expired"],
+		]);
 	});
 });

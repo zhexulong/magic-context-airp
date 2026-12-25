@@ -12,6 +12,13 @@ export type NoteType = "session" | "smart" | "ongoing";
 export type OngoingNoteKind = "aftermath" | "personal_thought";
 export type NoteTriggerKind = "scene_bound" | "conversational_follow_up";
 export type NoteStatus = "active" | "pending" | "ready" | "dismissed";
+export type NoteInvalidationReason =
+    | "ttl_expired"
+    | "reconciled"
+    | "faded"
+    | "superseded"
+    | "fulfilled"
+    | "player_dismissed";
 export type AftermathStance = "unresolved" | "softened" | "reconciled" | "faded";
 export type ActiveAftermathStance = "unresolved" | "softened";
 export type RelationalStance = "none" | "unresolved" | "softened";
@@ -77,6 +84,10 @@ export interface Note {
      * so a thought the player wants to keep is not expired by the day count the companion's own life uses.
      */
     playerLocked: boolean;
+    invalidAtDay: number | null;
+    invalidationReason: NoteInvalidationReason | null;
+    invalidationEvidence: string | null;
+    supersededByNoteId: number | null;
 }
 
 const RELATIONAL_STANCE_SLOT = Symbol.for("magic-context.pi.relational-stance");
@@ -152,6 +163,7 @@ export function relationalStanceFromAftermathNote(note: Note | null): Relational
     if (note === null || note.status !== "active" || note.ongoingKind !== "aftermath") {
         return "none";
     }
+    if (note.stanceState === "faded" || note.stanceState === "reconciled") return "none";
     return note.stanceState === "softened" ? "softened" : "unresolved";
 }
 
@@ -285,6 +297,10 @@ interface NoteRow {
     stance_source_turn_id?: string | null;
     stance_evidence?: string | null;
     player_locked?: number | null;
+    invalid_at_day?: number | null;
+    invalidation_reason?: string | null;
+    invalidation_evidence?: string | null;
+    superseded_by_note_id?: number | null;
 }
 
 interface SessionNoteInput {
@@ -325,6 +341,14 @@ const NOTE_TYPES = new Set<NoteType>(["session", "smart", "ongoing"]);
 const ONGOING_NOTE_KINDS = new Set<OngoingNoteKind>(["aftermath", "personal_thought"]);
 const NOTE_TRIGGER_KINDS = new Set<NoteTriggerKind>(["scene_bound", "conversational_follow_up"]);
 const NOTE_STATUSES = new Set<NoteStatus>(["active", "pending", "ready", "dismissed"]);
+const NOTE_INVALIDATION_REASONS = new Set<NoteInvalidationReason>([
+    "ttl_expired",
+    "reconciled",
+    "faded",
+    "superseded",
+    "fulfilled",
+    "player_dismissed",
+]);
 const AFTERMATH_STANCES = new Set<AftermathStance>([
     "unresolved",
     "softened",
@@ -483,6 +507,14 @@ function toNote(row: NoteRow): Note {
         stanceSourceTurnId: toNullableString(row.stance_source_turn_id),
         stanceEvidence: toNullableString(row.stance_evidence),
         playerLocked: row.player_locked === 1,
+        invalidAtDay: toNullableNumber(row.invalid_at_day),
+        invalidationReason:
+            typeof row.invalidation_reason === "string" &&
+            NOTE_INVALIDATION_REASONS.has(row.invalidation_reason as NoteInvalidationReason)
+                ? (row.invalidation_reason as NoteInvalidationReason)
+                : null,
+        invalidationEvidence: toNullableString(row.invalidation_evidence),
+        supersededByNoteId: toNullableNumber(row.superseded_by_note_id),
     };
 }
 
@@ -651,29 +683,17 @@ export function addNote(
                             : null;
                     const saveId = ongoing.saveId ?? null;
                     const writtenAtTotalDays = ongoing.writtenAtTotalDays ?? null;
-                    if (kind !== null && ongoing.replaceActive !== false) {
-                        const existingSameKind = getOngoingNotes(db, ongoing.projectPath, {
-                            status: "active",
-                            ...(saveId === null ? {} : { saveId }),
-                        }).filter(
-                            (n) =>
-                                n.ongoingKind === kind &&
-                                (n.saveId ?? null) === saveId,
-                        );
-                        for (const prior of existingSameKind) {
-                            if (prior.ongoingKind === "aftermath") {
-                                transitionAftermathStance(db, {
-                                    projectPath: ongoing.projectPath,
-                                    noteId: prior.id,
-                                    to: "faded",
-                                });
-                            } else {
-                                db.prepare(
-                                    "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
-                                ).run(now, prior.id);
-                            }
-                        }
-                    }
+                    const existingSameKind =
+                        kind !== null && ongoing.replaceActive !== false
+                            ? getOngoingNotes(db, ongoing.projectPath, {
+                                  status: "active",
+                                  ...(saveId === null ? {} : { saveId }),
+                              }).filter(
+                                  (n) =>
+                                      n.ongoingKind === kind &&
+                                      (n.saveId ?? null) === saveId,
+                              )
+                            : [];
                     const embeddingJson = Array.isArray(ongoing.surfaceConditionEmbedding)
                         ? JSON.stringify(ongoing.surfaceConditionEmbedding)
                         : null;
@@ -731,11 +751,23 @@ export function addNote(
                         values.push(kind === "aftermath" ? "unresolved" : null, null, null, null);
                     }
                     const placeholders = columns.map(() => "?").join(", ");
-                    return db
+                    const inserted = db
                         .prepare(
                             `INSERT INTO notes (${columns.join(", ")}) VALUES (${placeholders}) RETURNING *`,
                         )
                         .get(...values);
+                    if (isNoteRow(inserted)) {
+                        for (const prior of existingSameKind) {
+                            invalidateOngoingNoteInTransaction(db, {
+                                projectPath: ongoing.projectPath,
+                                noteId: prior.id,
+                                atTotalDays: writtenAtTotalDays,
+                                reason: "superseded",
+                                supersededByNoteId: inserted.id,
+                            });
+                        }
+                    }
+                    return inserted;
                 })()
               : db
                     .prepare(
@@ -772,6 +804,37 @@ export function getSessionNotes(db: Database, sessionId: string): Note[] {
  * comes from `project_path`; a note in it is never addressed by `session_id`,
  * which is why a later session - a different `piSessionId` - still sees it.
  */
+export interface OngoingNoteValidityOptions {
+    saveId?: string | null;
+    currentTotalDays?: number | null;
+}
+
+export function isOngoingNoteValidOnDay(
+    note: Note,
+    options: OngoingNoteValidityOptions,
+): boolean {
+    if (
+        typeof options.saveId === "string" &&
+        note.saveId !== null &&
+        note.saveId !== options.saveId
+    ) {
+        return false;
+    }
+    if (options.saveId === null && note.saveId !== null) return false;
+    if (note.invalidationReason === "player_dismissed") return false;
+    if (note.status === "dismissed" && note.invalidAtDay === null) return false;
+    if (typeof options.currentTotalDays === "number") {
+        if (note.writtenAtTotalDays !== null && note.writtenAtTotalDays > options.currentTotalDays) {
+            return false;
+        }
+        if (note.invalidAtDay !== null && note.invalidAtDay <= options.currentTotalDays) {
+            return false;
+        }
+        return true;
+    }
+    return note.status === "active" && note.invalidAtDay === null;
+}
+
 export function getOngoingNotes(
     db: Database,
     projectPath: string,
@@ -781,20 +844,30 @@ export function getOngoingNotes(
         typeof statusOrOptions === "string"
             ? { status: statusOrOptions }
             : (statusOrOptions ?? {});
-    const rows = getNotes(db, { projectPath, type: "ongoing", status: opts.status ?? "active" });
+    const dayMode = typeof opts.currentTotalDays === "number";
+    const queryStatus =
+        opts.status ?? (dayMode ? (["active", "dismissed"] as NoteStatus[]) : "active");
+    const rows = getNotes(db, { projectPath, type: "ongoing", status: queryStatus });
     return rows.filter((note) => {
-        if (opts.saveId === null && note.saveId !== null) return false;
-        if (typeof opts.saveId === "string" && note.saveId !== null && note.saveId !== opts.saveId) {
-            return false;
+        if (opts.status !== undefined) {
+            if (opts.saveId === null && note.saveId !== null) return false;
+            if (
+                typeof opts.saveId === "string" &&
+                note.saveId !== null &&
+                note.saveId !== opts.saveId
+            ) {
+                return false;
+            }
+            if (
+                typeof opts.currentTotalDays === "number" &&
+                typeof note.writtenAtTotalDays === "number" &&
+                note.writtenAtTotalDays > opts.currentTotalDays
+            ) {
+                return false;
+            }
+            return true;
         }
-        if (
-            typeof opts.currentTotalDays === "number" &&
-            typeof note.writtenAtTotalDays === "number" &&
-            note.writtenAtTotalDays > opts.currentTotalDays
-        ) {
-            return false;
-        }
-        return true;
+        return isOngoingNoteValidOnDay(note, opts);
     });
 }
 
@@ -813,16 +886,9 @@ export function pruneOngoingNotes(
     projectPath: string,
     options: Readonly<{ saveId?: string | null; currentTotalDays: number }>,
 ): number {
-    const now = Date.now();
     const active = getOngoingNotes(db, projectPath, { status: "active" });
     let dismissed = 0;
-    const stmt = db.prepare(
-        "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
-    );
     for (const note of active) {
-        // A note the player locked is outside the bounded drain: the expiry below is the companion's own life
-        // clock, and the player's keep is the one thing it must not override.
-        if (note.playerLocked) continue;
         if (typeof options.saveId === "string" && note.saveId !== null && note.saveId !== options.saveId) {
             continue;
         }
@@ -837,15 +903,39 @@ export function pruneOngoingNotes(
                 ? CONVERSATIONAL_FOLLOW_UP_TTL_DAYS
                 : PERSONAL_THOUGHT_TTL_DAYS;
         const expiredThought = note.ongoingKind === "personal_thought" && ageDays > thoughtTtlDays;
+        if (note.playerLocked) {
+            if (expiredAftermath) {
+                transitionAftermathStance(db, {
+                    projectPath,
+                    noteId: note.id,
+                    to: "faded",
+                    preserveRow: true,
+                });
+            }
+            continue;
+        }
         if (expiredAftermath) {
-            const result = transitionAftermathStance(db, {
-                projectPath,
-                noteId: note.id,
-                to: "faded",
-            });
-            if (result.ok && result.outcome === "updated") dismissed += 1;
+            if (
+                invalidateOngoingNoteInTransaction(db, {
+                    projectPath,
+                    noteId: note.id,
+                    atTotalDays: options.currentTotalDays,
+                    reason: "faded",
+                }) !== null
+            ) {
+                dismissed += 1;
+            }
         } else if (expiredThought) {
-            dismissed += stmt.run(now, note.id).changes;
+            if (
+                invalidateOngoingNoteInTransaction(db, {
+                    projectPath,
+                    noteId: note.id,
+                    atTotalDays: options.currentTotalDays,
+                    reason: "ttl_expired",
+                }) !== null
+            ) {
+                dismissed += 1;
+            }
         }
     }
     return dismissed;
@@ -873,6 +963,7 @@ export interface AftermathStanceTransitionInput {
     sourceTurnId?: string | null;
     turnId?: string | null;
     evidence?: string | null;
+    preserveRow?: boolean;
 }
 
 export interface AftermathTransitionResult {
@@ -921,15 +1012,16 @@ export function getActiveAftermathNote(
     projectPath: string,
     options: GetActiveAftermathNoteOptions = {},
 ): Note | null {
-    const active = getOngoingNotes(db, projectPath, {
-        status: "active",
+    const validity = {
         ...(options.saveId === undefined ? {} : { saveId: options.saveId }),
-        ...(options.currentTotalDays === undefined || options.currentTotalDays === null
+        ...(options.currentTotalDays === undefined
             ? {}
             : { currentTotalDays: options.currentTotalDays }),
-    }).filter(
+    };
+    const active = getOngoingNotes(db, projectPath, validity).filter(
         (note) =>
             note.ongoingKind === "aftermath" &&
+            isOngoingNoteValidOnDay(note, validity) &&
             (note.stanceState === null ||
                 note.stanceState === "unresolved" ||
                 note.stanceState === "softened"),
@@ -965,6 +1057,7 @@ export function transitionAftermathStance(
     if (note.type !== "ongoing" || note.ongoingKind !== "aftermath") {
         return aftermathTransitionResult(false, "rejected", note, "not_aftermath");
     }
+    const preserveRow = input.preserveRow === true;
     const current: AftermathStance =
         note.status === "dismissed"
             ? (note.stanceState ?? "faded")
@@ -975,9 +1068,16 @@ export function transitionAftermathStance(
         current === "faded"
     ) {
         if (target === current) {
-            return aftermathTransitionResult(true, "noop", note);
+            const canDismissActiveTerminal =
+                !preserveRow &&
+                note.status === "active" &&
+                (target === "reconciled" || target === "faded");
+            if (!canDismissActiveTerminal) {
+                return aftermathTransitionResult(true, "noop", note);
+            }
+        } else {
+            return aftermathTransitionResult(false, "rejected", note, "terminal_stance");
         }
-        return aftermathTransitionResult(false, "rejected", note, "terminal_stance");
     }
     const actor = normalizedOptionalText(input.actor);
     const sourceTurnId = normalizedOptionalText(input.sourceTurnId ?? input.turnId);
@@ -1032,8 +1132,12 @@ export function transitionAftermathStance(
             }
         }
     }
-    if (target === "reconciled" || target === "faded") {
+    if (!preserveRow && (target === "reconciled" || target === "faded")) {
         sets.push("status = 'dismissed'");
+        if (noteColumnExists(db, "invalidation_reason")) {
+            sets.push("invalidation_reason = ?");
+            params.push(target);
+        }
     }
     params.push(note.id);
     const result = db
@@ -1048,6 +1152,113 @@ export function transitionAftermathStance(
         note: updatedNote,
     });
     return aftermathTransitionResult(true, "updated", updatedNote);
+}
+
+export interface InvalidateOngoingNoteInput {
+    projectPath: string;
+    noteId: number;
+    atTotalDays?: number | null;
+    reason: NoteInvalidationReason;
+    evidence?: string | null;
+    supersededByNoteId?: number | null;
+    actor?: string | null;
+    sourceTurnId?: string | null;
+}
+
+export interface SupersedeOngoingNoteInput {
+    projectPath: string;
+    oldNoteId: number;
+    newNote: Omit<OngoingNoteInput, "projectPath" | "replaceActive">;
+    atTotalDays?: number | null;
+    evidence?: string | null;
+}
+
+function invalidateOngoingNoteInTransaction(
+    db: Database,
+    input: InvalidateOngoingNoteInput,
+): Note | null {
+    const note = getNoteById(db, input.noteId);
+    if (note === null || note.type !== "ongoing" || note.projectPath !== input.projectPath) {
+        return null;
+    }
+    if (note.ongoingKind === "aftermath") {
+        const target: AftermathStance = input.reason === "reconciled" ? "reconciled" : "faded";
+        transitionAftermathStance(db, {
+            projectPath: input.projectPath,
+            noteId: input.noteId,
+            to: target,
+            preserveRow: false,
+            actor:
+                input.actor ??
+                (input.reason === "reconciled"
+                    ? "invalidation"
+                    : input.reason === "player_dismissed"
+                      ? "dismiss"
+                      : null),
+            sourceTurnId:
+                input.sourceTurnId ??
+                (input.reason === "reconciled"
+                    ? "invalidate_ongoing_note"
+                    : input.reason === "player_dismissed"
+                      ? "dismiss_notes"
+                      : null),
+            evidence:
+                input.evidence ??
+                (input.reason === "reconciled"
+                    ? "reconciled"
+                    : input.reason === "player_dismissed"
+                      ? "dismissed"
+                      : null),
+        });
+    }
+    const result = db
+        .prepare(
+            "UPDATE notes SET status = 'dismissed', invalid_at_day = ?, invalidation_reason = ?, invalidation_evidence = ?, superseded_by_note_id = ?, updated_at = ? WHERE id = ? AND type = 'ongoing' RETURNING *",
+        )
+        .get(
+            input.atTotalDays ?? null,
+            input.reason,
+            note.ongoingKind === "aftermath" ? null : (input.evidence ?? null),
+            input.supersededByNoteId ?? null,
+            Date.now(),
+            input.noteId,
+        );
+    return isNoteRow(result) ? toNote(result) : null;
+}
+
+export function invalidateOngoingNote(
+    db: Database,
+    input: InvalidateOngoingNoteInput,
+): Note | null {
+    return db
+        .transaction(() => invalidateOngoingNoteInTransaction(db, input))
+        .immediate();
+}
+
+export function supersedeOngoingNote(
+    db: Database,
+    input: SupersedeOngoingNoteInput,
+): Note {
+    return db
+        .transaction(() => {
+            const atTotalDays = input.atTotalDays ?? null;
+            const created = addNote(db, "ongoing", {
+                ...input.newNote,
+                projectPath: input.projectPath,
+                writtenAtTotalDays: atTotalDays,
+                replaceActive: false,
+            });
+            invalidateOngoingNoteInTransaction(db, {
+                projectPath: input.projectPath,
+                noteId: input.oldNoteId,
+                atTotalDays,
+                reason: "superseded",
+                evidence: input.evidence ?? null,
+                supersededByNoteId: created.id,
+            });
+            return created;
+        })
+        .immediate();
 }
 
 export interface ReconcileRelationalStanceFromTurnInput
@@ -1376,29 +1587,23 @@ export function dismissNotes(
                 if (existing.status === "dismissed") {
                     return { noteId, outcome: "already_dismissed" };
                 }
-                if (existing.ongoingKind === "aftermath") {
-                    const transitioned = transitionAftermathStance(db, {
+                if (existing.type === "ongoing") {
+                    const invalidated = invalidateOngoingNoteInTransaction(db, {
                         projectPath: scope.projectPath,
                         noteId,
-                        to: "faded",
-                        actor: "dismiss",
-                        sourceTurnId: "dismiss_notes",
-                        evidence: "dismissed",
+                        reason: "player_dismissed",
                     });
-                    if (transitioned.ok && transitioned.outcome === "updated") {
+                    if (existing.ongoingKind === "aftermath" && invalidated !== null) {
                         syncRelationalStanceAfterAftermathMutation(db, {
                             projectPath: scope.projectPath,
-                            note: transitioned.note,
+                            note: invalidated,
                             sessionId: scope.sessionId,
                             saveId: existing.saveId,
                         });
                     }
                     return {
                         noteId,
-                        outcome:
-                            transitioned.ok && transitioned.outcome === "updated"
-                                ? "dismissed"
-                                : "already_dismissed",
+                        outcome: invalidated !== null ? "dismissed" : "already_dismissed",
                     };
                 }
 

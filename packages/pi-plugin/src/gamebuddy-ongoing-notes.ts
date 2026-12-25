@@ -3,6 +3,7 @@ import {
 	addNote,
 	dismissNote,
 	getOngoingNotes,
+	type NoteInvalidationReason,
 	type OngoingNoteKind,
 	pruneOngoingNotes,
 } from "@magic-context/core/features/magic-context/storage-notes";
@@ -17,6 +18,10 @@ export type GameBuddyOngoingNoteView = Readonly<{
 	writtenAtTotalDays: number | null;
 	voicedSessionId: string | null;
 	playerLocked: boolean;
+	invalidAtDay?: number | null;
+	invalidationReason?: NoteInvalidationReason | null;
+	invalidationEvidence?: string | null;
+	supersededByNoteId?: number | null;
 }>;
 
 export async function recordGameBuddyOngoingNote(
@@ -52,6 +57,10 @@ export async function recordGameBuddyOngoingNote(
 		writtenAtTotalDays: note.writtenAtTotalDays,
 		voicedSessionId: note.voicedSessionId,
 		playerLocked: note.playerLocked,
+		invalidAtDay: note.invalidAtDay,
+		invalidationReason: note.invalidationReason,
+		invalidationEvidence: note.invalidationEvidence,
+		supersededByNoteId: note.supersededByNoteId,
 	});
 }
 
@@ -86,6 +95,10 @@ export async function listGameBuddyOngoingNotes(
 				writtenAtTotalDays: note.writtenAtTotalDays,
 				voicedSessionId: note.voicedSessionId,
 				playerLocked: note.playerLocked,
+				invalidAtDay: note.invalidAtDay,
+				invalidationReason: note.invalidationReason,
+				invalidationEvidence: note.invalidationEvidence,
+				supersededByNoteId: note.supersededByNoteId,
 			}),
 		),
 	);
@@ -120,6 +133,10 @@ export async function listGameBuddyOngoingNotesForManagement(input: Readonly<{
 				writtenAtTotalDays: note.writtenAtTotalDays,
 				voicedSessionId: note.voicedSessionId,
 				playerLocked: note.playerLocked,
+				invalidAtDay: note.invalidAtDay,
+				invalidationReason: note.invalidationReason,
+				invalidationEvidence: note.invalidationEvidence,
+				supersededByNoteId: note.supersededByNoteId,
 			}),
 		),
 	);

@@ -4381,4 +4381,57 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("hides player-dismissed and invalid_at_day ongoing notes on the Chat fallback without a game clock", async () => {
+		const { addNote, dismissNote } = await import(
+			"@magic-context/core/features/magic-context/storage-notes"
+		);
+		const db = createTestDb();
+		const projectPath = `git:chat-fallback-${String(Date.now())}-ongoing`;
+		const sid = sessionId("chat-fallback");
+		const previousSaveId = process.env.GAMEBUDDY_SAVE_ID;
+		const previousTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+		delete process.env.GAMEBUDDY_SAVE_ID;
+		delete process.env.GAMEBUDDY_TOTAL_DAYS;
+		const dismissed = addNote(db, "ongoing", {
+			projectPath,
+			content: "玩家划掉的雨天热姜茶念想。",
+			ongoingKind: "personal_thought",
+			saveId: null,
+			surfaceCondition: "雨天",
+			replaceActive: false,
+		} as never);
+		dismissNote(db, dismissed.id, { projectPath, sessionId: "player" });
+		const invalidated = addNote(db, "ongoing", {
+			projectPath,
+			content: "已过失效日的雨天矿洞念想。",
+			ongoingKind: "personal_thought",
+			saveId: null,
+			surfaceCondition: "雨天",
+			replaceActive: false,
+		} as never);
+		db.prepare("UPDATE notes SET invalid_at_day = 5 WHERE id = ?").run(invalidated.id);
+		try {
+			const turn = userMessage(
+				"<world-state>\n世界 08:00；天气：雨天\n</world-state>",
+				1,
+			);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [turn],
+				entryIds: ["u-chat-fallback-1"],
+				decisions: [],
+				options: optionsFor(projectPath),
+			});
+			expect(textOf(turn)).not.toContain(dismissed.content);
+			expect(textOf(turn)).not.toContain(invalidated.content);
+		} finally {
+			if (previousSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+			else process.env.GAMEBUDDY_SAVE_ID = previousSaveId;
+			if (previousTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+			else process.env.GAMEBUDDY_TOTAL_DAYS = previousTotalDays;
+			closeQuietly(db);
+		}
+	});
 });

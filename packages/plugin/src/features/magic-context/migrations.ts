@@ -3431,6 +3431,19 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             ensureColumn(db, "notes", "embedding_model_id", "TEXT");
         },
     },
+    {
+        version: 10_011,
+        description: "game-domain temporal invalidation anchors on notes",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "invalid_at_day", "INTEGER");
+            ensureColumn(db, "notes", "invalidation_reason", "TEXT");
+            ensureColumn(db, "notes", "invalidation_evidence", "TEXT");
+            ensureColumn(db, "notes", "superseded_by_note_id", "INTEGER");
+            db.exec(
+                "CREATE INDEX IF NOT EXISTS idx_notes_game_temporal ON notes(project_path, save_id, invalid_at_day, written_at_total_days);",
+            );
+        },
+    },
 ];
 
 /** Everything that applies to this build: upstream's lane, then the fork's. */

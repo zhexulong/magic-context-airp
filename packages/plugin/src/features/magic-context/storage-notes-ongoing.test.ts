@@ -26,8 +26,11 @@ import {
     getNotes,
     getOngoingNotes,
     getSessionNotes,
+    invalidateOngoingNote,
+    isOngoingNoteValidOnDay,
     pruneOngoingNotes,
     reconcileRelationalStanceFromTurn,
+    supersedeOngoingNote,
     transitionAftermathStance,
     voiceNote,
 } from "./storage-notes";
@@ -227,16 +230,25 @@ describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pru
         pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 6 });
         expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 6 })).toEqual([]);
 
-        // Writing a day-8 note and loading back at day 3 must hide the future-timeline note.
-        addNote(db, "ongoing", {
+        // Writing a day-8 note and loading back at day 3 must hide the future-timeline note,
+        // while notes invalidated on days 5 and 6 are visible again before their invalidation days.
+        const future = addNote(db, "ongoing", {
             projectPath: CONTINUITY,
             content: "未来第8天的新念想",
             ongoingKind: "personal_thought",
             saveId: "save_a",
             writtenAtTotalDays: 8,
         });
-        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toEqual([]);
-        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).length).toBe(1);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([afterD2.id, thoughtD2.id]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([future.id]);
     });
 
     it("keeps a cross-surface voiced day-1 aftermath through day 3 and fades it at ageDays > 2", () => {
@@ -536,7 +548,7 @@ describe("merged migrations 10_007 through 10_010", () => {
 });
 
 describe("player lock exempts ongoing notes from the bounded drain", () => {
-    it("never fades or dismisses a player-locked aftermath note older than AFTERMATH_MAX_AGE_DAYS", () => {
+    it("keeps a player-locked aftermath row active but fades its transient stance past AFTERMATH_MAX_AGE_DAYS", () => {
         const db = openDb();
         const aftermath = addNote(db, "ongoing", {
             projectPath: CONTINUITY,
@@ -554,8 +566,11 @@ describe("player lock exempts ongoing notes from the bounded drain", () => {
             status: "active",
         }).find((note) => note.id === aftermath.id);
         expect(kept?.status).toBe("active");
-        expect(kept?.stanceState).toBe("unresolved");
+        expect(kept?.stanceState).toBe("faded");
+        expect(kept?.invalidAtDay).toBeNull();
+        expect(kept?.invalidationReason).toBeNull();
         expect(kept?.playerLocked).toBe(true);
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })).toBeNull();
 
         db.prepare("UPDATE notes SET player_locked = 0 WHERE id = ?").run(aftermath.id);
         expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toBe(1);
@@ -590,6 +605,390 @@ describe("player lock exempts ongoing notes from the bounded drain", () => {
         expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toBe(1);
         expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 100 })).toEqual(
             [],
+        );
+    });
+});
+describe("game-domain temporal invalidation anchors (migration 10_011)", () => {
+    it("upgrades a 10_010 notes table with exactly the four columns, temporal index, and replay safety", () => {
+        const { db } = fileDb("migrate-v10011");
+        db.exec("DROP INDEX IF EXISTS idx_notes_game_temporal");
+        for (const column of [
+            "superseded_by_note_id",
+            "invalidation_evidence",
+            "invalidation_reason",
+            "invalid_at_day",
+        ]) {
+            db.exec(`ALTER TABLE notes DROP COLUMN ${column}`);
+        }
+        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_011);
+        const before = (
+            db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
+        ).map((row) => row.name);
+        for (const column of [
+            "invalid_at_day",
+            "invalidation_reason",
+            "invalidation_evidence",
+            "superseded_by_note_id",
+        ]) {
+            expect(before).not.toContain(column);
+        }
+        expect(before).not.toContain("valid_from_day");
+
+        runMigrations(db);
+
+        const after = (
+            db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
+        ).map((row) => row.name);
+        const added = after.filter((column) => !before.includes(column));
+        expect(added.sort()).toEqual(
+            [
+                "invalid_at_day",
+                "invalidation_evidence",
+                "invalidation_reason",
+                "superseded_by_note_id",
+            ].sort(),
+        );
+        expect(after).not.toContain("valid_from_day");
+        const index = db
+            .prepare(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_notes_game_temporal'",
+            )
+            .get() as { sql?: string } | null;
+        expect(index?.sql).toContain(
+            "notes(project_path, save_id, invalid_at_day, written_at_total_days)",
+        );
+        expect(
+            (db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?").get(10_011) as
+                | { 1?: number }
+                | null) !== null,
+        ).toBe(true);
+
+        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_011);
+        expect(() => runMigrations(db)).not.toThrow();
+    });
+
+    it("resurrects a non-player-dismissed note when the game clock rolls back before its invalidation day", () => {
+        const db = openDb();
+        const thought = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "第5天写下的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 5,
+        });
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "第5天留下的余波",
+            ongoingKind: "aftermath",
+            saveId: "save_b",
+            writtenAtTotalDays: 5,
+        });
+
+        const invalidatedThought = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: thought.id,
+            atTotalDays: 12,
+            reason: "ttl_expired",
+        });
+        expect(invalidatedThought?.status).toBe("dismissed");
+        expect(invalidatedThought?.invalidAtDay).toBe(12);
+        expect(invalidatedThought?.invalidationReason).toBe("ttl_expired");
+        expect(invalidatedThought?.supersededByNoteId).toBeNull();
+
+        const invalidatedAftermath = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: aftermath.id,
+            atTotalDays: 12,
+            reason: "faded",
+        });
+        expect(invalidatedAftermath?.status).toBe("dismissed");
+        expect(invalidatedAftermath?.invalidAtDay).toBe(12);
+        expect(invalidatedAftermath?.invalidationReason).toBe("faded");
+        expect(invalidatedAftermath?.stanceState).toBe("faded");
+
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 12 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([thought.id]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 }),
+        ).toEqual([]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_b", currentTotalDays: 8 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([aftermath.id]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_b", currentTotalDays: 12 }),
+        ).toEqual([]);
+        const retained = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "dismissed",
+        });
+        expect(retained.map((note) => note.id).sort()).toEqual([thought.id, aftermath.id].sort());
+    });
+
+    it("never resurrects a note explicitly dismissed by the player, even on an earlier day", () => {
+        const db = openDb();
+        const thought = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "玩家自己划掉的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 5,
+        });
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "玩家自己划掉的余波",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 5,
+        });
+
+        expect(
+            dismissNote(db, thought.id, { projectPath: CONTINUITY, sessionId: SESSION_A }),
+        ).toBe(true);
+        expect(
+            dismissNote(db, aftermath.id, { projectPath: CONTINUITY, sessionId: SESSION_A }),
+        ).toBe(true);
+
+        const rows = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "dismissed",
+        });
+        for (const row of rows) {
+            expect(row.invalidationReason).toBe("player_dismissed");
+            expect(row.invalidAtDay).toBeNull();
+        }
+        expect(rows.find((row) => row.id === aftermath.id)?.invalidationEvidence).toBeNull();
+        expect(rows.find((row) => row.id === aftermath.id)?.stanceEvidence).toBe("dismissed");
+
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }),
+        ).toEqual([]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 12 }),
+        ).toEqual([]);
+        expect(
+            isOngoingNoteValidOnDay(
+                {
+                    ...thought,
+                    status: "active",
+                    invalidAtDay: null,
+                    invalidationReason: "player_dismissed",
+                },
+                { saveId: "save_a", currentTotalDays: 8 },
+            ),
+        ).toBe(false);
+    });
+
+    it("supersedes an old note in one transaction and retains the old row with its link", () => {
+        const db = openDb();
+        const old = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "旧版承诺：明天去修木箱",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 5,
+        });
+        const created = supersedeOngoingNote(db, {
+            projectPath: CONTINUITY,
+            oldNoteId: old.id,
+            newNote: {
+                content: "新版承诺：后天去修木箱",
+                ongoingKind: "personal_thought",
+                saveId: "save_a",
+            },
+            atTotalDays: 12,
+            evidence: "被更准确的新承诺替换",
+        });
+        expect(created.writtenAtTotalDays).toBe(12);
+        expect(created.invalidAtDay).toBeNull();
+        expect(created.invalidationReason).toBeNull();
+
+        const oldRow = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "dismissed",
+        }).find((note) => note.id === old.id);
+        expect(oldRow?.status).toBe("dismissed");
+        expect(oldRow?.invalidAtDay).toBe(12);
+        expect(oldRow?.invalidationReason).toBe("superseded");
+        expect(oldRow?.invalidationEvidence).toBe("被更准确的新承诺替换");
+        expect(oldRow?.supersededByNoteId).toBe(created.id);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 12 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([created.id]);
+        expect(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).map(
+                (note) => note.id,
+            ),
+        ).toEqual([old.id]);
+    });
+
+    it("keeps one evidence authority: aftermath writes stance_evidence only, thought writes invalidation_evidence", () => {
+        const db = openDb();
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚话赶话冲了你",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        const faded = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: aftermath.id,
+            atTotalDays: 5,
+            reason: "faded",
+            evidence: "冷却了两天",
+        });
+        expect(faded?.stanceEvidence).toBe("冷却了两天");
+        expect(faded?.invalidationEvidence).toBeNull();
+
+        const reconciled = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚的误会",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        const settled = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: reconciled.id,
+            atTotalDays: 6,
+            reason: "reconciled",
+            evidence: "她把话说开了",
+            actor: "companion",
+            sourceTurnId: "turn-9",
+        });
+        expect(settled?.stanceState).toBe("reconciled");
+        expect(settled?.stanceEvidence).toBe("她把话说开了");
+        expect(settled?.stanceActor).toBe("companion");
+        expect(settled?.stanceSourceTurnId).toBe("turn-9");
+        expect(settled?.invalidationEvidence).toBeNull();
+        expect(settled?.invalidationReason).toBe("reconciled");
+
+        const thought = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "想抽空去看看河边",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        const fulfilled = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: thought.id,
+            atTotalDays: 6,
+            reason: "fulfilled",
+            evidence: "已经去过了",
+        });
+        expect(fulfilled?.invalidationReason).toBe("fulfilled");
+        expect(fulfilled?.invalidationEvidence).toBe("已经去过了");
+        expect(fulfilled?.stanceEvidence).toBeNull();
+    });
+
+    it("hides dismissed or invalid_at_day rows on the Chat fallback without a game clock", () => {
+        const db = openDb();
+        const active = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "仍然有效的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+            replaceActive: false,
+        });
+        const createdInvalidated = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "已被失效的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+            replaceActive: false,
+        });
+        const invalidated = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: createdInvalidated.id,
+            atTotalDays: 5,
+            reason: "fulfilled",
+        });
+        expect(invalidated?.status).toBe("dismissed");
+        const addedWithInvalidDay = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "带失效日的活跃行",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+            replaceActive: false,
+        });
+        db.prepare("UPDATE notes SET invalid_at_day = 5 WHERE id = ?").run(
+            addedWithInvalidDay.id,
+        );
+        const activeWithInvalidDay = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "active",
+        }).find((note) => note.id === addedWithInvalidDay.id)!;
+
+        expect(
+            getOngoingNotes(db, CONTINUITY, {
+                saveId: "save_a",
+                currentTotalDays: null,
+            }).map((note) => note.id),
+        ).toEqual([active.id]);
+        expect(isOngoingNoteValidOnDay(invalidated!, { currentTotalDays: null })).toBe(false);
+        expect(isOngoingNoteValidOnDay(activeWithInvalidDay, {})).toBe(false);
+        expect(isOngoingNoteValidOnDay(active, {})).toBe(true);
+    });
+
+    it("never resurrects legacy dismissed rows or rows invalidated without a game day", () => {
+        const db = openDb();
+        const legacy = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "旧版已归档的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+            replaceActive: false,
+        });
+        db.prepare("UPDATE notes SET status = 'dismissed', invalid_at_day = NULL WHERE id = ?").run(
+            legacy.id,
+        );
+        const closedWithoutDay = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "无游戏日时钟时已完成的念想",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+            replaceActive: false,
+        });
+        const closed = invalidateOngoingNote(db, {
+            projectPath: CONTINUITY,
+            noteId: closedWithoutDay.id,
+            atTotalDays: null,
+            reason: "fulfilled",
+            evidence: "chat_completed",
+        });
+        expect(closed?.status).toBe("dismissed");
+        expect(closed?.invalidAtDay).toBeNull();
+
+        expect(
+            getOngoingNotes(db, CONTINUITY, {
+                saveId: "save_a",
+                currentTotalDays: 5,
+            }).map((note) => note.id),
+        ).toEqual([]);
+        expect(isOngoingNoteValidOnDay(closed!, { saveId: "save_a", currentTotalDays: 5 })).toBe(
+            false,
         );
     });
 });

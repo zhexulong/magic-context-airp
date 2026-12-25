@@ -56,6 +56,7 @@ import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, rec
 import {
 	getActiveAftermathNote,
 	getOngoingNotes,
+	isOngoingNoteValidOnDay,
 	reconcileRelationalStanceFromTurn,
 	voiceNote,
 	type Note,
@@ -377,6 +378,13 @@ function activeSaveIdForNotes(): string | null {
 	return process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
 }
 
+function activeTotalDaysForNotes(): number | null {
+	const raw = process.env.GAMEBUDDY_TOTAL_DAYS?.trim();
+	if (!raw) return null;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+}
+
 function continuityIdFromProjectPath(projectPath: string): string | null {
 	const marker = ":continuity:";
 	const index = projectPath.lastIndexOf(marker);
@@ -396,11 +404,11 @@ function syncActiveRelationalStance(
 	projectPath: string,
 ): { note: Note | null; stance: RelationalStance } {
 	const saveId = activeSaveIdForNotes();
-	const note = getActiveAftermathNote(
-		db,
-		projectPath,
-		saveId === null ? {} : { saveId },
-	);
+	const currentTotalDays = activeTotalDaysForNotes();
+	const note = getActiveAftermathNote(db, projectPath, {
+		...(saveId === null ? {} : { saveId }),
+		...(currentTotalDays === null ? {} : { currentTotalDays }),
+	});
 	const stance = stanceFromAftermathNote(note);
 	const continuityId = continuityIdFromProjectPath(projectPath);
 	setActiveRelationalStance(sessionId, stance, continuityId === null ? undefined : [continuityId]);
@@ -604,9 +612,14 @@ function collectUnvoicedOngoingNotesForSave(args: {
 	surfaceState?: SessionOngoingSurfaceState;
 }): Note[] {
 	const activeSaveId = activeSaveIdForNotes();
-	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
+	const currentTotalDays = activeTotalDaysForNotes();
+	const active = getOngoingNotes(args.db, args.projectPath, {
+		...(currentTotalDays === null ? {} : { currentTotalDays }),
+	}).filter(
 		(note) =>
-			note.ongoingKind !== "aftermath" && note.voicedSessionId !== args.sessionId,
+			isOngoingNoteValidOnDay(note, { currentTotalDays }) &&
+			note.ongoingKind !== "aftermath" &&
+			note.voicedSessionId !== args.sessionId,
 	);
 	const surfaceState =
 		args.surfaceState ?? collectSessionOngoingSurfaceState(args.db, args.sessionId, args.messages);
@@ -1862,8 +1875,13 @@ function composeReunionGreetingRecall(
 		};
 	}
 	const activeSaveId = activeSaveIdForNotes();
-	const unvoiced = getOngoingNotes(args.db, args.projectPath, { saveId: activeSaveId }).filter(
+	const currentTotalDays = activeTotalDaysForNotes();
+	const unvoiced = getOngoingNotes(args.db, args.projectPath, {
+		saveId: activeSaveId,
+		...(currentTotalDays === null ? {} : { currentTotalDays }),
+	}).filter(
 		(note) =>
+			isOngoingNoteValidOnDay(note, { saveId: activeSaveId, currentTotalDays }) &&
 			note.ongoingKind !== "aftermath" &&
 			note.triggerKind !== "conversational_follow_up" &&
 			note.voicedSessionId !== args.sessionId &&
