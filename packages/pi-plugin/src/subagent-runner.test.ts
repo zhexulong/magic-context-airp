@@ -3048,6 +3048,43 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		}
 	});
 
+	it("prepends the running Node directory to PATH for Windows child spawns (avoiding pi.cmd 'node' not found)", () => {
+		const winEnv = __test.withRuntimeNodeOnPath(
+			{ Path: "C:\\Windows\\System32", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+			"D:\\Program Files\\nodejs\\node.exe",
+			"win32",
+		);
+		expect(winEnv.PATH).toBe("D:\\Program Files\\nodejs;C:\\Windows\\System32");
+		expect("Path" in winEnv).toBe(false);
+
+		const merged = __test.withRuntimeNodeOnPath(
+			{
+				PATH: "C:\\Tools",
+				Path: "D:\\Program Files\\nodejs\\",
+			},
+			"D:\\Program Files\\nodejs\\node.exe",
+			"win32",
+		);
+		expect(merged.PATH).toBe("C:\\Tools;D:\\Program Files\\nodejs\\");
+		expect("Path" in merged).toBe(false);
+
+		const alreadyPresent = __test.withRuntimeNodeOnPath(
+			{ PATH: "d:\\program files\\nodejs\\;C:\\Windows\\System32" },
+			"D:\\Program Files\\nodejs\\node.exe",
+			"win32",
+		);
+		expect(alreadyPresent.PATH).toBe(
+			"d:\\program files\\nodejs\\;C:\\Windows\\System32",
+		);
+
+		const posix = __test.withRuntimeNodeOnPath(
+			{ PATH: "/usr/bin" },
+			"/opt/node/bin/node",
+			"linux",
+		);
+		expect(posix.PATH).toBe("/usr/bin");
+	});
+
 	it("with no piBinary override, does not re-run an embedded host", async () => {
 		// The Bun test file stands in for pi-web's Next.js argv[1].
 		const child = createMockChild();

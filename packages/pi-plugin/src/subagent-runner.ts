@@ -17,6 +17,7 @@ import {
 	join,
 	resolve as resolvePath,
 	sep,
+	win32 as win32Path,
 } from "node:path";
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
@@ -387,6 +388,40 @@ function resolveWindowsPiCommand(
 		}
 	}
 	return { path: null, extension: null, checkedPaths };
+}
+
+function withRuntimeNodeOnPath(
+	env: NodeJS.ProcessEnv,
+	execPath: string = process.execPath,
+	platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+	if (platform !== "win32" || !isGenericRuntimeExecutable(execPath)) {
+		return env;
+	}
+	const next: NodeJS.ProcessEnv = { ...env };
+	const pathKeys = Object.keys(next).filter((key) => /^path$/i.test(key));
+	const entries: string[] = [];
+	for (const key of pathKeys) {
+		const raw = next[key];
+		if (typeof raw === "string" && raw.trim().length > 0) {
+			for (const entry of raw.split(";")) {
+				if (entry.trim().length > 0) entries.push(entry);
+			}
+		}
+		if (key !== "PATH") delete next[key];
+	}
+	const nodeDir = win32Path.dirname(execPath);
+	const normalize = (value: string) =>
+		value.trim().replace(/[\\/]+$/, "").toLowerCase();
+	const target = normalize(nodeDir);
+	if (
+		target.length > 0 &&
+		!entries.some((entry) => normalize(entry) === target)
+	) {
+		entries.unshift(nodeDir);
+	}
+	next.PATH = entries.join(";");
+	return next;
 }
 
 function isGenericRuntimeExecutable(execPath: string): boolean {
@@ -1535,7 +1570,7 @@ export class PiSubagentRunner implements SubagentRunner {
 			modelRef: modelRefOverride,
 			rpc: rpcBudget,
 		});
-		const parentEnv = { ...process.env };
+		const parentEnv = withRuntimeNodeOnPath({ ...process.env });
 		// Calibration and output caps belong to this invocation, not to a
 		// spawning historian child.
 		delete parentEnv.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
@@ -3315,6 +3350,7 @@ export const __test = {
 	resolvePiInvocation,
 	resolveSiblingEntryPath,
 	resolveWindowsPiCommand,
+	withRuntimeNodeOnPath,
 	terminateChild,
 	DREAMER_ACTION_AGENTS,
 	KNOWN_PI_SUBAGENT_AGENTS,
