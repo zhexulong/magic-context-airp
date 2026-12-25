@@ -415,10 +415,22 @@ export function createCtxNoteTool(
 					if (!projectIdentity) {
 						return err("Error: Could not resolve project identity for note write.");
 					}
+					const saveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+					const rawTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS?.trim();
+					const parsedTotalDays = rawTotalDays ? Number(rawTotalDays) : Number.NaN;
+					const writtenAtTotalDays =
+						Number.isFinite(parsedTotalDays) && parsedTotalDays > 0
+							? Math.trunc(parsedTotalDays)
+							: null;
 					const note = addNote(deps.db, "ongoing", {
 						projectPath: projectIdentity,
 						content,
 						anchorOrdinal,
+						ongoingKind: "personal_thought",
+						triggerKind: "conversational_follow_up",
+						saveId,
+						writtenAtTotalDays,
+						replaceActive: false,
 					});
 					return ok(
 						`Saved note #${note.id} for this continuity.${formatTraySuffix(

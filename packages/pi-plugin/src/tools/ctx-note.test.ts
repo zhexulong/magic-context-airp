@@ -14,6 +14,10 @@ import { Value } from "typebox/value";
 
 import { createTestDb, fakeContext } from "../test-utils.test";
 import { createCtxNoteTool } from "./ctx-note";
+import {
+	getOngoingNotes,
+	pruneOngoingNotes,
+} from "@magic-context/core/features/magic-context/storage-notes";
 
 describe("createCtxNoteTool prepareArguments", () => {
 	it("throws when content is null", () => {
@@ -185,6 +189,69 @@ describe("createCtxNoteTool prepareArguments", () => {
 			};
 			expect(tool.prepareArguments?.(args)).toBe(args);
 		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("stamps ongoing-interaction ctx_note writes with saveId, writtenAtTotalDays, kind, triggerKind, and non-replacing semantics", async () => {
+		const db = createTestDb();
+		const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
+		const prevTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+		process.env.GAMEBUDDY_SAVE_ID = "447088730";
+		process.env.GAMEBUDDY_TOTAL_DAYS = "11";
+		try {
+			const tool = createCtxNoteTool({
+				db,
+				memoryDomain: "ongoing-interaction",
+			});
+			const ctx = fakeContext("ses-ongoing-note", process.cwd()) as never;
+			const first = await tool.execute(
+				"write-1",
+				{ action: "write", content: "下个月阿澈婚礼记得挑本旧小说", note_ids: [] },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			const second = await tool.execute(
+				"write-2",
+				{ action: "write", content: "邻居借走的蓝皮食谱秋收后去取", note_ids: [] },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(first.isError).not.toBe(true);
+			expect(second.isError).not.toBe(true);
+			const rows = db
+				.prepare(
+					"SELECT id, project_path, ongoing_kind, trigger_kind, save_id, written_at_total_days, status FROM notes ORDER BY id ASC",
+				)
+				.all() as Array<{
+				id: number;
+				project_path: string;
+				ongoing_kind: string | null;
+				trigger_kind: string | null;
+				save_id: string | null;
+				written_at_total_days: number | null;
+				status: string;
+			}>;
+			expect(rows).toHaveLength(2);
+			for (const row of rows) {
+				expect(row.ongoing_kind).toBe("personal_thought");
+				expect(row.trigger_kind).toBe("conversational_follow_up");
+				expect(row.save_id).toBe("447088730");
+				expect(row.written_at_total_days).toBe(11);
+				expect(row.status).toBe("active");
+			}
+			const projectPath = rows[0].project_path;
+			pruneOngoingNotes(db, projectPath, { saveId: "447088730", currentTotalDays: 15 });
+			expect(getOngoingNotes(db, projectPath, { saveId: "447088730", currentTotalDays: 15 })).toHaveLength(2);
+			pruneOngoingNotes(db, projectPath, { saveId: "447088730", currentTotalDays: 19 });
+			expect(getOngoingNotes(db, projectPath, { saveId: "447088730", currentTotalDays: 19 })).toHaveLength(0);
+		} finally {
+			if (prevSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+			else process.env.GAMEBUDDY_SAVE_ID = prevSaveId;
+			if (prevTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+			else process.env.GAMEBUDDY_TOTAL_DAYS = prevTotalDays;
 			closeQuietly(db);
 		}
 	});
