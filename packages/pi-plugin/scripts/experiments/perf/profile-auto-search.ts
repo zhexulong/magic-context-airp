@@ -165,12 +165,12 @@ for (const [index, prompt] of prompts.entries()) {
 	const ctxResult = await unifiedSearch(db, sessionId, projectPath, prompt, {
 		limit: 10,
 		memoryEnabled: snapshot?.features.memoryEnabled ?? true,
-		embeddingEnabled: snapshot ? snapshot.historyEnabled : true,
+		embeddingEnabled: snapshot ? snapshot.semanticQueryReady : true,
 		gitCommitsEnabled: snapshot?.gitCommitEnabled ?? false,
 		embedQuery: async (text, signal) =>
 			(await embedTextForProject(projectPath, text, signal, "query"))?.vector ??
 			null,
-		isEmbeddingRuntimeEnabled: () => snapshot?.historyEnabled ?? true,
+		isEmbeddingRuntimeEnabled: () => snapshot?.semanticQueryReady ?? true,
 		explicitSearch: true,
 		maxMessageOrdinal: Math.max(0, getLastCompartmentEndMessage(db, sessionId)),
 		diagnostics,

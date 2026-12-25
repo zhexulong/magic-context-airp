@@ -5,6 +5,7 @@ import {
     CTX_MEMORY_TOOL_NAME,
 } from "../../../tools/ctx-memory/constants";
 import { factCategoriesForDomain, type MemoryDomain } from "../memory/domain";
+import { AFTERMATH_MAX_AGE_DAYS } from "../storage-notes";
 import type { CurateMemoryCategory } from "./curate-category-rotation";
 
 export { REFLECT_SYSTEM_PROMPT };
@@ -357,6 +358,7 @@ export function buildReflectPrompt(args: {
     memories: readonly ReflectPromptMemory[];
     openNotes?: readonly string[];
     frictionSummary?: readonly string[];
+    worldExperienceSummary?: string;
 }): string {
     const categories = factCategoriesForDomain(args.memoryDomain);
     const kept = args.memories.filter((memory) => memory.kind !== "session_dialogue");
@@ -379,9 +381,21 @@ export function buildReflectPrompt(args: {
         args.memoryDomain === "ongoing-interaction" && frictionSummary.length > 0
             ? `\n\n### Objective physical friction observed since last reflection\n${frictionSummary.map((line) => `- ${line}`).join("\n")}`
             : "";
+    const worldExperienceSummary =
+        args.memoryDomain === "ongoing-interaction" && typeof args.worldExperienceSummary === "string"
+            ? args.worldExperienceSummary.trim()
+            : "";
+    const worldExperienceSection =
+        worldExperienceSummary.length > 0
+            ? `\n\n### Yesterday's observed game experience (READ-ONLY factual record, not player dialogue and not memory)\n<lived-game-experience>\n${worldExperienceSummary}\n</lived-game-experience>`
+            : "";
     const semanticGuidance =
         args.memoryDomain === "ongoing-interaction"
             ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes=\"short distinctive substring of the old line\" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one."
+            : "";
+    const worldExperienceGuidance =
+        worldExperienceSummary.length > 0
+            ? "\nFor the READ-ONLY observed game experience above: treat it strictly as objective factual telemetry, never as player speech and never as a todo checklist. You may write at most ONE grounded `personal_thought` arising only from a real lived obstacle, unfinished curiosity, or unvisited place named in that summary — give concrete observable cues with trigger=\"scene_bound\" (2-3 day TTL) or use trigger=\"follow_up\" (5-7 game-day TTL) for a non-physical follow-up. Never turn it into a TODO checklist and never invent facts, places, actions, or results absent from the summary or memories; omit the thought when nothing in the summary genuinely grounds one."
             : "";
     const frictionGuidance =
         args.memoryDomain === "ongoing-interaction" && frictionSummary.length > 0
@@ -389,14 +403,14 @@ export function buildReflectPrompt(args: {
             : "";
     const noteOutputGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? `\nStanding vs transient split (不要两边双写): standing rules/habits go in SEMANTIC_MEMORY only (e.g. 下雨天喜欢喝热姜茶), while temporary/next-time scene wishes go in <notes> only (e.g. 下次下雨想端一壶新热果茶试试) — never duplicate the same statement in both; however, when an interpersonal conflict, coldness, or offense happened, still keep a brief factual record in INTERACTION_EPISODE / SEMANTIC_MEMORY (what caused the clash and what was said) so the factual event is not lost once the aftermath note closes or expires.${frictionGuidance}\nIf this conversation leaves unresolved interpersonal friction, coldness, offense, hurt feelings, or unresolved tension carryover between you two, you may open at most ONE (kind="aftermath", 1-day TTL, never a task); kind="aftermath" is ONLY for that unresolved friction/tension carryover. Never use kind="aftermath" for a peaceful goodnight, a calm or cozy feeling, or a farm-chore/completed-activity summary (for example "今晚说好早点歇着，躺下时心里还挺安稳" or "门口那条地清出来了") — peaceful or completed-activity echoes belong in SEMANTIC_MEMORY / INTERACTION_EPISODE or are omitted. You may also open at most ONE brief personal thought (kind="personal_thought", 2-3 day TTL, only your own small personal wish or thought — never a player to-do), or update/resolve one listed above, so you may include:\n<notes>\n  <note action="open" kind="aftermath">optional unresolved-friction aftermath carryover only (max 1; never a peaceful goodnight or farm-chore summary)</note>\n  <note action="open" kind="personal_thought" cues="2-5 short free-text comma cues when bound to any scene, weather, place, activity, or state (e.g. 下雨,雨天,姜茶 or 沙滩,海边,贝壳 or 体力,累,歇脚); omit only for any relaxed moment">optional personal thought in your own voice (max 1)</note>\n  <note action="update" match="id or short substring from hook above" cues="updated cues or none">optional updated wording</note>\n  <note action="close" match="id or short substring from resolved hook above"/>\n</notes>`
+            ? `\nStanding vs transient split (不要两边双写): standing rules/habits go in SEMANTIC_MEMORY only (e.g. 下雨天喜欢喝热姜茶), while temporary/next-time scene wishes go in <notes> only (e.g. 下次下雨想端一壶新热果茶试试) — never duplicate the same statement in both; however, when an interpersonal conflict, coldness, or offense happened, still keep a brief factual record in INTERACTION_EPISODE / SEMANTIC_MEMORY (what caused the clash and what was said) so the factual event is not lost once the aftermath note closes or expires.${frictionGuidance}${worldExperienceGuidance}\nIf this conversation leaves unresolved interpersonal friction, coldness, offense, hurt feelings, or unresolved tension carryover between you two, you may open at most ONE (kind="aftermath", ${AFTERMATH_MAX_AGE_DAYS}-day TTL, never a task); kind="aftermath" is ONLY for that unresolved friction/tension carryover. Never use kind="aftermath" for a peaceful goodnight, a calm or cozy feeling, or a farm-chore/completed-activity summary (for example "今晚说好早点歇着，躺下时心里还挺安稳" or "门口那条地清出来了") — peaceful or completed-activity echoes belong in SEMANTIC_MEMORY / INTERACTION_EPISODE or are omitted. You may also open at most ONE brief personal thought (kind="personal_thought", only your own small personal wish or thought — never a player to-do) and choose its trigger:\n  - trigger="scene_bound" (2-3 day TTL): bound to any scene, weather, place, activity, or state; give cues="2-5 short free-text comma cues (e.g. 下雨,雨天,姜茶 or 沙滩,海边,贝壳 or 体力,累,歇脚)".\n  - trigger="follow_up" (5-7 game-day TTL): a non-physical casual topic or promise worth checking in on days later (never a chore or task); preserve a brief verbatim detail in content and give 1-3 short topic cues so the write-time cue/topic embedding can recall it on calm idle/greeting/map-enter turns without physical cues.\nOr update/resolve one listed above (including trigger/cues), so you may include:\n<notes>\n  <note action="open" kind="aftermath">optional unresolved-friction aftermath carryover only (max 1; never a peaceful goodnight or farm-chore summary)</note>\n  <note action="open" kind="personal_thought" trigger="scene_bound" cues="2-5 short free-text comma cues when bound to any scene, weather, place, activity, or state (e.g. 下雨,雨天,姜茶 or 沙滩,海边,贝壳 or 体力,累,歇脚)">optional scene-bound personal thought in your own voice (max 1)</note>\n  <note action="open" kind="personal_thought" trigger="follow_up" cues="2-3 short topic cues">optional non-physical follow-up personal thought preserving a brief verbatim detail (max 1)</note>\n  <note action="update" match="id or short substring from hook above" trigger="scene_bound|follow_up|none" cues="updated cues or none">optional updated wording</note>\n  <note action="close" match="id or short substring from resolved hook above"/>\n</notes>`
             : "";
     return `## Task: Reflection
 
 **Project:** ${args.projectIdentity}
 
 ### What you already keep
-${memoryList}${dialogueSection}${notesSection}${frictionSection}
+${memoryList}${dialogueSection}${notesSection}${frictionSection}${worldExperienceSection}
 
 ### Categories you may use
 ${categories.join(", ")}

@@ -353,7 +353,7 @@ export async function runAutoSearchHint(args: {
                     // Use the snapshot's history setting for query embedding, independently
                     // of memory.enabled. Memory and git-commit retrieval have separate gates.
                     const embeddingEnabled = embeddingSnapshot
-                        ? embeddingSnapshot.historyEnabled
+                        ? embeddingSnapshot.semanticQueryReady
                         : options.embeddingEnabled;
                     const gitCommitsEnabled =
                         embeddingSnapshot?.gitCommitEnabled ?? options.gitCommitsEnabled ?? false;

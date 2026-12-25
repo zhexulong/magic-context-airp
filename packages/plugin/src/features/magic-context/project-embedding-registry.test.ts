@@ -2658,6 +2658,9 @@ describe("project embedding registry", () => {
         });
         expect(snapshot.enabled).toBe(false);
         expect(snapshot.historyEnabled).toBe(true);
+        expect(snapshot.providerConfigured).toBe(true);
+        expect(snapshot.semanticQueryReady).toBe(true);
+        expect(snapshot.historyIndexed).toBe(true);
 
         const result = await sweepAllRegisteredProjects(db, 5);
         expect(result.chunksEmbedded).toBe(1);
@@ -2702,6 +2705,9 @@ describe("project embedding registry", () => {
         });
         expect(snapshot.enabled).toBe(false);
         expect(snapshot.historyEnabled).toBe(false);
+        expect(snapshot.providerConfigured).toBe(false);
+        expect(snapshot.semanticQueryReady).toBe(false);
+        expect(snapshot.historyIndexed).toBe(false);
 
         const result = await sweepAllRegisteredProjects(db, 5);
         expect(result).toMatchObject({ chunksEmbedded: 0, memoriesEmbedded: 0 });

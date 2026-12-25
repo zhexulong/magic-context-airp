@@ -24,6 +24,8 @@ import type { NoteMutationScope } from "../../features/magic-context/storage-not
 import {
     getNoteByIdInScope,
     SESSION_NOTE_CONDITION_ERROR,
+    syncRelationalStanceAfterAftermathMutation,
+    transitionAftermathStance,
 } from "../../features/magic-context/storage-notes";
 import {
     projectNeedsSingleStoreMigration,
@@ -185,6 +187,37 @@ const ctxNoteArgsShape = {
 // provider, but older callers may still send extra arguments. Parse with
 // passthrough so execute() can receive those fields without advertising them.
 const ctxNoteArgsSchema = tool.schema.object(ctxNoteArgsShape).passthrough();
+
+function noteDismissReconciliation(args: CtxNoteArgs, sessionId: string): {
+    actor: string | null;
+    sourceTurnId: string | null;
+    evidence: string | null;
+} {
+    const raw = args as Record<string, unknown>;
+    const readString = (...keys: string[]): string | null => {
+        for (const key of keys) {
+            const value = raw[key];
+            if (typeof value === "string" && value.trim().length > 0) return value.trim();
+        }
+        return null;
+    };
+    const evidence =
+        readString("evidence", "reconciliation_evidence", "reconciliationEvidence", "reason") ??
+        (typeof args.content === "string" && args.content.trim().length > 0
+            ? args.content.trim()
+            : null);
+    return {
+        actor: readString("actor", "reconciled_by", "actor_id") ?? "companion",
+        sourceTurnId:
+            readString("source_turn_id", "sourceTurnId", "turn_id", "turnId") ??
+            `ctx_note:${sessionId}`,
+        evidence,
+    };
+}
+
+function isActiveAftermathNote(note: Note | null): note is Note {
+    return note !== null && note.ongoingKind === "aftermath" && note.status === "active";
+}
 
 function formatDismissResults(results: Array<{ noteId: number; outcome: string }>): string {
     const dismissedCount = results.filter((result) => result.outcome === "dismissed").length;
@@ -354,7 +387,36 @@ function createCtxNoteTool(deps: CtxNoteToolDeps): ToolDefinition {
                     return `Error: Could not resolve project identity for note dismiss: ${describeUnresolvedProjectIdentity(toolContext.directory)}`;
                 }
                 const ids = noteIds as number[];
+                const reconciliation = noteDismissReconciliation(args, sessionId);
                 if (ids.length === 1) {
+                    const existing = getNoteByIdInScope(deps.db, ids[0], {
+                        projectPath: projectIdentity,
+                        sessionId,
+                    });
+                    if (isActiveAftermathNote(existing)) {
+                        if (reconciliation.evidence === null) {
+                            return `Error: Dismissing aftermath note #${ids[0]} requires non-empty reconciliation evidence (pass it in 'content'); a bare dismiss is refused.`;
+                        }
+                        const result = transitionAftermathStance(deps.db, {
+                            projectPath: projectIdentity,
+                            noteId: ids[0],
+                            to: "reconciled",
+                            actor: reconciliation.actor,
+                            sourceTurnId: reconciliation.sourceTurnId,
+                            evidence: reconciliation.evidence,
+                        });
+                        if (!result.ok) {
+                            return `Error: Aftermath note #${ids[0]} was not reconciled (${result.reason ?? result.outcome}).`;
+                        }
+                        syncRelationalStanceAfterAftermathMutation(deps.db, {
+                            projectPath: projectIdentity,
+                            note: result.note,
+                            sessionId,
+                        });
+                        return result.outcome === "noop"
+                            ? `Note #${ids[0]} dismissed (already reconciled).`
+                            : `Note #${ids[0]} dismissed (reconciled).`;
+                    }
                     const dismissed = dismissNote(deps.db, ids[0], {
                         projectPath: projectIdentity,
                         sessionId,
@@ -363,12 +425,50 @@ function createCtxNoteTool(deps: CtxNoteToolDeps): ToolDefinition {
                         ? `Note #${ids[0]} dismissed.`
                         : `Error: Note #${ids[0]} not found in your session/project or already dismissed.`;
                 }
-                return formatDismissResults(
-                    dismissNotes(deps.db, ids, {
+                const aftermathIds: number[] = [];
+                for (const id of ids) {
+                    const existing = getNoteByIdInScope(deps.db, id, {
                         projectPath: projectIdentity,
                         sessionId,
-                    }),
-                );
+                    });
+                    if (isActiveAftermathNote(existing)) aftermathIds.push(id);
+                }
+                if (aftermathIds.length > 0 && reconciliation.evidence === null) {
+                    return `Error: Dismissing aftermath note(s) ${aftermathIds.map((id) => `#${id}`).join(", ")} requires non-empty reconciliation evidence (pass it in 'content'); a bare dismiss is refused.`;
+                }
+                const results: Array<{ noteId: number; outcome: string }> = [];
+                const nonAftermathIds = ids.filter((id) => !aftermathIds.includes(id));
+                const plainResults = dismissNotes(deps.db, nonAftermathIds, {
+                    projectPath: projectIdentity,
+                    sessionId,
+                });
+                const plainById = new Map(plainResults.map((result) => [result.noteId, result]));
+                for (const id of ids) {
+                    if (aftermathIds.includes(id)) {
+                        const result = transitionAftermathStance(deps.db, {
+                            projectPath: projectIdentity,
+                            noteId: id,
+                            to: "reconciled",
+                            actor: reconciliation.actor,
+                            sourceTurnId: reconciliation.sourceTurnId,
+                            evidence: reconciliation.evidence as string,
+                        });
+                        if (result.ok) {
+                            syncRelationalStanceAfterAftermathMutation(deps.db, {
+                                projectPath: projectIdentity,
+                                note: result.note,
+                                sessionId,
+                            });
+                        }
+                        results.push({
+                            noteId: id,
+                            outcome: result.ok ? "dismissed" : (result.reason ?? result.outcome),
+                        });
+                    } else {
+                        results.push(plainById.get(id) ?? { noteId: id, outcome: "not_found" });
+                    }
+                }
+                return formatDismissResults(results);
             }
 
             if (action === "update") {

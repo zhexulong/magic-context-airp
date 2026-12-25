@@ -203,7 +203,7 @@ export function createCtxSearchTool(
 			// Query embedding follows the provider alone; each lane applies its
 			// own feature gate, and history search ignores `memory.enabled`.
 			const embeddingEnabled = snapshot
-				? snapshot.historyEnabled
+				? snapshot.semanticQueryReady
 				: deps.embeddingEnabled;
 			const gitCommitsEnabled =
 				deps.memoryDomain === "ongoing-interaction"

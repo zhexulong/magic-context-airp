@@ -11,14 +11,19 @@ import { log } from "../../../shared/logger";
 import type { ModelInput } from "../../../shared/model-resolution";
 import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
-import type { MemoryDomain } from "../memory/domain";
+import { durableFactImportanceForDomain, type MemoryDomain } from "../memory/domain";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import { embedTextForProject } from "../memory/embedding";
-import { getMemoriesByProject } from "../memory/storage-memory";
+import { getMemoriesByProject, insertMemoryIdempotent } from "../memory/storage-memory";
+import type { MemoryCategory } from "../memory/types";
 import { recordChildInvocation } from "../subagent-token-capture";
 import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import { type LeaseAcquisition, runLeaseGuardedWrite, startLeaseHeartbeat } from "./lease";
-import { type DreamerModuleRoute, writeMemoryLearningsThroughModule } from "./module-apply";
+import {
+    DreamerModuleFailureError,
+    type DreamerModuleRoute,
+    writeMemoryLearningsThroughModule,
+} from "./module-apply";
 import {
     applyRetrospectiveLearnings,
     areNearDuplicateStatements,
@@ -31,7 +36,10 @@ import {
     addNote,
     dismissNote,
     getOngoingNotes,
+    type Note,
+    type NoteTriggerKind,
     type OngoingNoteKind,
+    transitionAftermathStance,
     updateNote,
     updateOngoingNoteCueEmbedding,
 } from "../storage-notes";
@@ -52,9 +60,9 @@ export const REFLECT_WINDOW_LIMIT = 40;
 const REFLECT_TITLE = "magic-context-dream-reflect";
 
 const CLOSED_MECHANICAL_BLOCK_PATTERN =
-    /<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder|instruction)\b[^>]*>[\s\S]*?<\/\1>/gi;
+    /<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder|instruction|lived-game-experience)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const TRAILING_MECHANICAL_BLOCK_PATTERN =
-    /<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder|instruction)\b[\s\S]*$/i;
+    /<(world-state|world-facts|execution-result|memory-recall|ctx-search-hint|system-reminder|instruction|lived-game-experience)\b[\s\S]*$/i;
 
 function stripMechanicalDialogueBlocks(text: string): string {
     return text
@@ -206,13 +214,39 @@ export function parseReflectLearnings(
 }
 
 export type ReflectNoteAction =
-    | Readonly<{ action: "open"; content: string; ongoingKind: OngoingNoteKind; cues?: string }>
-    | Readonly<{ action: "update"; match: string; content?: string; cues?: string | null }>
-    | Readonly<{ action: "close"; match: string }>;
+    | Readonly<{
+          action: "open";
+          content: string;
+          ongoingKind: OngoingNoteKind;
+          cues?: string;
+          triggerKind?: NoteTriggerKind;
+      }>
+    | Readonly<{
+          action: "update";
+          match: string;
+          content?: string;
+          cues?: string | null;
+          triggerKind?: NoteTriggerKind | null;
+      }>
+    | Readonly<{ action: "close"; match: string; reason?: string }>;
 
 const MAX_REFLECT_CUES = 5;
 const MIN_REFLECT_CUE_CHARS = 2;
 const MAX_REFLECT_CUE_CHARS = 16;
+
+function normalizeReflectTrigger(raw?: string): NoteTriggerKind | undefined {
+    if (typeof raw !== "string") return undefined;
+    const normalized = raw.trim().toLowerCase().replace(/[-\s]+/gu, "_");
+    if (normalized === "scene_bound" || normalized === "scene") return "scene_bound";
+    if (
+        normalized === "follow_up" ||
+        normalized === "conversational_follow_up" ||
+        normalized === "followup"
+    ) {
+        return "conversational_follow_up";
+    }
+    return undefined;
+}
 
 function normalizeReflectCues(raw?: string): string | undefined {
     if (typeof raw !== "string") return undefined;
@@ -254,7 +288,10 @@ export function parseReflectNoteActions(
         const actionAttr = /\baction\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
         const kindAttr = /\bkind\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.toLowerCase();
         const rawCues = /\bcues\s*=\s*"([^"]*)"/i.exec(attrs)?.[1];
+        const rawTrigger =
+            /\btrigger(?:_kind)?\s*=\s*"([^"]*)"/i.exec(attrs)?.[1];
         const normalizedCues = normalizeReflectCues(rawCues);
+        const normalizedTrigger = normalizeReflectTrigger(rawTrigger);
         const ongoingKind: OngoingNoteKind =
             kindAttr === "aftermath" ? "aftermath" : "personal_thought";
         if (
@@ -265,11 +302,14 @@ export function parseReflectNoteActions(
         ) {
             const validCues =
                 normalizedCues && normalizedCues !== "none" ? normalizedCues : undefined;
+            const triggerKind =
+                ongoingKind === "personal_thought" ? normalizedTrigger : undefined;
             actions.push({
                 action: "open",
                 content: body,
                 ongoingKind,
                 ...(validCues ? { cues: validCues } : {}),
+                ...(triggerKind ? { triggerKind } : {}),
             });
             openedKinds.add(ongoingKind);
         } else if (actionAttr === "update") {
@@ -280,17 +320,36 @@ export function parseReflectNoteActions(
             }
             const nextCues =
                 normalizedCues === "none" ? null : normalizedCues;
-            if (nextContent !== undefined || nextCues !== undefined) {
+            const rawTriggerNormalized = rawTrigger?.trim().toLowerCase();
+            const nextTrigger: NoteTriggerKind | null | undefined =
+                rawTrigger === undefined
+                    ? undefined
+                    : rawTriggerNormalized === "none" || rawTriggerNormalized === ""
+                      ? null
+                      : normalizedTrigger;
+            if (
+                nextContent !== undefined ||
+                nextCues !== undefined ||
+                nextTrigger !== undefined
+            ) {
                 actions.push({
                     action: "update",
                     match: matchAttr,
                     ...(nextContent !== undefined ? { content: nextContent } : {}),
                     ...(nextCues !== undefined ? { cues: nextCues } : {}),
+                    ...(nextTrigger !== undefined ? { triggerKind: nextTrigger } : {}),
                 });
             }
         } else if (actionAttr === "close") {
             const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? body;
-            if (matchAttr.length > 0) actions.push({ action: "close", match: matchAttr });
+            const reason = /\breason\s*=\s*"([^"]*)"/i.exec(attrs)?.[1]?.trim();
+            if (matchAttr.length > 0) {
+                actions.push({
+                    action: "close",
+                    match: matchAttr,
+                    ...(reason ? { reason } : {}),
+                });
+            }
         }
     }
     return actions;
@@ -308,13 +367,239 @@ function parseReflectResponse(text: string, memoryDomain: MemoryDomain): Reflect
     };
 }
 
+export type ReflectConflictLearning = Readonly<{
+    route?: string;
+    category?: MemoryCategory | string | null;
+    content: string;
+}>;
+
+export type ReflectNoteApplyContext = Readonly<{
+    saveId?: string | null;
+    totalDays?: number | null;
+    sourceTurnId?: string | null;
+    learnings?: readonly ReflectConflictLearning[];
+    deferConflictProjection?: boolean;
+}>;
+
+export type ReflectNoteApplyResult = Array<{ noteId: number; cues: string }> & {
+    openedAftermathNotes: Note[];
+};
+
+export const reflectAftermathProjectionFallbackCounter = {
+    written: 0,
+    existing: 0,
+};
+
+export function resetReflectAftermathProjectionFallbackCounterForTest(): void {
+    reflectAftermathProjectionFallbackCounter.written = 0;
+    reflectAftermathProjectionFallbackCounter.existing = 0;
+}
+
+const AFTERMATH_CONFLICT_TENSION_PATTERN =
+    /(?:冲突|争执|吵|冲我|冲你|冲着|冲了|语气冲|发火|说重|冒犯|生气|委屈|难过|受伤|冷战|冷着|疏远|疏离|芥蒂|心结|堵|没顺|顺不过|缓和|别扭|不对劲|道歉|赔不是|解释|误会|不和|不快|摩擦|埋怨|责备|指责|顶撞|顶(?:嘴|回|了|我|你|他|她|人)|添乱|磨蹭|指望不上|挤兑|破事|翻篇|气话|狠话|冷淡|忽略|不理|作对|赌气|隔阂|和好|(?<!热)闹(?!钟|市)|ignore|argu|quarrel|fight|conflict|tension|cold|offend|hurt|upset|angry|annoy|misunderstand|apolog|clash|friction|silent|distant|resent)/iu;
+
+const AFTERMATH_OVERLAP_STOP_BIGRAMS = new Set([
+    "今天",
+    "明天",
+    "昨天",
+    "现在",
+    "这里",
+    "那里",
+    "我们",
+    "你们",
+    "他们",
+    "什么",
+    "怎么",
+    "可以",
+    "好的",
+    "因为",
+    "所以",
+    "一个",
+    "一下",
+    "还是",
+    "已经",
+    "但是",
+    "然后",
+    "就是",
+    "自己",
+    "时候",
+]);
+
+function aftermathOverlapTokens(text: string): Set<string> {
+    const normalized = text.normalize("NFKC").toLowerCase();
+    const tokens = new Set<string>();
+    for (const run of normalized.match(/\p{Script=Han}+/gu) ?? []) {
+        for (let index = 0; index + 1 < run.length; index += 1) {
+            const bigram = run.slice(index, index + 2);
+            if (!AFTERMATH_OVERLAP_STOP_BIGRAMS.has(bigram)) tokens.add(bigram);
+        }
+    }
+    for (const word of normalized.match(/[a-z0-9]{3,}/gu) ?? []) tokens.add(word);
+    return tokens;
+}
+
+function aftermathMemorySharesBigrams(memoryContent: string, noteContent: string): boolean {
+    const memoryTokens = aftermathOverlapTokens(memoryContent);
+    const noteTokens = aftermathOverlapTokens(noteContent);
+    if (memoryTokens.size === 0 || noteTokens.size === 0) return false;
+    let shared = 0;
+    for (const token of memoryTokens) {
+        if (noteTokens.has(token)) shared += 1;
+    }
+    if (shared < 3) return false;
+    return shared / Math.min(memoryTokens.size, noteTokens.size) >= 0.3;
+}
+
+function conflictContentCarriesAftermathTension(
+    content: string,
+    aftermathContent: string,
+): boolean {
+    return (
+        AFTERMATH_CONFLICT_TENSION_PATTERN.test(content) ||
+        aftermathMemorySharesBigrams(content, aftermathContent)
+    );
+}
+
+function learningCarriesConflictTension(
+    learning: ReflectConflictLearning,
+    aftermathContent: string,
+): boolean {
+    if (learning.route !== undefined && learning.route !== "memory") return false;
+    const category = typeof learning.category === "string" ? learning.category : "";
+    if (category !== "INTERACTION_EPISODE" && category !== "SEMANTIC_MEMORY") return false;
+    return conflictContentCarriesAftermathTension(learning.content, aftermathContent);
+}
+
+function activeMemoryCarriesConflictTension(
+    db: Database,
+    projectIdentity: string,
+    aftermathId: number,
+    aftermathContent: string,
+): boolean {
+    const marker = `[aftermath:#${String(aftermathId)}]`;
+    return getMemoriesByProject(db, projectIdentity).some((memory) => {
+        if (
+            memory.category !== "INTERACTION_EPISODE" &&
+            memory.category !== "SEMANTIC_MEMORY"
+        ) {
+            return false;
+        }
+        if (memory.content.includes(marker)) return true;
+        return conflictContentCarriesAftermathTension(memory.content, aftermathContent);
+    });
+}
+
+function buildAftermathConflictEpisodeContent(note: Note): string {
+    const summary = note.content.replace(/\s+/gu, " ").trim().slice(0, 240);
+    return `[aftermath:#${String(note.id)}] ${summary}`;
+}
+
+function projectAftermathConflictEpisodeDirect(
+    db: Database,
+    projectIdentity: string,
+    note: Note,
+    learnings: readonly ReflectConflictLearning[] | undefined,
+): "existing" | "written" {
+    if (
+        learnings?.some((learning) =>
+            learningCarriesConflictTension(learning, note.content),
+        ) === true ||
+        activeMemoryCarriesConflictTension(db, projectIdentity, note.id, note.content)
+    ) {
+        reflectAftermathProjectionFallbackCounter.existing += 1;
+        return "existing";
+    }
+    const content = buildAftermathConflictEpisodeContent(note);
+    const inserted = insertMemoryIdempotent(db, {
+        projectPath: projectIdentity,
+        category: "INTERACTION_EPISODE",
+        content,
+        sourceSessionId: "reflect",
+        sourceType: "dreamer",
+        importance: durableFactImportanceForDomain("ongoing-interaction", "INTERACTION_EPISODE"),
+        metadataJson: JSON.stringify({ source: "reflect", aftermathNoteId: note.id, fallback: true }),
+    });
+    if (!inserted.inserted) {
+        reflectAftermathProjectionFallbackCounter.existing += 1;
+        return "existing";
+    }
+    reflectAftermathProjectionFallbackCounter.written += 1;
+    log(
+        `[dreamer] reflect: aftermath conflict episode fallback=written aftermath=#${String(note.id)} memory=#${String(inserted.memory.id)} category=INTERACTION_EPISODE`,
+    );
+    return "written";
+}
+
+async function projectAftermathConflictEpisodeThroughModule(args: {
+    moduleRoute: DreamerModuleRoute;
+    db: Database;
+    projectIdentity: string;
+    note: Note;
+    learnings: readonly ReflectConflictLearning[] | undefined;
+}): Promise<"existing" | "written"> {
+    if (
+        args.learnings?.some((learning) =>
+            learningCarriesConflictTension(learning, args.note.content),
+        ) === true ||
+        activeMemoryCarriesConflictTension(
+            args.db,
+            args.projectIdentity,
+            args.note.id,
+            args.note.content,
+        )
+    ) {
+        reflectAftermathProjectionFallbackCounter.existing += 1;
+        return "existing";
+    }
+    const content = buildAftermathConflictEpisodeContent(args.note);
+    try {
+        const response = await args.moduleRoute.moduleClient.call({
+            sessionId: args.moduleRoute.moduleSessionId,
+            projectRoot: args.moduleRoute.moduleProjectRoot,
+            method: "ctx_memory",
+            body: {
+                name: "ctx_memory",
+                arguments: {
+                    action: "write",
+                    memory_project: args.projectIdentity,
+                    category: "INTERACTION_EPISODE",
+                    content,
+                    command_id: `${args.moduleRoute.moduleCommandId}:aftermath:${String(args.note.id)}`,
+                },
+            },
+        });
+        const body = ((response as { result?: unknown })?.result ?? response) as {
+            ok?: unknown;
+            error?: unknown;
+        };
+        if (body?.ok === false || body?.error) {
+            throw new Error("module rejected the aftermath conflict episode");
+        }
+    } catch (error) {
+        throw new DreamerModuleFailureError("ctx_memory aftermath conflict episode", error);
+    }
+    reflectAftermathProjectionFallbackCounter.written += 1;
+    log(
+        `[dreamer] reflect: aftermath conflict episode fallback=written module=1 aftermath=#${String(args.note.id)} category=INTERACTION_EPISODE`,
+    );
+    return "written";
+}
+
 export function applyReflectNoteActions(
     db: Database,
     projectIdentity: string,
     actions: readonly ReflectNoteAction[],
-    context?: Readonly<{ saveId?: string | null; totalDays?: number | null }>,
-): Array<{ noteId: number; cues: string }> {
-    if (actions.length === 0) return [];
+    context?: ReflectNoteApplyContext,
+): ReflectNoteApplyResult {
+    const notesNeedingEmbedding: Array<{ noteId: number; cues: string }> = [];
+    const openedAftermathNotes: Note[] = [];
+    const result = notesNeedingEmbedding as ReflectNoteApplyResult;
+    Object.defineProperty(result, "openedAftermathNotes", {
+        value: openedAftermathNotes,
+        enumerable: false,
+        writable: false,
+    });
+    if (actions.length === 0) return result;
     const saveId =
         context?.saveId !== undefined
             ? context.saveId
@@ -332,7 +617,6 @@ export function applyReflectNoteActions(
     const recentDismissedThoughts = getOngoingNotes(db, projectIdentity, { status: "dismissed" })
         .filter((note) => note.ongoingKind === "personal_thought" && inScope(note))
         .slice(-20);
-    const notesNeedingEmbedding: Array<{ noteId: number; cues: string }> = [];
     for (const item of actions) {
         if (item.action === "close") {
             const idx = active.findIndex(
@@ -340,7 +624,18 @@ export function applyReflectNoteActions(
             );
             if (idx >= 0) {
                 const hit = active[idx]!;
-                dismissNote(db, hit.id, { projectPath: projectIdentity, sessionId: "reflect" });
+                if (hit.ongoingKind === "aftermath") {
+                    transitionAftermathStance(db, {
+                        projectPath: projectIdentity,
+                        noteId: hit.id,
+                        to: "faded",
+                        actor: "dreamer",
+                        sourceTurnId: context?.sourceTurnId?.trim() || "reflect",
+                        evidence: item.reason || "reflect_close",
+                    });
+                } else {
+                    dismissNote(db, hit.id, { projectPath: projectIdentity, sessionId: "reflect" });
+                }
                 active.splice(idx, 1);
             }
         } else if (item.action === "update") {
@@ -355,15 +650,21 @@ export function applyReflectNoteActions(
                     {
                         ...(item.content !== undefined ? { content: item.content } : {}),
                         ...(item.cues !== undefined ? { surfaceCondition: item.cues } : {}),
+                        ...(item.triggerKind !== undefined
+                            ? { triggerKind: item.triggerKind }
+                            : {}),
                     },
                     { sessionId: "reflect", projectPath: projectIdentity },
                 );
                 if (updated) {
                     active[idx] = updated;
-                    if (updated.surfaceCondition) {
+                    if (
+                        updated.surfaceCondition ||
+                        updated.triggerKind === "conversational_follow_up"
+                    ) {
                         notesNeedingEmbedding.push({
                             noteId: updated.id,
-                            cues: updated.surfaceCondition,
+                            cues: updated.surfaceCondition ?? updated.content,
                         });
                     }
                 }
@@ -384,26 +685,43 @@ export function applyReflectNoteActions(
                 );
             const activeSameKind = active.some((note) => note.ongoingKind === item.ongoingKind);
             if (!duplicateActive && !duplicateDismissedThought && !activeSameKind) {
+                const inferredTrigger: NoteTriggerKind | undefined =
+                    item.triggerKind ??
+                    (item.ongoingKind === "personal_thought" && item.cues
+                        ? "scene_bound"
+                        : undefined);
                 const created = addNote(db, "ongoing", {
                     projectPath: projectIdentity,
                     content: item.content,
                     ongoingKind: item.ongoingKind,
+                    triggerKind: inferredTrigger ?? null,
                     surfaceCondition: item.cues ?? null,
                     saveId,
                     writtenAtTotalDays: totalDays,
                     replaceActive: false,
                 });
                 active.push(created);
-                if (created.surfaceCondition) {
+                if (created.ongoingKind === "aftermath") {
+                    openedAftermathNotes.push(created);
+                }
+                if (
+                    created.surfaceCondition ||
+                    created.triggerKind === "conversational_follow_up"
+                ) {
                     notesNeedingEmbedding.push({
                         noteId: created.id,
-                        cues: created.surfaceCondition,
+                        cues: created.surfaceCondition ?? created.content,
                     });
                 }
             }
         }
     }
-    return notesNeedingEmbedding;
+    if (context?.deferConflictProjection !== true) {
+        for (const note of openedAftermathNotes) {
+            projectAftermathConflictEpisodeDirect(db, projectIdentity, note, context?.learnings);
+        }
+    }
+    return result;
 }
 
 export interface ReflectTaskArgs {
@@ -426,6 +744,8 @@ export interface ReflectTaskArgs {
         since: number;
     }) => readonly string[] | Promise<readonly string[]>;
     resolveNoteContext?: () => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
+    /** Read-only factual lived-game-experience summary forwarded to the reflect prompt when present. */
+    worldExperienceSummary?: string | null;
     model?: ModelInput;
     fallbackModels?: readonly ModelInput[];
     language?: string;
@@ -447,7 +767,11 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         args.memoryDomain === "ongoing-interaction" && args.readReflectFrictionSummary
             ? await args.readReflectFrictionSummary({ since })
             : [];
-    if (windowMemories.length === 0 && frictionSummary.length === 0) {
+    const worldExperienceSummary =
+        args.memoryDomain === "ongoing-interaction" && typeof args.worldExperienceSummary === "string"
+            ? args.worldExperienceSummary.trim()
+            : "";
+    if (windowMemories.length === 0 && frictionSummary.length === 0 && worldExperienceSummary.length === 0) {
         log("[dreamer] reflect: no durable memory or friction to reflect on");
         return result;
     }
@@ -470,7 +794,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         args.memoryDomain === "ongoing-interaction"
             ? getOngoingNotes(args.db, args.projectIdentity).map(
                   (note) =>
-                      `[id=${String(note.id)} kind=${note.ongoingKind ?? "personal_thought"} cues=${note.surfaceCondition ?? "none"} voiced=${note.voicedSessionId ? "yes" : "no"}] ${note.content}`,
+                      `[id=${String(note.id)} kind=${note.ongoingKind ?? "personal_thought"} trigger=${note.triggerKind ?? "none"} cues=${note.surfaceCondition ?? "none"} voiced=${note.voicedSessionId ? "yes" : "no"}] ${note.content}`,
               )
             : [];
 
@@ -480,6 +804,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         memories,
         openNotes,
         frictionSummary,
+        worldExperienceSummary,
     });
     const noteContext = args.resolveNoteContext?.();
 
@@ -613,6 +938,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
         const sourceSessionId = "reflect";
         let rejectedReasons: string[] = [];
         let pendingNoteEmbeddings: Array<{ noteId: number; cues: string }> = [];
+        let noteApplyResult: ReflectNoteApplyResult | null = null;
         if (args.moduleRoute) {
             // Module-managed project: the module owns these rows, so the reflection
             // must never also write them with the TypeScript store.
@@ -640,18 +966,35 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                 ),
             });
             if (args.memoryDomain === "ongoing-interaction" && parsedAnswer.noteActions.length > 0) {
-                pendingNoteEmbeddings = runLeaseGuardedWrite(
+                noteApplyResult = runLeaseGuardedWrite(
                     args.db,
                     args.holderId,
                     args.leaseKey,
-                    () =>
-                        applyReflectNoteActions(
+                    () => {
+                        const applied = applyReflectNoteActions(
                             args.db,
                             args.projectIdentity,
                             parsedAnswer.noteActions,
-                            noteContext,
-                        ),
+                            {
+                                ...(noteContext ?? {}),
+                                learnings: parsedAnswer.learnings,
+                                deferConflictProjection: true,
+                            },
+                        );
+                        noteApplyResult = applied;
+                        return applied;
+                    },
                 );
+                pendingNoteEmbeddings = noteApplyResult;
+                for (const note of noteApplyResult.openedAftermathNotes) {
+                    await projectAftermathConflictEpisodeThroughModule({
+                        moduleRoute: args.moduleRoute,
+                        db: args.db,
+                        projectIdentity: args.projectIdentity,
+                        note,
+                        learnings: parsedAnswer.learnings,
+                    });
+                }
             }
         } else {
             const applied = runLeaseGuardedWrite(
@@ -671,12 +1014,16 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                         memoryDomain: args.memoryDomain,
                     });
                     if (args.memoryDomain === "ongoing-interaction") {
-                        pendingNoteEmbeddings = applyReflectNoteActions(
+                        noteApplyResult = applyReflectNoteActions(
                             args.db,
                             args.projectIdentity,
                             parsedAnswer.noteActions,
-                            noteContext,
+                            {
+                                ...(noteContext ?? {}),
+                                learnings: parsedAnswer.learnings,
+                            },
                         );
+                        pendingNoteEmbeddings = noteApplyResult;
                     }
                     return memoryApply;
                 },
@@ -694,7 +1041,12 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                     "passage",
                 );
                 if (embedded && embedded.vector.length > 0) {
-                    updateOngoingNoteCueEmbedding(args.db, item.noteId, Array.from(embedded.vector));
+                    updateOngoingNoteCueEmbedding(
+                        args.db,
+                        item.noteId,
+                        Array.from(embedded.vector),
+                        embedded.modelId ?? null,
+                    );
                 }
             } catch {
                 // Best-effort write-time embedding: lexical/morphological matching always remains active.

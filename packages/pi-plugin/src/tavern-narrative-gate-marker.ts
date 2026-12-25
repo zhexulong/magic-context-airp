@@ -1,4 +1,33 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Database } from "@magic-context/core/shared/sqlite";
+import {
+    type AftermathStance,
+    type AftermathTransitionResult,
+    clearActiveRelationalStance,
+    type ReconcileRelationalStanceFromTurnInput,
+    type RelationalStance,
+    continuityIdFromProjectPath,
+    getActiveAftermathNote as getActiveAftermathNoteCore,
+    getActiveRelationalStance,
+    reconcileRelationalStanceFromTurn as reconcileRelationalStanceFromTurnCore,
+    relationalStanceFromAftermathNote,
+    resetActiveRelationalStancesForTest,
+    setActiveRelationalStance,
+    syncRelationalStanceAfterAftermathMutation,
+    transitionAftermathStance as transitionAftermathStanceCore,
+    updateActiveRelationalStance,
+} from "@magic-context/core/features/magic-context/storage-notes";
+
+export {
+    clearActiveRelationalStance,
+    continuityIdFromProjectPath,
+    getActiveRelationalStance,
+    type RelationalStance,
+    relationalStanceFromAftermathNote,
+    setActiveRelationalStance,
+    syncRelationalStanceAfterAftermathMutation,
+    updateActiveRelationalStance,
+};
 
 export const TAVERN_NARRATIVE_GATE_MARKER_SCHEMA =
 	"gamebuddy-tavern-narrative-gate-marker/v1" as const;
@@ -58,7 +87,12 @@ export type MemoryRecallObservation = Readonly<{
 	schema: typeof MEMORY_RECALL_OBSERVATION_SCHEMA;
 	sessionId: string;
 	messageId: string;
-	mode: "ongoing_fts5" | "unified_hint" | "scene_cues" | "reunion_greeting";
+	mode:
+		| "ongoing_fts5"
+		| "unified_hint"
+		| "scene_cues"
+		| "reunion_greeting"
+		| "emotional_aftermath";
 	memoryIds: readonly number[];
 	categories: readonly string[];
 	fragments: number;
@@ -99,6 +133,7 @@ export type TurnRecallContext = Readonly<{
 	playerText: string;
 	sceneCues?: readonly string[];
 	sceneFresh?: boolean;
+	surface?: "game" | "chat";
 }>;
 
 function turnRecallContextMap(): Map<string, TurnRecallContext> {
@@ -128,6 +163,62 @@ export function getTurnRecallContext(
 export function clearTurnRecallContext(sessionId: string): void {
 	if (!SESSION_ID.test(sessionId)) return;
 	turnRecallContextMap().delete(sessionId);
+}
+
+export function getRegisteredSessionSurface(
+	sessionId: string,
+): "game" | "chat" | null {
+	const binding = bindings.get(sessionId);
+	if (binding === undefined) return null;
+	return binding.kind === "tavern" ? "chat" : binding.surface;
+}
+
+export {
+	getActiveAftermathNoteCore as getActiveAftermathNote,
+	type AftermathStance,
+	type AftermathTransitionResult,
+	type ReconcileRelationalStanceFromTurnInput,
+	transitionAftermathStanceCore as transitionAftermathStance,
+};
+
+export function reconcileRelationalStanceFromTurn(
+	db: Database,
+	input: ReconcileRelationalStanceFromTurnInput,
+): AftermathTransitionResult;
+export function reconcileRelationalStanceFromTurn(
+	input: ReconcileRelationalStanceFromTurnInput & { db: Database },
+): AftermathTransitionResult;
+export function reconcileRelationalStanceFromTurn(
+	dbOrInput: Database | (ReconcileRelationalStanceFromTurnInput & { db: Database }),
+	maybeInput?: ReconcileRelationalStanceFromTurnInput,
+): AftermathTransitionResult {
+	const result =
+		maybeInput !== undefined
+			? reconcileRelationalStanceFromTurnCore(dbOrInput as Database, maybeInput)
+			: reconcileRelationalStanceFromTurnCore(
+					dbOrInput as ReconcileRelationalStanceFromTurnInput & { db: Database },
+				);
+	const input = maybeInput ?? (dbOrInput as ReconcileRelationalStanceFromTurnInput);
+	const stance: RelationalStance =
+		result.ok && result.stanceState === "softened"
+			? "softened"
+			: result.ok && result.stanceState === "unresolved"
+				? "unresolved"
+				: "none";
+	if (typeof input.projectPath === "string") {
+		const continuityId = continuityIdFromProjectPath(input.projectPath);
+		const sessionId = typeof input.sessionId === "string" ? input.sessionId : null;
+		if (sessionId !== null) {
+			setActiveRelationalStance(
+				sessionId,
+				stance,
+				continuityId === null ? undefined : [continuityId],
+			);
+		} else if (continuityId !== null) {
+			setActiveRelationalStance(continuityId, stance);
+		}
+	}
+	return result;
 }
 
 function memoryRecallObserverMap(): Map<string, Set<MemoryRecallObserverFn>> {
@@ -294,6 +385,7 @@ export function clearTavernNarrativeGateMarker(sessionId: string): void {
 	providerStartObservers.delete(sessionId);
 	memoryRecallObserverMap().delete(sessionId);
 	turnRecallContextMap().delete(sessionId);
+	clearActiveRelationalStance(sessionId);
 }
 
 /**
@@ -330,7 +422,12 @@ export function emitMemoryRecallObservation(
 	sessionId: string,
 	input: Readonly<{
 		messageId: string;
-		mode: "ongoing_fts5" | "unified_hint" | "scene_cues" | "reunion_greeting";
+		mode:
+			| "ongoing_fts5"
+			| "unified_hint"
+			| "scene_cues"
+			| "reunion_greeting"
+			| "emotional_aftermath";
 		text: string;
 		skipReason?: string;
 	}>,
@@ -465,6 +562,7 @@ export function resetTavernNarrativeGateMarkersForTest(): void {
 	materializations.clear();
 	providerStartObservers.clear();
 	turnRecallContextMap().clear();
+	resetActiveRelationalStancesForTest();
 }
 
 function sendMarker(message: object): void {

@@ -21,10 +21,13 @@ import { initializeDatabase } from "./storage-db";
 import {
     addNote,
     dismissNote,
+    getActiveAftermathNote,
     getNotes,
     getOngoingNotes,
     getSessionNotes,
     pruneOngoingNotes,
+    reconcileRelationalStanceFromTurn,
+    transitionAftermathStance,
     voiceNote,
 } from "./storage-notes";
 
@@ -206,11 +209,18 @@ describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pru
             getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 }).map((n) => n.id),
         ).toEqual([afterD2.id, thoughtD2.id]);
 
-        // Day 4 prunes aftermath (> day 2 + 1) while keeping personal_thought (<= day 2 + 3).
-        pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 });
+        // Day 5 (ageDays = 3 > 2) fades aftermath while keeping personal_thought (ageDays 3 <= 3).
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 })).toBe(0);
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 5 })).toBe(1);
         expect(
-            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 }).map((n) => n.id),
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 5 }).map((n) => n.id),
         ).toEqual([thoughtD2.id]);
+        const fadedAftermath = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "dismissed",
+        }).find((n) => n.id === afterD2.id);
+        expect(fadedAftermath?.stanceState).toBe("faded");
 
         // Day 6 prunes expired personal_thought (> day 2 + 3).
         pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 6 });
@@ -228,7 +238,7 @@ describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pru
         expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 8 }).length).toBe(1);
     });
 
-    it("keeps a cross-surface voiced day-1 aftermath through day 2 and bounds it by TTL ageDays > 1", () => {
+    it("keeps a cross-surface voiced day-1 aftermath through day 3 and fades it at ageDays > 2", () => {
         const db = openDb();
         const aftermath = addNote(db, "ongoing", {
             projectPath: CONTINUITY,
@@ -242,12 +252,204 @@ describe("bounded two-kind ongoing notes, saveId isolation, and TTL/rollback pru
             sessionId: "chat-cross-01a2a1ba",
         });
         expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 2 })).toBe(0);
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toBe(0);
         expect(
-            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 2 }).map(
+            getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 }).map(
                 (note) => note.id,
             ),
         ).toEqual([aftermath.id]);
-        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toBe(1);
-        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 3 })).toEqual([]);
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })?.id).toBe(aftermath.id);
+        expect(pruneOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 })).toBe(1);
+        expect(getOngoingNotes(db, CONTINUITY, { saveId: "save_a", currentTotalDays: 4 })).toEqual([]);
+    });
+});
+
+describe("migration v10008 and aftermath stance state machine", () => {
+    it("adds the stance columns to an existing notes table, backfills active aftermath, and is replay-safe", () => {
+        const { db } = fileDb("migrate-stance");
+        const existing = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚的冲动还堵着",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        for (const column of [
+            "stance_evidence",
+            "stance_source_turn_id",
+            "stance_actor",
+            "stance_state",
+        ]) {
+            db.exec(`ALTER TABLE notes DROP COLUMN ${column}`);
+        }
+        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_008);
+        const columnsBefore = (
+            db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
+        ).map((row) => row.name);
+        expect(columnsBefore).not.toContain("stance_state");
+
+        // Reads keep working against the older shape and still surface the active aftermath.
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })?.id).toBe(existing.id);
+        expect(getNotes(db, { projectPath: CONTINUITY, type: "ongoing" })[0]?.stanceState).toBe(
+            "unresolved",
+        );
+
+        runMigrations(db);
+        const columnsAfter = (
+            db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>
+        ).map((row) => row.name);
+        expect(columnsAfter).toEqual(
+            expect.arrayContaining([
+                "stance_state",
+                "stance_actor",
+                "stance_source_turn_id",
+                "stance_evidence",
+            ]),
+        );
+        expect(getNotes(db, { projectPath: CONTINUITY, type: "ongoing" })[0]?.stanceState).toBe(
+            "unresolved",
+        );
+        db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(10_008);
+        expect(() => runMigrations(db)).not.toThrow();
+    });
+
+    it("models unresolved -> softened -> reconciled with validation and keeps the single writer", () => {
+        const db = openDb();
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚话赶话冲了你，我心里还堵着",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        expect(aftermath.stanceState).toBe("unresolved");
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })?.id).toBe(aftermath.id);
+
+        // Cross-surface voicing must not mute or expire the active aftermath.
+        voiceNote(db, aftermath.id, { projectPath: CONTINUITY, sessionId: "chat-cross" });
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })?.id).toBe(aftermath.id);
+
+        const softened = transitionAftermathStance(db, {
+            projectPath: CONTINUITY,
+            noteId: aftermath.id,
+            to: "softened",
+            actor: "player",
+            sourceTurnId: "turn-3",
+            evidence: "昨晚是我话说重了，对不起",
+        });
+        expect(softened.ok).toBe(true);
+        expect(softened.outcome).toBe("updated");
+        expect(softened.stanceState).toBe("softened");
+        expect(softened.note?.status).toBe("active");
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })?.stanceState).toBe(
+            "softened",
+        );
+
+        expect(
+            transitionAftermathStance(db, {
+                projectPath: CONTINUITY,
+                noteId: aftermath.id,
+                to: "reconciled",
+                actor: "companion",
+                sourceTurnId: "turn-4",
+                evidence: "   ",
+            }).ok,
+        ).toBe(false);
+        expect(
+            transitionAftermathStance(db, {
+                projectPath: CONTINUITY,
+                noteId: aftermath.id,
+                to: "reconciled",
+                actor: "",
+                sourceTurnId: "turn-4",
+                evidence: "她接住了道歉",
+            }).ok,
+        ).toBe(false);
+        expect(
+            transitionAftermathStance(db, {
+                projectPath: CONTINUITY,
+                noteId: aftermath.id,
+                to: "reconciled",
+                actor: "companion",
+                sourceTurnId: "  ",
+                evidence: "她接住了道歉",
+            }).ok,
+        ).toBe(false);
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })?.status).toBe("active");
+
+        const reconciled = reconcileRelationalStanceFromTurn(db, {
+            projectPath: CONTINUITY,
+            noteId: aftermath.id,
+            to: "reconciled",
+            actor: "companion",
+            sourceTurnId: "turn-5",
+            evidence: "她接住了道歉，这一页翻过去了",
+        });
+        expect(reconciled.ok).toBe(true);
+        expect(reconciled.stanceState).toBe("reconciled");
+        expect(reconciled.stanceEvidence).toBe("她接住了道歉，这一页翻过去了");
+        expect(reconciled.stanceActor).toBe("companion");
+        expect(reconciled.stanceSourceTurnId).toBe("turn-5");
+        expect(reconciled.status).toBe("dismissed");
+        expect(getActiveAftermathNote(db, CONTINUITY, { saveId: "save_a" })).toBeNull();
+
+        const replay = transitionAftermathStance(db, {
+            projectPath: CONTINUITY,
+            noteId: aftermath.id,
+            to: "reconciled",
+            actor: "companion",
+            sourceTurnId: "turn-5",
+            evidence: "她接住了道歉，这一页翻过去了",
+        });
+        expect(replay.ok).toBe(true);
+        expect(replay.outcome).toBe("noop");
+        expect(
+            transitionAftermathStance(db, {
+                projectPath: CONTINUITY,
+                noteId: aftermath.id,
+                to: "softened",
+                actor: "player",
+                sourceTurnId: "turn-6",
+                evidence: "again",
+            }).ok,
+        ).toBe(false);
+
+        const thought = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "想抽空去河边看看",
+            ongoingKind: "personal_thought",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        expect(
+            transitionAftermathStance(db, {
+                projectPath: CONTINUITY,
+                noteId: thought.id,
+                to: "softened",
+            }).ok,
+        ).toBe(false);
+        expect(thought.stanceState).toBeNull();
+    });
+
+    it("fades an aftermath note dismissed outside transitionAftermathStance so it never keeps unresolved stance", () => {
+        const db = openDb();
+        const aftermath = addNote(db, "ongoing", {
+            projectPath: CONTINUITY,
+            content: "昨晚话赶话冲了你，我心里还堵着",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 2,
+        });
+        expect(
+            dismissNote(db, aftermath.id, { projectPath: CONTINUITY, sessionId: SESSION_A }),
+        ).toBe(true);
+        const dismissed = getNotes(db, {
+            projectPath: CONTINUITY,
+            type: "ongoing",
+            status: "dismissed",
+        }).find((note) => note.id === aftermath.id);
+        expect(dismissed?.status).toBe("dismissed");
+        expect(dismissed?.stanceState).toBe("faded");
+        expect(dismissed?.stanceActor).toBe("dismiss");
     });
 });

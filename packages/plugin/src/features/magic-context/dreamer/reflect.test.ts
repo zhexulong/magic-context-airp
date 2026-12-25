@@ -601,6 +601,39 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(prompt).toContain("记得问问手腕还酸不酸");
     });
 
+    test("applyReflectNoteActions closes an aftermath note through the faded stance transition", () => {
+        const database = freshDb();
+        const aftermath = addNote(database, "ongoing", {
+            projectPath: PROJECT,
+            content: "昨晚冲你发火，事后心里还不踏实。",
+            ongoingKind: "aftermath",
+            saveId: "save_a",
+            writtenAtTotalDays: 3,
+        });
+        expect(
+            parseReflectNoteActions(
+                `<notes><note action="close" match="发火" reason="已经说开"/></notes>`,
+                "ongoing-interaction",
+            ),
+        ).toEqual([{ action: "close", match: "发火", reason: "已经说开" }]);
+
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [{ action: "close", match: "发火", reason: "已经说开" }],
+            { saveId: "save_a", totalDays: 3, learnings: [] },
+        );
+        const dismissed = getOngoingNotes(database, PROJECT, {
+            status: "dismissed",
+            saveId: "save_a",
+        }).find((note) => note.id === aftermath.id);
+        expect(dismissed?.status).toBe("dismissed");
+        expect(dismissed?.stanceState).toBe("faded");
+        expect(dismissed?.stanceActor).toBe("dreamer");
+        expect(dismissed?.stanceSourceTurnId).toBe("reflect");
+        expect(dismissed?.stanceEvidence).toBe("已经说开");
+    });
+
     test("applyReflectNoteActions inherits GAMEBUDDY_SAVE_ID and GAMEBUDDY_TOTAL_DAYS when context is omitted", () => {
         const database = freshDb();
         const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
@@ -1104,5 +1137,353 @@ describe("reflect ongoing-note hooks open and close unresolved threads across se
         expect(
             getOngoingNotes(database, PROJECT, { saveId: "other_save", currentTotalDays: 4 }),
         ).toHaveLength(0);
+    });
+
+    test("buildReflectPrompt renders worldExperienceSummary as a labeled read-only lived-game-experience section with grounded personal_thought rules", () => {
+        const summary =
+            "实况回执：成功 4 次，受阻 1 次；去过地点：鹈鹕镇；受阻记录：动作未完成：break_rock（stone_requires_upgrade）；最近2天地点：到访 鹈鹕镇；未到访 矿洞";
+        const prompt = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: [],
+            worldExperienceSummary: summary,
+        });
+        expect(prompt).toContain("Yesterday's observed game experience (READ-ONLY factual record, not player dialogue and not memory)");
+        expect(prompt).toContain("<lived-game-experience>");
+        expect(prompt).toContain(summary);
+        expect(prompt).toContain("</lived-game-experience>");
+        expect(prompt).toContain("at most ONE grounded `personal_thought`");
+        expect(prompt).toContain("real lived obstacle, unfinished curiosity, or unvisited place");
+        expect(prompt).toContain("trigger=\"scene_bound\"");
+        expect(prompt).toContain("trigger=\"follow_up\"");
+        expect(prompt).toContain("never as player speech");
+        expect(prompt).toContain("never as a todo checklist");
+        expect(prompt).toContain("never invent facts");
+
+        const withoutSummary = buildReflectPrompt({
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            memories: [],
+        });
+        expect(withoutSummary).not.toContain("<lived-game-experience>");
+        expect(withoutSummary).not.toContain("Yesterday's observed game experience");
+        expect(withoutSummary).not.toContain("real lived obstacle, unfinished curiosity, or unvisited place");
+    });
+
+    test("runReflectTask wakes on worldExperienceSummary with zero dialogue, memories, or friction and forwards it read-only", async () => {
+        const database = freshDb();
+        let capturedPrompt = "";
+        const { acquireLeaseWithAcquisition } = await import("./lease");
+        const { runReflectTask } = await import("./reflect");
+        const leaseAcquisition = acquireLeaseWithAcquisition(database, "h-lived", "k-lived");
+        const summary =
+            "实况回执：成功 2 次，受阻 1 次；去过地点：鹈鹕镇；非农场活动：与村民打交道；受阻记录：动作未完成：break_rock（stone_requires_upgrade）；最近2天地点：到访 鹈鹕镇；未到访 矿洞";
+        const result = await runReflectTask({
+            db: database,
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            parentSessionId: "parent-lived",
+            sessionDirectory: "/repo/reflect",
+            holderId: "h-lived",
+            leaseKey: "k-lived",
+            leaseAcquisition: leaseAcquisition ?? undefined,
+            deadline: Date.now() + 30_000,
+            worldExperienceSummary: summary,
+            client: {
+                backgroundSessionsAreHidden: true,
+                session: {
+                    list: mock(async () => ({ data: [] })),
+                    create: mock(async () => ({ data: { id: "reflect-lived-child" } })),
+                    prompt: mock(async (promptArgs: { body?: { parts?: Array<{ text?: string }> } }) => {
+                        capturedPrompt = promptArgs.body?.parts?.[0]?.text ?? "";
+                        return {};
+                    }),
+                    messages: mock(async () => ({ data: assistantMessages("<learnings></learnings>") })),
+                    delete: mock(async () => ({})),
+                },
+            } as never,
+        });
+        expect(result.learnings).toBe(0);
+        expect(capturedPrompt).toContain("<lived-game-experience>");
+        expect(capturedPrompt).toContain(summary);
+        expect(capturedPrompt).toContain("READ-ONLY factual record, not player dialogue and not memory");
+        expect(capturedPrompt).toContain("at most ONE grounded `personal_thought`");
+    });
+});
+
+
+describe("deterministic aftermath conflict episode projection", () => {
+    test("opens an aftermath note and deterministically projects one marked INTERACTION_EPISODE when no conflict memory exists", () => {
+        const database = freshDb();
+        const result = applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "昨晚话赶话冲了你，我心里还堵着没顺过来。",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            { saveId: "447088730", totalDays: 3, learnings: [] },
+        );
+        const opened = getOngoingNotes(database, PROJECT, { saveId: "447088730" })[0];
+        expect(opened?.ongoingKind).toBe("aftermath");
+        expect(opened?.stanceState).toBe("unresolved");
+        expect(result.openedAftermathNotes.map((note) => note.id)).toEqual([opened!.id]);
+
+        const episodes = getMemoriesByProject(database, PROJECT).filter(
+            (memory) => memory.category === "INTERACTION_EPISODE",
+        );
+        expect(episodes).toHaveLength(1);
+        expect(episodes[0]?.content).toContain(`[aftermath:#${String(opened!.id)}]`);
+        expect(episodes[0]?.content).toContain("昨晚话赶话冲了你");
+        expect(episodes[0]?.sourceType).toBe("dreamer");
+
+        // A retry with the same actions must not open a second note or a second episode.
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "昨晚话赶话冲了你，我心里还堵着没顺过来。",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            { saveId: "447088730", totalDays: 3, learnings: [] },
+        );
+        const episodesAfterRetry = getMemoriesByProject(database, PROJECT).filter(
+            (memory) => memory.category === "INTERACTION_EPISODE",
+        );
+        expect(episodesAfterRetry).toHaveLength(1);
+    });
+
+    test("does not project a fallback episode when learnings or active memories already carry the conflict", () => {
+        const database = freshDb();
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "昨晚雨里忙到太晚，今天早上话还有点懒得搭",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            {
+                saveId: "447088730",
+                totalDays: 3,
+                learnings: [
+                    {
+                        route: "memory",
+                        category: "INTERACTION_EPISODE",
+                        content: "昨晚忙到太晚，语气冲了点，彼此还没完全缓和。",
+                    },
+                ],
+            },
+        );
+        expect(
+            getMemoriesByProject(database, PROJECT).filter(
+                (memory) => memory.category === "INTERACTION_EPISODE",
+            ),
+        ).toHaveLength(0);
+
+        const seeded = freshDb();
+        insertMemory(seeded, {
+            projectPath: PROJECT,
+            category: "INTERACTION_EPISODE",
+            content: "昨晚那场争执还留着不快。",
+            sourceSessionId: "reflect",
+            sourceType: "dreamer",
+        });
+        applyReflectNoteActions(
+            seeded,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "昨晚又对你冷着脸，心里还没过去。",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            { saveId: "447088730", totalDays: 3, learnings: [] },
+        );
+        expect(
+            getMemoriesByProject(seeded, PROJECT).filter(
+                (memory) => memory.category === "INTERACTION_EPISODE",
+            ),
+        ).toHaveLength(1);
+    });
+
+    test("ignores an unrelated INTERACTION_EPISODE memory and still projects the deterministic conflict fallback", () => {
+        const database = freshDb();
+        insertMemory(database, {
+            projectPath: PROJECT,
+            category: "INTERACTION_EPISODE",
+            content: "今天上午在农场给防风草浇水，又把鸡舍的门修好了。",
+            sourceSessionId: "farm-chore",
+            sourceType: "historian",
+        });
+        applyReflectNoteActions(
+            database,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "昨晚话赶话冲了你，我心里还堵着没顺过来。",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            {
+                saveId: "447088730",
+                totalDays: 3,
+                learnings: [
+                    {
+                        route: "memory",
+                        category: "INTERACTION_EPISODE",
+                        content: "今天把农场西边的地翻完，顺手把水壶也灌满了。",
+                    },
+                ],
+            },
+        );
+        const opened = getOngoingNotes(database, PROJECT, { saveId: "447088730" })[0];
+        expect(opened?.ongoingKind).toBe("aftermath");
+        const episodes = getMemoriesByProject(database, PROJECT).filter(
+            (memory) => memory.category === "INTERACTION_EPISODE",
+        );
+        expect(episodes).toHaveLength(2);
+        const fallback = episodes.find((memory) =>
+            memory.content.includes(`[aftermath:#${String(opened!.id)}]`),
+        );
+        expect(fallback).toBeDefined();
+        expect(fallback?.sourceType).toBe("dreamer");
+    });
+
+    test("suppresses duplicate projection when an INTERACTION_EPISODE shares conflict vocabulary or aftermath bigrams", () => {
+        const seeded = freshDb();
+        insertMemory(seeded, {
+            projectPath: PROJECT,
+            category: "INTERACTION_EPISODE",
+            content: "昨晚那场争执还留着不快。",
+            sourceSessionId: "reflect",
+            sourceType: "dreamer",
+        });
+        applyReflectNoteActions(
+            seeded,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "昨晚又对你冷着脸，心里还没过去。",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            { saveId: "447088730", totalDays: 3, learnings: [] },
+        );
+        expect(
+            getMemoriesByProject(seeded, PROJECT).filter(
+                (memory) => memory.category === "INTERACTION_EPISODE",
+            ),
+        ).toHaveLength(1);
+
+        const bigramSeeded = freshDb();
+        insertMemory(bigramSeeded, {
+            projectPath: PROJECT,
+            category: "INTERACTION_EPISODE",
+            content: "厨房里那口汤锅打翻了，当时手忙脚乱。",
+            sourceSessionId: "historian",
+            sourceType: "historian",
+        });
+        applyReflectNoteActions(
+            bigramSeeded,
+            PROJECT,
+            [
+                {
+                    action: "open",
+                    content: "厨房里汤锅打翻的事还压在心里。",
+                    ongoingKind: "aftermath",
+                },
+            ],
+            { saveId: "447088730", totalDays: 3, learnings: [] },
+        );
+        expect(
+            getMemoriesByProject(bigramSeeded, PROJECT).filter(
+                (memory) => memory.category === "INTERACTION_EPISODE",
+            ),
+        ).toHaveLength(1);
+    });
+
+    test("moduleRoute writes the fallback INTERACTION_EPISODE through the module with an idempotent command id", async () => {
+        const database = freshDb();
+        database
+            .prepare(
+                `INSERT INTO compartments
+                    (session_id, sequence, start_message, end_message, title, content, importance, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run("mod-proj-seed", 0, 1, 2, "冷掉的早晨", "昨晚冲你发了火，彼此还别扭着。", 50, Date.now());
+        insertMemory(database, {
+            projectPath: PROJECT,
+            category: "SEMANTIC_MEMORY",
+            content: "你喜欢雨天在屋里煮热汤。",
+            sourceSessionId: "s-mod",
+            sourceType: "historian",
+            importance: 80,
+        });
+        const moduleCalls: Array<{ body?: { arguments?: Record<string, unknown> } }> = [];
+        const { acquireLeaseWithAcquisition } = await import("./lease");
+        const leaseAcquisition = acquireLeaseWithAcquisition(database, "h-proj", "k-proj");
+        const { runReflectTask } = await import("./reflect");
+        await runReflectTask({
+            db: database,
+            projectIdentity: PROJECT,
+            memoryDomain: "ongoing-interaction",
+            parentSessionId: "parent-proj",
+            sessionDirectory: "/repo/reflect",
+            holderId: "h-proj",
+            leaseKey: "k-proj",
+            leaseAcquisition: leaseAcquisition ?? undefined,
+            deadline: Date.now() + 30_000,
+            moduleRoute: {
+                moduleSessionId: "ms",
+                moduleProjectRoot: "/repo/reflect",
+                moduleCommandId: "cmd-proj",
+                moduleClient: {
+                    call: async (req: { body?: { arguments?: Record<string, unknown> } }) => {
+                        moduleCalls.push(req);
+                        return {};
+                    },
+                },
+            } as never,
+            client: {
+                backgroundSessionsAreHidden: true,
+                session: {
+                    list: mock(async () => ({ data: [] })),
+                    create: mock(async () => ({ data: { id: "reflect-proj-child" } })),
+                    prompt: mock(async () => ({})),
+                    messages: mock(async () => ({
+                        data: assistantMessages(
+                            `<learnings></learnings>\n<notes>\n  <note action="open" kind="aftermath">昨晚冲你发火，事后心里还不踏实。</note>\n</notes>`,
+                        ),
+                    })),
+                    delete: mock(async () => ({})),
+                },
+            } as never,
+        });
+        const opened = getOngoingNotes(database, PROJECT, { status: "active" }).find(
+            (note) => note.ongoingKind === "aftermath",
+        );
+        expect(opened?.ongoingKind).toBe("aftermath");
+        const episodeCall = moduleCalls.find(
+            (call) =>
+                call.body?.arguments?.category === "INTERACTION_EPISODE" &&
+                typeof call.body?.arguments?.content === "string" &&
+                call.body.arguments.content.includes(`[aftermath:#${String(opened!.id)}]`),
+        );
+        expect(episodeCall).toBeDefined();
+        expect(episodeCall?.body?.arguments?.command_id).toBe(
+            `cmd-proj:aftermath:${String(opened!.id)}`,
+        );
     });
 });

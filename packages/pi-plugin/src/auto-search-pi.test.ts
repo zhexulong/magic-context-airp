@@ -1325,7 +1325,7 @@ describe("scene-cue recall", () => {
 				delivered.indexOf("</world-state>"),
 			);
 			expect(delivered).toContain("(SEMANTIC_MEMORY)");
-			expect(delivered).toContain("默契喜好");
+			expect(delivered).not.toContain("默契喜好");
 			// At most two memories, and never a memory of a generic word in the same block.
 			expect(delivered.match(/^- #/gmu)?.length ?? 0).toBe(1);
 			process.stdout.write(`scene_cue_recall: ${delivered.slice(delivered.indexOf("<memory-recall>"))}\n`);
@@ -1509,7 +1509,6 @@ describe("scene-cue recall", () => {
 		const PROTOCOL_LITERALS = new Set([
 			"场景名词：",
 			"刚刚更新",
-			"（默契喜好：现场正好允许时安静照做，不必每次把这条规矩说出来，也不必先问要不要做）",
 		]);
 		const found = [
 			...code.join("\n").matchAll(/"([^"\n]*\p{Script=Han}[^"\n]*)"|`([^`\n]*\p{Script=Han}[^`\n]*)`/gu),
@@ -1991,7 +1990,7 @@ describe("reunion-greeting recall", () => {
 	const ANCHOR = "你给我起的小名叫阿星，只有下雨天这么叫。";
 	const TRIVIA = "今天下午修好了三把锄头。";
 	const EPISODE = "我们约好雨停了就去矿洞。";
-	const DIRECTION = "（轻声提起：";
+	const DIRECTION = "<memory-recall>";
 
 	function optionsFor(projectPath: string) {
 		return { ...baseOptions, projectPath, memoryDomain: "ongoing-interaction" as const };
@@ -2924,7 +2923,7 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 					sceneFresh: true,
 				},
 			});
-			expect(delivered).toContain("ONGOING_NOTE");
+			expect(delivered).toContain("<emotional-aftermath>");
 			expect(delivered).toContain(note.content);
 		} finally {
 			closeQuietly(db);
@@ -3000,7 +2999,7 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 					sceneFresh: true,
 				},
 			});
-			expect(delivered).toContain("ONGOING_NOTE");
+			expect(delivered).toContain("<emotional-aftermath>");
 			expect(delivered).toContain(note.content);
 		} finally {
 			closeQuietly(db);
@@ -3273,6 +3272,46 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 		}
 	});
 
+	it("recalls a conversational_follow_up note on a direct player question with recall intent", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-followup-question`;
+		const sid = sessionId("followup-question");
+		const note = addNote(db, "ongoing", {
+			projectPath,
+			content: "那部老电影说好改天一起看，别忙忘了。",
+			ongoingKind: "personal_thought",
+			triggerKind: "conversational_follow_up",
+			surfaceCondition: "老电影",
+			saveId: "447088730",
+		});
+		const question = "那部老电影说好一起看，你还记得吗？";
+		try {
+			const delivered = await deliver(
+				db,
+				sid,
+				projectPath,
+				userMessage(question, 1),
+				"entry-followup-question",
+				{
+					recallContext: {
+						triggers: ["player_input"],
+						cues: [],
+						weatherCues: [],
+						companionBusy: false,
+						playerText: question,
+						sceneCues: [],
+						sceneFresh: true,
+					},
+				},
+			);
+			expect(delivered).toContain(`- #${note.id} (ONGOING_NOTE)`);
+			expect(delivered).toContain("那部老电影");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("surfaces an unvoiced non-sensory personal_thought once per session on sunny casual chat and avoids nagging turn 2", async () => {
 		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
 		const db = createTestDb();
@@ -3426,7 +3465,8 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 					},
 				}),
 			});
-			expect(textOf(day2QuestionTurn)).not.toContain(aftermath.content);
+			expect(textOf(day2QuestionTurn)).toContain("<emotional-aftermath>");
+			expect(textOf(day2QuestionTurn)).toContain(aftermath.content);
 			expect(textOf(day2QuestionTurn)).not.toContain(thought.content);
 
 			await runAutoSearchHintForPi({
@@ -3451,6 +3491,7 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			expect(notesAfterTurn1.find((n) => n.id === aftermath.id)?.voicedSessionId).toBeNull();
 			expect(notesAfterTurn1.find((n) => n.id === thought.id)?.voicedSessionId).toBeNull();
 			expect(notesAfterTurn1.find((n) => n.id === workPlan.id)?.voicedSessionId).toBeNull();
+			expect(textOf(day2PresenceTurn)).toContain("<emotional-aftermath>");
 			expect(textOf(day2PresenceTurn)).toContain(aftermath.content);
 			expect(textOf(day2PresenceTurn)).not.toContain(workPlan.content);
 
@@ -3491,15 +3532,19 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 				}),
 			});
 			const notesAfterSpeaking = getOngoingNotes(db, projectPath);
-			expect(notesAfterSpeaking.find((n) => n.id === aftermath.id)?.voicedSessionId).toBe(sid);
+			expect(notesAfterSpeaking.find((n) => n.id === aftermath.id)?.voicedSessionId).toBeNull();
 			expect(notesAfterSpeaking.find((n) => n.id === thought.id)?.voicedSessionId).toBeNull();
-			expect(textOf(day2NextTurn)).toContain(thought.content);
+			// The volatile tail replays the unresolved aftermath even after a spoken callback;
+			// it is never muted by the old weak-bigram voicing heuristic.
+			expect(textOf(day2NextTurn)).toContain("<emotional-aftermath>");
+			expect(textOf(day2NextTurn)).toContain(aftermath.content);
+			expect(textOf(day2NextTurn)).toContain("stance: unresolved");
 		} finally {
 			closeQuietly(db);
 		}
 	});
 
-	it("does not voice an unresolved aftermath on a weak two-bigram overlap and waits for a genuine callback", async () => {
+	it("does not voice an unresolved aftermath on weak overlap or a callback and softens via reconcileRelationalStanceFromTurn on apology", async () => {
 		const { addNote, getOngoingNotes } = await import("@magic-context/core/features/magic-context/storage-notes");
 		const db = createTestDb();
 		const projectPath = `git:compose-${String(Date.now())}-aftermath-weak-mention`;
@@ -3533,6 +3578,7 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 				decisions: [],
 				options: optionsFor(projectPath, { recallContext: presenceRecall }),
 			});
+			expect(textOf(presenceTurn)).toContain("<emotional-aftermath>");
 			expect(textOf(presenceTurn)).toContain(aftermath.content);
 
 			const weakTurn = userMessage("今天风不错。", 1_000_000_030_000);
@@ -3575,9 +3621,44 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 					},
 				}),
 			});
-			expect(
-				getOngoingNotes(db, projectPath).find((note) => note.id === aftermath.id)?.voicedSessionId,
-			).toBe(sid);
+			const callbackNote = getOngoingNotes(db, projectPath).find(
+				(note) => note.id === aftermath.id,
+			);
+			expect(callbackNote?.voicedSessionId).toBeNull();
+			expect(callbackNote?.stanceState).toBe("unresolved");
+			expect(textOf(genuineTurn)).toContain("stance: unresolved");
+
+			const apologyTurn = userMessage("昨晚是我话说重了，对不起。", 1_000_000_050_000);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: [
+					presenceTurn,
+					assistantMessage("昨晚话也说得重。", 1_000_000_025_000),
+					weakTurn,
+					assistantMessage("昨晚你心里堵、话也冲，我心里也惦记着这口气顺没顺。", 1_000_000_035_000),
+					genuineTurn,
+					apologyTurn,
+				],
+				entryIds: ["u-presence", "a-weak", "u-weak", "a-genuine", "u-genuine", "u-apology"],
+				decisions: [],
+				options: optionsFor(projectPath, {
+					recallContext: {
+						...presenceRecall,
+						triggers: ["player_input"],
+						playerText: "昨晚是我话说重了，对不起。",
+					},
+				}),
+			});
+			const softenedNote = getOngoingNotes(db, projectPath).find(
+				(note) => note.id === aftermath.id,
+			);
+			expect(softenedNote?.voicedSessionId).toBeNull();
+			expect(softenedNote?.status).toBe("active");
+			expect(softenedNote?.stanceState).toBe("softened");
+			expect(softenedNote?.stanceEvidence).toContain("对不起");
+			expect(softenedNote?.stanceSourceTurnId).toBe("u-apology");
+			expect(textOf(apologyTurn)).toContain("stance: softened");
 		} finally {
 			closeQuietly(db);
 		}
@@ -3775,9 +3856,10 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 		const rainNote = addNote(db, "ongoing", {
 			projectPath,
 			content: "想端一壶新煮的热果茶给你焐手。",
-			ongoingKind: "aftermath",
+			ongoingKind: "personal_thought",
 			saveId: "447088730",
 			surfaceCondition: "下雨,雨天",
+			replaceActive: false,
 		} as never);
 
 		const embedSpy = spyOn(embedding, "embedTextForProject").mockImplementation(async (_p, text) => {
@@ -4219,6 +4301,82 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			);
 			expect(fallbackDelivered).toContain("<memory-recall>");
 			expect(fallbackDelivered).toContain(`- #${rainyTea.id} (SEMANTIC_MEMORY)`);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("surfaces at most one active personal_thought once per session on a fresh day_started morning even when scene cues do not match or the body is busy", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const db = createTestDb();
+		const projectPath = `git:morning-thought-${String(Date.now())}`;
+		const sid = sessionId("morning-thought");
+		const freshSid = sessionId("morning-thought-fresh");
+		const mineThought = addNote(db, "ongoing", {
+			projectPath,
+			content: "梦里还惦记着矿洞深处那道没走到的石阶。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+			surfaceCondition: "矿井,矿洞",
+		} as never);
+		const beachThought = addNote(db, "ongoing", {
+			projectPath,
+			content: "想找个傍晚去海边听听浪。",
+			ongoingKind: "personal_thought",
+			saveId: "447088730",
+			triggerKind: "conversational_follow_up",
+			surfaceCondition: "海边,沙滩",
+		} as never);
+		const nestedMorningFacts = [
+			"<world-state>",
+			"世界（revision 1，刚刚更新） 06:10（清晨）；1年第8天 春季；天气：晴天；位置: 农场；身体: 推进程序 [程序#1·5s] (余 3/4 步)",
+			"</world-state>",
+			"<world-facts>",
+			"- 06:10 新的一天：第 8 天",
+			"</world-facts>",
+		].join("\n");
+		const morningContext = {
+			recallContext: {
+				triggers: ["day_started"],
+				cues: ["农场"],
+				weatherCues: ["晴天"],
+				companionBusy: true,
+				playerText: "",
+				sceneCues: ["农场"],
+				sceneFresh: true,
+			},
+		};
+		try {
+			const morningTurn = userMessage(nestedMorningFacts, 1);
+			const delivered = await deliver(db, sid, projectPath, morningTurn, "entry-morning-1", morningContext);
+			const lines = delivered.match(/\(ONGOING_NOTE\)/gu) ?? [];
+			expect(lines.length, delivered).toBe(1);
+			expect(delivered.includes(mineThought.content) || delivered.includes(beachThought.content)).toBe(true);
+
+			const secondMidday = [
+				morningTurn,
+				assistantMessage("早。", 2),
+				userMessage("午安", 3),
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: secondMidday,
+				entryIds: ["entry-morning-1", "entry-a-1", "entry-midday-1"],
+				decisions: [],
+				options: optionsFor(projectPath, morningContext),
+			});
+			expect(textOf(secondMidday[2])).not.toContain("(ONGOING_NOTE)");
+
+			const freshDelivered = await deliver(
+				db,
+				freshSid,
+				projectPath,
+				userMessage(nestedMorningFacts, 1),
+				"entry-morning-fresh-1",
+				morningContext,
+			);
+			expect((freshDelivered.match(/\(ONGOING_NOTE\)/gu) ?? []).length).toBe(1);
 		} finally {
 			closeQuietly(db);
 		}

@@ -3401,6 +3401,29 @@ export const FORK_MIGRATIONS: readonly Migration[] = [
             ensureColumn(db, "notes", "surface_condition_embedding", "TEXT");
         },
     },
+    {
+        version: 10_008,
+        description: "aftermath stance state, actor, source turn, and reconciliation evidence",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "stance_state", "TEXT");
+            ensureColumn(db, "notes", "stance_actor", "TEXT");
+            ensureColumn(db, "notes", "stance_source_turn_id", "TEXT");
+            ensureColumn(db, "notes", "stance_evidence", "TEXT");
+            if (tableExists(db, "notes")) {
+                db.prepare(
+                    "UPDATE notes SET stance_state = 'unresolved' WHERE ongoing_kind = 'aftermath' AND status = 'active' AND (stance_state IS NULL OR stance_state = '')",
+                ).run();
+            }
+        },
+    },
+    {
+        version: 10_009,
+        description: "ongoing note trigger kind and embedding model id",
+        up(db: Database): void {
+            ensureColumn(db, "notes", "trigger_kind", "TEXT");
+            ensureColumn(db, "notes", "embedding_model_id", "TEXT");
+        },
+    },
 ];
 
 /** Everything that applies to this build: upstream's lane, then the fork's. */

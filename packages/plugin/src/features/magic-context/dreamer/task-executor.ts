@@ -224,6 +224,8 @@ export interface DreamTaskExecutorDeps {
     resolveReflectNoteContext?: (
         projectIdentity: string,
     ) => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
+    /** Read-only factual lived-game-experience summary for the reflect prompt when the Host provides one. */
+    resolveReflectWorldExperienceSummary?: (projectIdentity: string) => string | null;
     moduleClient?: ClassifyModuleClient & {
         authorityStatus?: (args: {
             context_store_uuid: string;
@@ -1327,6 +1329,10 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 const memoryBefore = getMemoryCountsByStatus(db, projectIdentity);
                 const readFriction = deps.readReflectFrictionSummary;
                 const resolveNoteCtx = deps.resolveReflectNoteContext;
+                const resolveWorldExperience = deps.resolveReflectWorldExperienceSummary;
+                const worldExperienceSummary = resolveWorldExperience
+                    ? resolveWorldExperience(projectIdentity)
+                    : undefined;
                 await runReflectTask({
                     db,
                     projectIdentity,
@@ -1345,6 +1351,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                     resolveNoteContext: resolveNoteCtx
                         ? () => resolveNoteCtx(projectIdentity)
                         : undefined,
+                    worldExperienceSummary,
                     model: config.model,
                     fallbackModels: config.fallbackModels,
                     language: config.language ?? deps.language,

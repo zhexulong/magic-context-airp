@@ -171,6 +171,8 @@ interface ProjectRegistration {
     resolveReflectNoteContext?: (
         projectIdentity: string,
     ) => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
+    /** Read-only factual lived-game-experience summary for the reflect prompt when the Host provides one. */
+    resolveReflectWorldExperienceSummary?: (projectIdentity: string) => string | null;
     onDreamerProgress?: (progress: DreamTaskProgress | null, completedTask?: DreamTaskName) => void;
     moduleClient?: ClassifyModuleClient & {
         authorityStatus?: (args: {
@@ -739,6 +741,7 @@ async function sweepProject(
             transformMode: reg.transformMode,
             readReflectFrictionSummary: reg.readReflectFrictionSummary,
             resolveReflectNoteContext: reg.resolveReflectNoteContext,
+            resolveReflectWorldExperienceSummary: reg.resolveReflectWorldExperienceSummary,
             moduleClient: reg.moduleClient,
             onProgress: (progress, completedTask) =>
                 reg.onDreamerProgress?.(progress, completedTask),

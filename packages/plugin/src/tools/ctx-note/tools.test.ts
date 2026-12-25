@@ -5,6 +5,11 @@ import {
     __wakePlaneTest,
     WAKE_PLANE_CAPABILITY,
 } from "../../features/magic-context/smart-notes/wake-plane";
+import {
+    clearActiveRelationalStance,
+    getActiveRelationalStance,
+    setActiveRelationalStance,
+} from "../../features/magic-context/storage-notes";
 import { Database } from "../../shared/sqlite";
 import { createCtxNoteTools } from "./tools";
 
@@ -34,7 +39,17 @@ function createTestDb(): Database {
       compiled_at INTEGER,
       compile_status TEXT,
       harness TEXT NOT NULL DEFAULT 'opencode',
-      anchor_ordinal INTEGER
+      anchor_ordinal INTEGER,
+      ongoing_kind TEXT,
+      save_id TEXT,
+      written_at_total_days INTEGER,
+      trigger_kind TEXT,
+      surface_condition_embedding TEXT,
+      embedding_model_id TEXT,
+      stance_state TEXT,
+      stance_actor TEXT,
+      stance_source_turn_id TEXT,
+      stance_evidence TEXT
     );
     CREATE TABLE message_history_index (
       session_id TEXT PRIMARY KEY,
@@ -94,6 +109,47 @@ describe("createCtxNoteTools", () => {
         ).toContain("Saved session note");
         expect(db.prepare("SELECT content FROM notes").get()).toEqual({ content: "shared" });
         expect(moduleCalls).toBe(0);
+    });
+
+    it("clears the active relational stance slot when ctx_note reconciles an aftermath note", async () => {
+        const continuity = "gamebuddy:companion:continuity:cont-1";
+        const continuityId = "cont-1";
+        const sessionId = "ses-note";
+        const localTools = createCtxNoteTools({
+            db,
+            resolveProjectPath: () => continuity,
+        });
+        const now = Date.now();
+        db.prepare(
+            `INSERT INTO notes
+                (type, status, content, project_path, created_at, updated_at, ongoing_kind, save_id, stance_state)
+             VALUES ('ongoing', 'active', ?, ?, ?, ?, 'aftermath', 'save_a', 'unresolved')`,
+        ).run("昨晚话赶话冲了你，我心里还堵着", continuity, now, now);
+        setActiveRelationalStance(sessionId, "unresolved", [continuity, continuityId]);
+        expect(getActiveRelationalStance(sessionId)).toBe("unresolved");
+        expect(getActiveRelationalStance(continuityId)).toBe("unresolved");
+
+        try {
+            const result = await localTools.ctx_note.execute(
+                {
+                    action: "dismiss",
+                    note_ids: [1],
+                    content: "昨晚是我话说重了，对不起，我们和好了。",
+                },
+                toolContext(sessionId),
+            );
+            expect(result).toContain("Note #1 dismissed (reconciled).");
+            expect(getActiveRelationalStance(sessionId)).toBe("none");
+            expect(getActiveRelationalStance(continuityId)).toBe("none");
+            expect(getActiveRelationalStance(continuity)).toBe("none");
+            expect(
+                db.prepare("SELECT status, stance_state FROM notes WHERE id = 1").get(),
+            ).toEqual({ status: "dismissed", stance_state: "reconciled" });
+        } finally {
+            clearActiveRelationalStance(sessionId);
+            clearActiveRelationalStance(continuityId);
+            clearActiveRelationalStance(continuity);
+        }
     });
 
     it("writes and reads session notes", async () => {

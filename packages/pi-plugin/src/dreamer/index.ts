@@ -98,6 +98,8 @@ export interface PiDreamerOptions {
 	resolveReflectNoteContext?: (
 		projectIdentity: string,
 	) => Readonly<{ saveId?: string | null; totalDays?: number | null }>;
+	/** Read-only factual lived-game-experience summary for the reflect prompt when the Host provides one. */
+	resolveReflectWorldExperienceSummary?: (projectIdentity: string) => string | null;
 	/**
 	 * G5: fired after dreamer publishes content that may affect
 	 * <project-docs>, <user-profile>, or <key-files>. Implementation
@@ -350,6 +352,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		ensureRegistered: ensureProjectRegisteredFromPiDirectory,
 		readReflectFrictionSummary: opts.readReflectFrictionSummary,
 		resolveReflectNoteContext: opts.resolveReflectNoteContext,
+		resolveReflectWorldExperienceSummary: opts.resolveReflectWorldExperienceSummary,
 		// Pi retrospectives read JSONL messages and context.db activity, not
 		// OpenCode's message store. Scheduled and manual runs use this provider.
 		retrospectiveRawProvider: () =>
@@ -450,6 +453,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				mural,
 				readReflectFrictionSummary: manualOpts.readReflectFrictionSummary,
 				resolveReflectNoteContext: manualOpts.resolveReflectNoteContext,
+				resolveReflectWorldExperienceSummary: manualOpts.resolveReflectWorldExperienceSummary,
 			}),
 			task,
 		});

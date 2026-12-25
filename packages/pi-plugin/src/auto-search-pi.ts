@@ -53,7 +53,13 @@ import {
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, recallHighImportanceMemoryForCues, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
-import { getOngoingNotes, voiceNote, type Note } from "@magic-context/core/features/magic-context/storage-notes";
+import {
+	getActiveAftermathNote,
+	getOngoingNotes,
+	reconcileRelationalStanceFromTurn,
+	voiceNote,
+	type Note,
+} from "@magic-context/core/features/magic-context/storage-notes";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type {
@@ -95,7 +101,10 @@ import { sessionLog } from "@magic-context/core/shared/logger";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	emitMemoryRecallObservation,
+	getRegisteredSessionSurface,
 	getTurnRecallContext,
+	setActiveRelationalStance,
+	type RelationalStance,
 	type TurnRecallContext,
 } from "./tavern-narrative-gate-marker";
 
@@ -127,6 +136,8 @@ export interface PiAutoSearchOptions {
 	wordRules?: CavemanWordRules;
 	/** Structured turn metadata pushed by Host, avoiding regex parsing of localized prose. */
 	recallContext?: TurnRecallContext;
+	/** Explicit product surface for surface-specific recall wording when known. */
+	surface?: "game" | "chat";
 }
 
 const ONGOING_INLINE_MAX_MEMORIES = 3;
@@ -232,12 +243,13 @@ function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: n
 	return intentText.length >= minPromptChars;
 }
 
-const SENSORY_NEGATION_CLAUSE_PATTERN = /(?:没(?:有)?|别|不要|不去|别去|算了|取消|不是|并非|勿)/u;
+const SENSORY_NEGATION_CLAUSE_PATTERN =
+	/(?:没(?:有)?|别|不(?![错赖好多])|不要|不去|别去|算了|取消|关闭|关门|停业|不是|并非|勿|未)/u;
 const ONGOING_NOTE_MAX_SURFACES_PER_SESSION = 4;
 
 function stripNegatedClauses(text: string): string {
 	const kept: string[] = [];
-	for (const rawClause of text.split(/[,，。！？!?；;\n]+/u)) {
+	for (const rawClause of text.split(/[,，。！？!?；;、:：\n]+/u)) {
 		const clause = rawClause.trim();
 		if (clause.length === 0 || SENSORY_NEGATION_CLAUSE_PATTERN.test(clause)) continue;
 		kept.push(clause);
@@ -356,12 +368,139 @@ function sensoryRecallSourceText(messages: readonly AgentMessage[], currentRawTe
 	return currentRawText;
 }
 
+const EMOTIONAL_AFTERMATH_TAG_OPEN = "<emotional-aftermath>";
+const EMOTIONAL_AFTERMATH_TAG_CLOSE = "</emotional-aftermath>";
+const APOLOGY_OR_EXPLANATION_PATTERN =
+	/(?:对不起|抱歉|对不住|赔(?:个)?不是|道歉|我错了|是我不好|我不该|不该那样|说重了|冲昏头|太冲|不是故意|原谅我|别生气|别往心里去|听我解释|想解释|其实(?:昨晚|昨天|那天)|昨晚(?:我)?(?:不是|只是|因为|太累|心情不好|急了)|sorry|apologiz|my fault|i shouldn'?t|didn'?t mean|forgive me|let me explain)/iu;
+
+function activeSaveIdForNotes(): string | null {
+	return process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+}
+
+function continuityIdFromProjectPath(projectPath: string): string | null {
+	const marker = ":continuity:";
+	const index = projectPath.lastIndexOf(marker);
+	if (index < 0) return null;
+	const value = projectPath.slice(index + marker.length).trim();
+	return value.length > 0 ? value : null;
+}
+
+function stanceFromAftermathNote(note: Note | null): RelationalStance {
+	if (note === null) return "none";
+	return note.stanceState === "softened" ? "softened" : "unresolved";
+}
+
+function syncActiveRelationalStance(
+	db: Database,
+	sessionId: string,
+	projectPath: string,
+): { note: Note | null; stance: RelationalStance } {
+	const saveId = activeSaveIdForNotes();
+	const note = getActiveAftermathNote(
+		db,
+		projectPath,
+		saveId === null ? {} : { saveId },
+	);
+	const stance = stanceFromAftermathNote(note);
+	const continuityId = continuityIdFromProjectPath(projectPath);
+	setActiveRelationalStance(sessionId, stance, continuityId === null ? undefined : [continuityId]);
+	return { note, stance };
+}
+
+function maybeSoftenAftermathFromPlayerTurn(args: {
+	db: Database;
+	projectPath: string;
+	note: Note | null;
+	playerText: string;
+	sourceTurnId: string;
+}): Note | null {
+	if (args.note === null || args.note.ongoingKind !== "aftermath") return args.note;
+	if (stanceFromAftermathNote(args.note) !== "unresolved") return args.note;
+	const text = args.playerText.trim();
+	if (text.length === 0 || !APOLOGY_OR_EXPLANATION_PATTERN.test(text)) return args.note;
+	const result = reconcileRelationalStanceFromTurn(args.db, {
+		projectPath: args.projectPath,
+		noteId: args.note.id,
+		to: "softened",
+		actor: "player",
+		sourceTurnId: args.sourceTurnId,
+		evidence: text.slice(0, 240),
+	});
+	return result.ok && result.note !== null ? result.note : args.note;
+}
+
+function resolveTurnSurface(args: {
+	sessionId: string;
+	options: PiAutoSearchOptions;
+	turnContext: TurnRecallContext | undefined;
+	rawPartsText: string;
+}): "game" | "chat" {
+	if (args.turnContext?.surface === "chat" || args.turnContext?.surface === "game") {
+		return args.turnContext.surface;
+	}
+	if (args.options.surface === "chat" || args.options.surface === "game") {
+		return args.options.surface;
+	}
+	const registered = getRegisteredSessionSurface(args.sessionId);
+	if (registered !== null) return registered;
+	const envSurface = process.env.GAMEBUDDY_SURFACE?.trim().toLowerCase();
+	if (envSurface === "chat" || envSurface === "game") return envSurface;
+	if (args.turnContext !== undefined) return "game";
+	if (/<world-(?:state|facts)>/iu.test(args.rawPartsText)) return "game";
+	return "chat";
+}
+
+function buildEmotionalAftermathBlock(note: Note, _surface: "game" | "chat"): string {
+	const stance = stanceFromAftermathNote(note);
+	const content = note.content.replace(/\s+/gu, " ").trim().slice(0, 220);
+	return `${EMOTIONAL_AFTERMATH_TAG_OPEN}\nstance: ${stance}\n- #${String(note.id)} (EMOTIONAL_AFTERMATH): ${content}\n${EMOTIONAL_AFTERMATH_TAG_CLOSE}`;
+}
+
+function extractEmotionalAftermathBlock(text: string): string {
+	const start = text.indexOf(EMOTIONAL_AFTERMATH_TAG_OPEN);
+	if (start < 0) return "";
+	const end = text.indexOf(EMOTIONAL_AFTERMATH_TAG_CLOSE, start);
+	if (end < 0) return "";
+	return text.slice(start, end + EMOTIONAL_AFTERMATH_TAG_CLOSE.length);
+}
+
+function emitReplayObservationsForDecision(
+	sessionId: string,
+	messageId: string,
+	text: string,
+): void {
+	const emotional = extractEmotionalAftermathBlock(text);
+	if (emotional.length > 0) {
+		emitMemoryRecallObservation(sessionId, {
+			messageId,
+			mode: "emotional_aftermath",
+			text: emotional,
+		});
+	}
+	const remaining = emotional.length > 0 ? text.replace(emotional, "").trim() : text;
+	if (remaining.length === 0) return;
+	if (text.includes("<memory-recall>")) {
+		emitMemoryRecallObservation(sessionId, {
+			messageId,
+			mode: reunionVoicedSessions.has(sessionId) ? "reunion_greeting" : "ongoing_fts5",
+			text: remaining,
+		});
+	} else if (text.includes("<ctx-search-hint>")) {
+		emitMemoryRecallObservation(sessionId, {
+			messageId,
+			mode: "unified_hint",
+			text: remaining,
+		});
+	}
+}
+
 function noteWasSpokenToPlayer(
 	note: Note,
 	messages: readonly AgentMessage[],
 	wasSurfacedInSession: boolean,
 	firstSurfacedIndex: number | undefined,
 ): boolean {
+	if (note.ongoingKind === "aftermath") return false;
 	if (!wasSurfacedInSession) return false;
 	const spoken = assistantSpokenTextAfterIndex(
 		messages,
@@ -370,8 +509,7 @@ function noteWasSpokenToPlayer(
 	if (spoken.length === 0) return false;
 	const tokens = noteMentionTokens(note.content);
 	if (tokens.length === 0) return false;
-	const threshold =
-		tokens.length <= 2 ? tokens.length : note.ongoingKind === "aftermath" ? 3 : 2;
+	const threshold = tokens.length <= 2 ? tokens.length : 2;
 	let hits = 0;
 	for (const token of tokens) {
 		if (spoken.includes(token.toLowerCase())) {
@@ -465,9 +603,10 @@ function collectUnvoicedOngoingNotesForSave(args: {
 	messages: readonly AgentMessage[];
 	surfaceState?: SessionOngoingSurfaceState;
 }): Note[] {
-	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+	const activeSaveId = activeSaveIdForNotes();
 	const active = getOngoingNotes(args.db, args.projectPath, {}).filter(
-		(note) => note.voicedSessionId !== args.sessionId,
+		(note) =>
+			note.ongoingKind !== "aftermath" && note.voicedSessionId !== args.sessionId,
 	);
 	const surfaceState =
 		args.surfaceState ?? collectSessionOngoingSurfaceState(args.db, args.sessionId, args.messages);
@@ -498,15 +637,11 @@ function collectUnvoicedOngoingNotesForSave(args: {
 }
 
 function pickFallbackUnvoicedOngoingNote(notes: readonly Note[], excludeIds: ReadonlySet<number>): Note | undefined {
-	const candidates = notes.filter(
+	return notes.find(
 		(note) =>
 			!excludeIds.has(note.id) &&
 			note.surfaceCondition === null &&
-			(note.ongoingKind === "aftermath" || note.ongoingKind === "personal_thought"),
-	);
-	return (
-		candidates.find((note) => note.ongoingKind === "aftermath") ??
-		candidates.find((note) => note.ongoingKind === "personal_thought")
+			note.ongoingKind === "personal_thought",
 	);
 }
 
@@ -551,6 +686,338 @@ function cosineSimilarityVectors(a: Float32Array, b: Float32Array): number {
 	}
 	const denom = Math.sqrt(normA) * Math.sqrt(normB);
 	return denom > 0 ? dot / denom : 0;
+}
+
+const ONGOING_TURN_RECALL_MAX_ITEMS = 3;
+const ONGOING_EMBED_TIMEOUT_MS = 180;
+const ONGOING_SEMANTIC_COSINE_MIN = 0.5;
+const ONGOING_LEXICAL_CANDIDATE_MIN = 0.3;
+const ONGOING_FOLLOW_UP_BASE_SCORE = 0.3;
+const ONGOING_GENERIC_NOTE_BASE_SCORE = 0.22;
+const ONGOING_FOLLOW_UP_URGENT_PATTERN =
+	/(?:收|种|买|卖|做|拿|放|打|挖|砍|钓|浇|喂|修|搬|送|查|找|清|整理|锄|播|采|摘|砍树|锄地|浇水|播种|收获|采摘|交付|做饭|煮饭)/u;
+
+function ongoingClauses(text: string): string[] {
+	return text
+		.split(/[,，。！？!?；;、:：\n]+/u)
+		.map((clause) => clause.trim())
+		.filter((clause) => clause.length > 0);
+}
+
+function isNegatedOngoingClause(clause: string): boolean {
+	return SENSORY_NEGATION_CLAUSE_PATTERN.test(clause);
+}
+
+function meaningfulOngoingText(text: string): string {
+	return ongoingClauses(text)
+		.filter((clause) => !isNegatedOngoingClause(clause))
+		.join(" ");
+}
+
+function cjkBigramsOf(text: string): Set<string> {
+	const chars = [...text].filter((ch) => /\p{Script=Han}/u.test(ch));
+	const grams = new Set<string>();
+	for (let index = 0; index + 1 < chars.length; index += 1) {
+		grams.add(chars.slice(index, index + 2).join(""));
+	}
+	return grams;
+}
+
+function cjkCharsOf(text: string): Set<string> {
+	return new Set([...text].filter((ch) => /\p{Script=Han}/u.test(ch)));
+}
+
+function asciiWordsOf(text: string): Set<string> {
+	const words = new Set<string>();
+	for (const match of text.toLowerCase().matchAll(/[a-z0-9_]{2,}/gu)) {
+		words.add(match[0]);
+	}
+	return words;
+}
+
+const ONGOING_SIGNIFICANT_CHAR_STOPSET = new Set([
+	..."的一是在有我你他她它们了个这那着过也都很更只就还又才没不别什么哪谁怎吗呢啊吧嘛呀么",
+]);
+
+function sharesSignificantText(clause: string, candidateText: string): boolean {
+	const clauseLower = clause.toLowerCase();
+	const candidateLower = candidateText.toLowerCase();
+	const clauseBigrams = cjkBigramsOf(clauseLower);
+	const candidateBigrams = cjkBigramsOf(candidateLower);
+	for (const gram of clauseBigrams) {
+		if (candidateBigrams.has(gram)) return true;
+	}
+	const clauseWords = asciiWordsOf(clauseLower);
+	const candidateWords = asciiWordsOf(candidateLower);
+	for (const word of clauseWords) {
+		if (candidateWords.has(word)) return true;
+	}
+	const clauseChars = cjkCharsOf(clauseLower);
+	const candidateChars = cjkCharsOf(candidateLower);
+	let sharedChars = 0;
+	for (const ch of clauseChars) {
+		if (!ONGOING_SIGNIFICANT_CHAR_STOPSET.has(ch) && candidateChars.has(ch)) {
+			sharedChars += 1;
+		}
+	}
+	return sharedChars >= 2;
+}
+
+/** Polarity guard: a negated player clause must not positively match an affirmative note it names. */
+function polarityConflict(queryText: string, candidateText: string): boolean {
+	if (queryText.trim().length === 0 || candidateText.trim().length === 0) return false;
+	const candidateClauses = ongoingClauses(candidateText);
+	for (const clause of ongoingClauses(queryText)) {
+		if (!isNegatedOngoingClause(clause)) continue;
+		const sharedClauses = candidateClauses.filter((candidateClause) =>
+			sharesSignificantText(clause, candidateClause),
+		);
+		if (sharedClauses.length > 0) {
+			if (sharedClauses.some((candidateClause) => !isNegatedOngoingClause(candidateClause))) {
+				return true;
+			}
+			continue;
+		}
+		if (
+			sharesSignificantText(clause, candidateText) &&
+			!isNegatedOngoingClause(candidateText)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+const CHINESE_DIGITS: Readonly<Record<string, number>> = Object.freeze({
+	零: 0,
+	一: 1,
+	二: 2,
+	两: 2,
+	三: 3,
+	四: 4,
+	五: 5,
+	六: 6,
+	七: 7,
+	八: 8,
+	九: 9,
+});
+
+function parseOngoingNumber(raw: string): number | null {
+	if (/^\d+$/u.test(raw)) return Number.parseInt(raw, 10);
+	let total = 0;
+	let current = 0;
+	let seen = false;
+	for (const ch of raw) {
+		if (ch === "十") {
+			total += (current || 1) * 10;
+			current = 0;
+			seen = true;
+		} else if (ch === "百") {
+			total += (current || 1) * 100;
+			current = 0;
+			seen = true;
+		} else if (ch === "千") {
+			total += (current || 1) * 1000;
+			current = 0;
+			seen = true;
+		} else if (ch in CHINESE_DIGITS) {
+			current = CHINESE_DIGITS[ch]!;
+			seen = true;
+		} else {
+			return null;
+		}
+	}
+	return seen ? total + current : null;
+}
+
+interface OngoingTemporalDescriptor {
+	kind: "year" | "month" | "day" | "hour" | "weekday" | "ordinal" | "count";
+	value: number;
+}
+
+interface OngoingTemporalReading {
+	descriptors: OngoingTemporalDescriptor[];
+	periods: Set<string>;
+}
+
+const ONGOING_NUM = "(?:\\d+|[零一二两三四五六七八九十百千]+)";
+const ONGOING_PART_OF_DAY: Readonly<Record<string, string>> = Object.freeze({
+	凌晨: "morning",
+	清晨: "morning",
+	早上: "morning",
+	上午: "morning",
+	中午: "noon",
+	下午: "afternoon",
+	傍晚: "evening",
+	晚上: "evening",
+	夜里: "evening",
+	深夜: "evening",
+});
+const ONGOING_WEEKDAYS: Readonly<Record<string, number>> = Object.freeze({
+	一: 1,
+	二: 2,
+	三: 3,
+	四: 4,
+	五: 5,
+	六: 6,
+	日: 7,
+	天: 7,
+	1: 1,
+	2: 2,
+	3: 3,
+	4: 4,
+	5: 5,
+	6: 6,
+	7: 7,
+});
+
+function extractOngoingTemporalReading(text: string): OngoingTemporalReading {
+	const descriptors: OngoingTemporalDescriptor[] = [];
+	const add = (kind: OngoingTemporalDescriptor["kind"], raw: string | undefined): void => {
+		if (raw === undefined) return;
+		const value = parseOngoingNumber(raw);
+		if (value !== null) descriptors.push({ kind, value });
+	};
+	const patterns: Array<[OngoingTemporalDescriptor["kind"], RegExp]> = [
+		["year", new RegExp(`(${ONGOING_NUM})\\s*年`, "gu")],
+		["month", new RegExp(`(${ONGOING_NUM})\\s*月`, "gu")],
+		["day", new RegExp(`(${ONGOING_NUM})\\s*(?:日|号)`, "gu")],
+		["hour", new RegExp(`(${ONGOING_NUM})\\s*(?:点|时)`, "gu")],
+		["ordinal", new RegExp(`第\\s*(${ONGOING_NUM})`, "gu")],
+		[
+			"count",
+			new RegExp(`(${ONGOING_NUM})\\s*(?:只|个|杯|次|条|块|颗|株|位|份|碗)`, "gu"),
+		],
+	];
+	for (const [kind, pattern] of patterns) {
+		for (const match of text.matchAll(pattern)) add(kind, match[1]);
+	}
+	for (const match of text.matchAll(/(?:周|星期)\s*([一二三四五六日天1-7])/gu)) {
+		const value = ONGOING_WEEKDAYS[match[1] ?? ""];
+		if (value !== undefined) descriptors.push({ kind: "weekday", value });
+	}
+	const periods = new Set<string>();
+	for (const match of text.matchAll(/凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|夜里|深夜/gu)) {
+		const part = ONGOING_PART_OF_DAY[match[0]];
+		if (part !== undefined) periods.add(part);
+	}
+	return { descriptors, periods };
+}
+
+/** Numeric/date guard: "一月二号" never matches "二月一号", nor "十点" "十二点". */
+function dateNumberConflict(queryText: string, candidateText: string): boolean {
+	const query = extractOngoingTemporalReading(queryText);
+	const candidate = extractOngoingTemporalReading(candidateText);
+	if (query.descriptors.length > 0 && candidate.descriptors.length > 0) {
+		for (const kind of ["year", "month", "day", "hour", "weekday", "ordinal", "count"] as const) {
+			const q = query.descriptors.filter((entry) => entry.kind === kind).map((entry) => entry.value);
+			const c = candidate.descriptors
+				.filter((entry) => entry.kind === kind)
+				.map((entry) => entry.value);
+			if (q.length > 0 && c.length > 0 && !q.some((value) => c.includes(value))) {
+				return true;
+			}
+		}
+	}
+	if (query.periods.size > 0 && candidate.periods.size > 0) {
+		let overlap = false;
+		for (const part of query.periods) {
+			if (candidate.periods.has(part)) overlap = true;
+		}
+		if (!overlap) return true;
+	}
+	return false;
+}
+
+function lexicalOverlapScore(query: string, candidate: string): number {
+	const queryText = query.trim();
+	const candidateText = candidate.trim();
+	if (queryText.length === 0 || candidateText.length === 0) return 0;
+	if (dateNumberConflict(queryText, candidateText) || polarityConflict(queryText, candidateText)) {
+		return 0;
+	}
+	const cjk = cjkOverlapDice(queryText, candidateText);
+	const queryWords = asciiWordsOf(queryText);
+	const candidateWords = asciiWordsOf(candidateText);
+	let ascii = 0;
+	if (queryWords.size > 0 && candidateWords.size > 0) {
+		let shared = 0;
+		for (const word of queryWords) if (candidateWords.has(word)) shared += 1;
+		ascii = (2 * shared) / (queryWords.size + candidateWords.size);
+	}
+	const contains =
+		(queryText.length >= 2 && candidateText.toLowerCase().includes(queryText.toLowerCase())) ||
+		(candidateText.length >= 2 && queryText.toLowerCase().includes(candidateText.toLowerCase()))
+			? 0.75
+			: 0;
+	return Math.max(cjk, ascii, contains);
+}
+
+interface ParsedRecallLine {
+	line: string;
+	id: number;
+	category: string;
+	content: string;
+}
+
+function parseRecallPayloadLines(payload: string): ParsedRecallLine[] {
+	const inner = payload
+		.trim()
+		.replace(/^<memory-recall>\s*/u, "")
+		.replace(/\s*<\/memory-recall>$/u, "");
+	const parsed: ParsedRecallLine[] = [];
+	for (const raw of inner.split("\n")) {
+		const line = raw.trim();
+		if (line.length === 0) continue;
+		const match = /^- #(\d+) \(([^)]+)\): ([\s\S]*)$/u.exec(line);
+		if (match === null) continue;
+		parsed.push({
+			line,
+			id: Number.parseInt(match[1] ?? "", 10),
+			category: (match[2] ?? "").trim(),
+			content: (match[3] ?? "").trim(),
+		});
+	}
+	return parsed;
+}
+
+function stripRecallDirection(content: string): string {
+	return content
+		.replaceAll(SCENE_CUE_BEHAVIOUR_DIRECTION, "")
+		.replaceAll(REUNION_RECALL_DIRECTION, "")
+		.replaceAll(WORLD_DRIVE_RECALL_DIRECTION, "")
+		.replace(/（心里正惦记着[\s\S]*?）$/u, "")
+		.trim();
+}
+
+function buildOngoingRecallBlock(lines: readonly string[]): string {
+	if (lines.length === 0) return "";
+	return `\n\n<memory-recall>\n${lines.join("\n")}\n</memory-recall>`;
+}
+
+function withOngoingEmbedTimeout<T>(promise: Promise<T | null>, ms: number): Promise<T | null> {
+	return new Promise((resolve) => {
+		let settled = false;
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			resolve(null);
+		}, ms);
+		promise.then(
+			(value) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve(value);
+			},
+			() => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve(null);
+			},
+		);
+	});
 }
 
 function extractPlayerCueTerms(playerText: string): readonly string[] {
@@ -963,8 +1430,7 @@ const SCENE_CUE_RECALL_CATEGORIES: ReadonlySet<SceneCueMemoryCategory> =
  * is the only thing this breed renders, so the direction is not conditional on the category - one gate decides both.
  * </p>
  */
-const SCENE_CUE_BEHAVIOUR_DIRECTION =
-	"（默契喜好：现场正好允许时安静照做，不必每次把这条规矩说出来，也不必先问要不要做）";
+const SCENE_CUE_BEHAVIOUR_DIRECTION = "";
 
 /**
  * EVERY REASON THE SCENE-CUE LANE CAN DECIDE NOT TO INJECT: the union a trace reads instead of silence.
@@ -1261,8 +1727,8 @@ const REUNION_GREETING_TAIL_IS_A_QUESTION = /[?？]\s*$|(?:吗|呢|么)[!！。.
 const REUNION_MIN_IMPORTANCE = 75;
 /** The whole rendered block, tags included. */
 const REUNION_MAX_CHARS = 360;
-const REUNION_RECALL_DIRECTION =
-	"（轻声提起：用你自己的日常口吻自然带一句，别照念记忆原文或拆成正反条件；只在这次碰面开头提这一次，不必反复说，也不必问对方还记不记得）";
+const REUNION_RECALL_DIRECTION = "";
+const reunionVoicedSessions = new Set<string>();
 
 /**
  * How the reunion lane reads: the payload it may append, or the named reason it has none.
@@ -1346,11 +1812,8 @@ export function isGreetingSmallTalkStatement(text: string): boolean {
 	return !GREETING_SMALL_TALK_TOPIC.test(tail) && !REUNION_GREETING_TAIL_IS_A_QUESTION.test(tail);
 }
 
-function reunionAlreadyVoiced(db: Database, sessionId: string): boolean {
-	return getAutoSearchHintDecisions(db, sessionId).some(
-		(decision) =>
-			decision.decision === "hint" && decision.text.includes(REUNION_RECALL_DIRECTION),
-	);
+function reunionAlreadyVoiced(_db: Database, sessionId: string): boolean {
+	return reunionVoicedSessions.has(sessionId);
 }
 
 /**
@@ -1398,9 +1861,13 @@ function composeReunionGreetingRecall(
 			memories: 1,
 		};
 	}
-	const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+	const activeSaveId = activeSaveIdForNotes();
 	const unvoiced = getOngoingNotes(args.db, args.projectPath, { saveId: activeSaveId }).filter(
-		(note) => note.voicedSessionId !== args.sessionId && note.surfaceCondition === null,
+		(note) =>
+			note.ongoingKind !== "aftermath" &&
+			note.triggerKind !== "conversational_follow_up" &&
+			note.voicedSessionId !== args.sessionId &&
+			note.surfaceCondition === null,
 	);
 	const pickedNote = unvoiced.length > 0 ? unvoiced[unvoiced.length - 1] : undefined;
 	if (pickedNote !== undefined) {
@@ -1580,8 +2047,7 @@ function extractWorldDriveRecallCues(rawText: string): string[] {
 
 const WORLD_DRIVE_MIN_IMPORTANCE = 50;
 const WORLD_DRIVE_MAX_CHARS = 360;
-const WORLD_DRIVE_RECALL_DIRECTION =
-	"（此刻没在忙，若觉得合景就顺口自然带一句，别宣称‘我记得你说过’，也别硬提或照念原文）";
+const WORLD_DRIVE_RECALL_DIRECTION = "";
 
 function buildWorldDriveRecallBlock(memory: { id: number; category: string; content: string }): string {
 	const head = `- #${memory.id} (${memory.category}): `;
@@ -1594,6 +2060,588 @@ function buildWorldDriveRecallBlock(memory: { id: number; category: string; cont
 	const content = memory.content.replace(/\s+/gu, " ").trim();
 	const text = content.length <= room ? content : `${content.slice(0, Math.max(0, room - 1))}…`;
 	return `${SCENE_CUE_RECALL_OPEN}${head}${text}${WORLD_DRIVE_RECALL_DIRECTION}${SCENE_CUE_RECALL_CLOSE}`;
+}
+
+type OngoingRecallSource = "scene" | "reunion" | "memory" | "history" | "world" | "note" | "follow_up";
+
+type OngoingRecallCandidate = {
+	key: string;
+	id: number;
+	category: string;
+	line: string;
+	scoreText: string;
+	source: OngoingRecallSource;
+	sources: Set<OngoingRecallSource>;
+	score: number;
+	priority: number;
+	voicedOngoingNoteId?: number;
+};
+
+export interface SelectOngoingTurnRecallArgs {
+	db: Database;
+	sessionId: string;
+	projectPath: string;
+	rawPartsText: string;
+	messages: readonly AgentMessage[];
+	options: PiAutoSearchOptions;
+	turnContext: TurnRecallContext | undefined;
+	intentText: string;
+	hasRecallIntent: boolean;
+	hasPriorConversationOrHint: boolean;
+	companionBusy: boolean;
+	busyAllowsProactiveRecall: boolean;
+	unvoicedPool: readonly Note[];
+	surfaceState: SessionOngoingSurfaceState;
+	envTerms?: readonly string[];
+	playerTerms: readonly string[];
+	cleanPlayerCueText: string;
+	playerRawText: string;
+	semanticQueryReady: boolean;
+	activeModelId: string | null;
+}
+
+export interface OngoingTurnRecallSelection {
+	payload: string;
+	selected: readonly OngoingRecallCandidate[];
+	scene: SceneCueOutcome;
+	reunion: ReunionOutcome;
+}
+
+function isFreshMorningDayStartedTurn(args: {
+	rawPartsText: string;
+	turnContext: TurnRecallContext | undefined;
+	intentText: string;
+	hasRecallIntent: boolean;
+}): boolean {
+	if (args.hasRecallIntent) return false;
+	if (/<execution-result>/iu.test(args.rawPartsText)) return false;
+	const triggers = args.turnContext?.triggers ?? [];
+	const dayStarted =
+		triggers.includes("day_started") || detectWorldArrivalOrDayCueTurn(args.rawPartsText) === "day_started";
+	if (!dayStarted) return false;
+	const playerText =
+		args.turnContext !== undefined ? args.turnContext.playerText.trim() : args.intentText.trim();
+	return !/[?？]/u.test(playerText);
+}
+
+function isCalmNonChoreOngoingTurn(args: {
+	companionBusy: boolean;
+	rawPartsText: string;
+	turnContext: TurnRecallContext | undefined;
+	intentText: string;
+	reunion: ReunionOutcome;
+	envTerms: readonly string[];
+}): boolean {
+	if (args.companionBusy) return false;
+	if (/<execution-result>/iu.test(args.rawPartsText)) return false;
+	const playerText = args.turnContext !== undefined ? args.turnContext.playerText : args.intentText;
+	if (playerText.trim().length > 0 && ONGOING_FOLLOW_UP_URGENT_PATTERN.test(playerText)) {
+		return false;
+	}
+	const triggers = args.turnContext?.triggers ?? [];
+	if (
+		triggers.includes("idle_intention") ||
+		triggers.includes("day_started") ||
+		triggers.includes("companion_arrival")
+	) {
+		return true;
+	}
+	if (args.reunion.kind === "recall" || isReunionGreeting(playerText) || isGreetingSmallTalkStatement(playerText)) {
+		return true;
+	}
+	if (/<execution-result>/iu.test(args.rawPartsText)) return false;
+	if (/眼下没人等你回话|空闲时段|身体[:：]\s*空闲|新的一天|刚来到|她到了|久别重逢/iu.test(args.rawPartsText)) {
+		return true;
+	}
+	const isQuestion = /[?？]/u.test(playerText);
+	if (isQuestion) return false;
+	const trivial =
+		playerText.trim().length < ONGOING_INLINE_MIN_CJK_CHARS ||
+		ONGOING_INLINE_TRIVIAL_GREETING.test(playerText.trim()) ||
+		/^(?:嗯+|好的?|行吧?|走吧|来了|没事|知道了)[！!。.~～\s]*$/iu.test(playerText);
+	if (triggers.length > 0) {
+		return !trivial;
+	}
+	return trivial || args.envTerms.length > 0;
+}
+
+export async function selectOngoingTurnRecall(
+	args: SelectOngoingTurnRecallArgs,
+): Promise<OngoingTurnRecallSelection> {
+	const expandedEnv = new Set<string>();
+	const rawEnvTerms =
+		args.envTerms ??
+		sensoryRecallTermsFromDeliveredText(
+			sensoryRecallSourceText(
+				args.messages,
+				args.hasRecallIntent ? args.rawPartsText : expandWeatherRawText(args.rawPartsText),
+			),
+		);
+	for (const term of rawEnvTerms) {
+		const trimmed = term.trim();
+		if (trimmed.length >= 2) expandCueTermSynonyms(trimmed, expandedEnv);
+	}
+	const envTerms = [...expandedEnv];
+	const envQueryText = envTerms.join(" ").trim();
+	const playerQueryText = meaningfulOngoingText(args.playerRawText).trim();
+	const playerTerms = extractPlayerCueTerms(playerQueryText);
+	const semanticQueryReady = args.semanticQueryReady;
+	const embedCache = new Map<string, Promise<{ vector: Float32Array; modelId: string | null } | null>>();
+	const getEmbedding = (
+		text: string,
+		purpose: "query" | "passage",
+		cacheKey = `${purpose}:${text}`,
+	): Promise<{ vector: Float32Array; modelId: string | null } | null> => {
+		if (!semanticQueryReady || text.trim().length < 2) return Promise.resolve(null);
+		const cached = embedCache.get(cacheKey);
+		if (cached !== undefined) return cached;
+		const promise = withOngoingEmbedTimeout(
+			(async () => {
+				try {
+					const result = await embedTextForProject(args.projectPath, text, undefined, purpose);
+					return result === null
+						? null
+						: { vector: result.vector, modelId: result.modelId ?? null };
+				} catch {
+					return null;
+				}
+			})(),
+			ONGOING_EMBED_TIMEOUT_MS,
+		);
+		embedCache.set(cacheKey, promise);
+		return promise;
+	};
+	const noteVectorCache = new Map<number, Promise<Float32Array | null>>();
+	const getNoteVector = (note: Note): Promise<Float32Array | null> => {
+		if (!semanticQueryReady) return Promise.resolve(null);
+		const cached = noteVectorCache.get(note.id);
+		if (cached !== undefined) return cached;
+		const promise = (async (): Promise<Float32Array | null> => {
+			const stored = note.surfaceConditionEmbedding;
+			if (Array.isArray(stored) && stored.length > 0) {
+				const storedModelId = note.embeddingModelId ?? null;
+				if (args.activeModelId === null || storedModelId === args.activeModelId) {
+					return new Float32Array(stored);
+				}
+			}
+			const cueText =
+				typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0
+					? note.surfaceCondition
+					: note.content;
+			const text = cueText.replace(/[,，;；]+/gu, " ").trim();
+			if (text.length < 2) return null;
+			const recomputed = await getEmbedding(
+				text,
+				"passage",
+				`note:${String(note.id)}:${String(args.activeModelId ?? "")}:${text}`,
+			);
+			if (!recomputed || recomputed.vector.length === 0) return null;
+			if (args.activeModelId !== null && recomputed.modelId !== null && recomputed.modelId !== args.activeModelId) {
+				return null;
+			}
+			return recomputed.vector;
+		})();
+		noteVectorCache.set(note.id, promise);
+		return promise;
+	};
+	const semanticScoreForNote = async (
+		note: Note,
+		candidateText: string,
+		playerBlocked: boolean,
+		envBlocked: boolean,
+	): Promise<number> => {
+		if (!semanticQueryReady) return 0;
+		const noteVector = await getNoteVector(note);
+		if (!noteVector || noteVector.length === 0) return 0;
+		let best = 0;
+		const queries: Array<{ text: string; blocked: boolean }> = [
+			{ text: playerQueryText, blocked: playerBlocked },
+			{ text: envQueryText, blocked: envBlocked },
+		];
+		for (const query of queries) {
+			if (query.blocked || query.text.length < 2) continue;
+			if (
+				polarityConflict(args.playerRawText, candidateText) ||
+				dateNumberConflict(query.text, candidateText)
+			) {
+				continue;
+			}
+			const queryEmbed = await getEmbedding(query.text, "query");
+			if (!queryEmbed || queryEmbed.vector.length !== noteVector.length) continue;
+			const cosine = cosineSimilarityVectors(queryEmbed.vector, noteVector);
+			if (cosine >= ONGOING_SEMANTIC_COSINE_MIN) best = Math.max(best, cosine);
+		}
+		return best;
+	};
+	const evaluateNote = async (
+		note: Note,
+	): Promise<{ score: number; playerBlocked: boolean; envBlocked: boolean }> => {
+		const candidateText = `${note.content} ${note.surfaceCondition ?? ""}`.trim();
+		const playerBlocked =
+			polarityConflict(args.playerRawText, candidateText) ||
+			dateNumberConflict(args.playerRawText, candidateText);
+		const envBlocked = dateNumberConflict(envQueryText, candidateText);
+		let cueScore = 0;
+		if (!envBlocked) cueScore = Math.max(cueScore, scoreSensoryNoteLexicalMatch(note, envTerms, []));
+		if (!playerBlocked) {
+			cueScore = Math.max(cueScore, scoreSensoryNoteLexicalMatch(note, [], playerTerms));
+		}
+		let textScore = 0;
+		if (!envBlocked) textScore = Math.max(textScore, lexicalOverlapScore(envQueryText, candidateText));
+		if (!playerBlocked) {
+			textScore = Math.max(textScore, lexicalOverlapScore(playerQueryText, candidateText));
+		}
+		const lexicalScore = Math.max(cueScore, textScore);
+		const semanticScore = await semanticScoreForNote(
+			note,
+			candidateText,
+			playerBlocked,
+			envBlocked,
+		);
+		return { score: Math.max(lexicalScore, semanticScore), playerBlocked, envBlocked };
+	};
+	const candidates = new Map<string, OngoingRecallCandidate>();
+	const addCandidate = (candidate: Omit<OngoingRecallCandidate, "sources">): void => {
+		const existing = candidates.get(candidate.key);
+		if (existing === undefined) {
+			candidates.set(candidate.key, { ...candidate, sources: new Set([candidate.source]) });
+			return;
+		}
+		existing.sources.add(candidate.source);
+		existing.priority = Math.max(existing.priority, candidate.priority);
+		if (candidate.score > existing.score) {
+			existing.score = candidate.score;
+			existing.line = candidate.line;
+			existing.scoreText = candidate.scoreText;
+			existing.source = candidate.source;
+		}
+		if (candidate.voicedOngoingNoteId !== undefined && existing.voicedOngoingNoteId === undefined) {
+			existing.voicedOngoingNoteId = candidate.voicedOngoingNoteId;
+		}
+	};
+	const addPayloadCandidates = (
+		source: OngoingRecallSource,
+		payload: string,
+		score: number,
+		priority: number,
+		voicedOngoingNoteId?: number,
+	): void => {
+		for (const parsed of parseRecallPayloadLines(payload)) {
+			addCandidate({
+				key: `id:${String(parsed.id)}:${parsed.category}`,
+				id: parsed.id,
+				category: parsed.category,
+				line: parsed.line,
+				scoreText: stripRecallDirection(parsed.content),
+				source,
+				score,
+				priority,
+				...(voicedOngoingNoteId === parsed.id ? { voicedOngoingNoteId } : {}),
+			});
+		}
+	};
+	const scene = composeSceneCueRecall({
+		db: args.db,
+		sessionId: args.sessionId,
+		projectPath: args.projectPath,
+		rawText: args.rawPartsText,
+		turnContext: args.turnContext,
+	});
+	if (scene.kind === "recall") {
+		addPayloadCandidates("scene", scene.payload, 0.92, 3);
+	}
+	const reunion = composeReunionGreetingRecall({
+		db: args.db,
+		sessionId: args.sessionId,
+		projectPath: args.projectPath,
+		intentText: args.intentText,
+		rawText: args.rawPartsText,
+		structuredArrival: args.turnContext?.triggers.includes("companion_arrival") === true,
+		hasPriorDecision: args.hasPriorConversationOrHint,
+		visibleMemoryIds: args.options.visibleMemoryIds,
+	});
+	if (reunion.kind === "recall") {
+		addPayloadCandidates("reunion", reunion.payload, 0.9, 3, reunion.voicedOngoingNoteId);
+	}
+
+	if (args.hasRecallIntent) {
+		const memoryHits = searchMemoriesFTS(
+			args.db,
+			args.projectPath,
+			args.intentText,
+			ONGOING_INLINE_MAX_MEMORIES * 2,
+		).filter(
+			(memory) =>
+				(memory.category === "SEMANTIC_MEMORY" || memory.category === "INTERACTION_EPISODE") &&
+				!args.options.visibleMemoryIds?.has(memory.id),
+		);
+		for (const memory of memoryHits) {
+			const candidateText = memory.content.replace(/\s+/gu, " ").trim();
+			if (
+				polarityConflict(args.playerRawText, candidateText) ||
+				dateNumberConflict(args.playerRawText, candidateText) ||
+				polarityConflict(args.intentText, candidateText) ||
+				dateNumberConflict(args.intentText, candidateText)
+			) {
+				continue;
+			}
+			const lexical = lexicalOverlapScore(playerQueryText || args.intentText, candidateText);
+			const line = `- #${String(memory.id)} (${memory.category}): ${candidateText}`;
+			addCandidate({
+				key: `id:${String(memory.id)}:${memory.category}`,
+				id: memory.id,
+				category: memory.category,
+				line,
+				scoreText: candidateText,
+				source: "memory",
+				score: 0.5 + lexical * 0.35,
+				priority: 2,
+			});
+		}
+		const historyHits = searchPriorOngoingChatHistory(
+			args.db,
+			args.projectPath,
+			args.sessionId,
+			args.intentText,
+			ONGOING_INLINE_MAX_MEMORIES,
+		);
+		for (const hit of historyHits) {
+			const candidateText = hit.content.replace(/\s+/gu, " ").trim();
+			if (
+				polarityConflict(args.playerRawText, candidateText) ||
+				dateNumberConflict(args.playerRawText, candidateText) ||
+				polarityConflict(args.intentText, candidateText) ||
+				dateNumberConflict(args.intentText, candidateText)
+			) {
+				continue;
+			}
+			const lexical = lexicalOverlapScore(playerQueryText || args.intentText, candidateText);
+			addCandidate({
+				key: `id:${String(hit.id)}:${hit.category}`,
+				id: hit.id,
+				category: hit.category,
+				line: `- #${String(hit.id)} (${hit.category}): ${candidateText}`,
+				scoreText: candidateText,
+				source: "history",
+				score: 0.25 + lexical * 0.3,
+				priority: 1,
+			});
+		}
+	}
+
+	const worldTriggerFromHost = args.turnContext?.triggers.find(
+		(trigger) =>
+			trigger === "idle_intention" ||
+			trigger === "partner_presence_edge" ||
+			trigger === "day_started" ||
+			trigger === "companion_arrival",
+	);
+	const isTrivialChatReply =
+		args.intentText.length < ONGOING_INLINE_MIN_CJK_CHARS ||
+		ONGOING_INLINE_TRIVIAL_GREETING.test(args.intentText) ||
+		/^(?:嗯+|好的?|行吧?|走吧|来了|没事|知道了)[！!。.~～\s]*$/iu.test(args.intentText);
+	const hasStructuredEnvCues =
+		args.turnContext !== undefined &&
+		(args.turnContext.cues.length > 0 || args.turnContext.weatherCues.length > 0);
+	const hasChatWorldCueTurn =
+		args.hasRecallIntent ||
+		(reunion.kind !== "recall" && (!isTrivialChatReply || hasStructuredEnvCues));
+	const worldDriveTurn = args.companionBusy
+		? null
+		: args.turnContext !== undefined
+			? (worldTriggerFromHost ?? (hasChatWorldCueTurn ? "player_chat_context" : null))
+			: (detectWorldDriveTurnKind(args.rawPartsText) ??
+				detectWorldArrivalOrDayCueTurn(args.rawPartsText) ??
+				(hasChatWorldCueTurn ? "player_chat_context" : null));
+	if (worldDriveTurn !== null) {
+		const cues =
+			args.turnContext !== undefined
+				? mergeUniqueRecallCues(
+						args.turnContext.cues,
+						args.turnContext.weatherCues,
+						args.playerTerms,
+					)
+				: mergeUniqueRecallCues(
+						extractWorldDriveRecallCues(args.rawPartsText),
+						extractWeatherAndLocationCues(args.rawPartsText),
+					);
+		const excludeIds = sessionVoicedMemoryIds(
+			args.db,
+			args.sessionId,
+			args.options.visibleMemoryIds,
+		);
+		for (const candidate of candidates.values()) {
+			if (candidate.category === "ONGOING_NOTE") continue;
+			excludeIds.add(candidate.id);
+		}
+		const picked = recallHighImportanceMemoryForCues(
+			args.db,
+			args.projectPath,
+			cues,
+			WORLD_DRIVE_MIN_IMPORTANCE,
+			excludeIds,
+			1,
+		);
+		if (picked.length > 0) {
+			const memory = picked[0]!;
+			const candidateText = memory.content.replace(/\s+/gu, " ").trim();
+			if (
+				!polarityConflict(args.playerRawText, candidateText) &&
+				!dateNumberConflict(args.playerRawText, candidateText)
+			) {
+				const lexical = lexicalOverlapScore(playerQueryText || envQueryText, candidateText);
+				const block = `\n\n${buildWorldDriveRecallBlock({
+					id: memory.id,
+					category: memory.category,
+					content: memory.content,
+				})}`;
+				const parsed = parseRecallPayloadLines(block)[0];
+				if (parsed !== undefined) {
+					addCandidate({
+						key: `id:${String(parsed.id)}:${parsed.category}`,
+						id: parsed.id,
+						category: parsed.category,
+						line: parsed.line,
+						scoreText: stripRecallDirection(parsed.content),
+						source: "world",
+						score: 0.65 + lexical * 0.2,
+						priority: 2,
+					});
+				}
+			}
+		}
+	}
+
+	const allowFallbackUnvoicedOngoingNote =
+		args.turnContext !== undefined
+			? worldTriggerFromHost !== undefined ||
+				(hasChatWorldCueTurn && !isTrivialChatReply && !/[?？]/u.test(args.intentText))
+			: worldDriveTurn !== null || hasChatWorldCueTurn;
+	const allowFallbackNow = args.companionBusy
+		? !args.hasRecallIntent && args.busyAllowsProactiveRecall
+		: allowFallbackUnvoicedOngoingNote;
+	const freshMorningOpening = isFreshMorningDayStartedTurn({
+		rawPartsText: args.rawPartsText,
+		turnContext: args.turnContext,
+		intentText: args.intentText,
+		hasRecallIntent: args.hasRecallIntent,
+	});
+	const followUpTurn = isCalmNonChoreOngoingTurn({
+		companionBusy: args.companionBusy,
+		rawPartsText: args.rawPartsText,
+		turnContext: args.turnContext,
+		intentText: args.intentText,
+		reunion,
+		envTerms,
+	});
+	const noteLineFor = (note: Note, matchedSensory: boolean): string => {
+		if (matchedSensory) {
+			const hit = ongoingSensoryNoteHits([note])[0];
+			if (hit !== undefined) {
+				return `- #${String(hit.id)} (${hit.category}): ${hit.content.replace(/\s+/gu, " ").trim()}`;
+			}
+		}
+		const block = `\n\n${buildWorldDriveRecallBlock({
+			id: note.id,
+			category: "ONGOING_NOTE",
+			content: note.content,
+		})}`;
+		return (
+			parseRecallPayloadLines(block)[0]?.line ??
+			`- #${String(note.id)} (ONGOING_NOTE): ${note.content.replace(/\s+/gu, " ").trim()}`
+		);
+	};
+	let personalThoughtIncluded = false;
+	for (const note of args.unvoicedPool) {
+		if (!note.content.trim()) continue;
+		const evaluation = await evaluateNote(note);
+		const followUp = note.triggerKind === "conversational_follow_up";
+		const hasSurfaceCondition =
+			typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0;
+		let include = false;
+		let score = evaluation.score;
+		let matchedSensory = evaluation.score >= ONGOING_LEXICAL_CANDIDATE_MIN;
+		if (followUp) {
+			const directRecall =
+				args.hasRecallIntent &&
+				!evaluation.playerBlocked &&
+				evaluation.score >= ONGOING_LEXICAL_CANDIDATE_MIN;
+			if (followUpTurn || directRecall) {
+				include = true;
+				if (score < ONGOING_FOLLOW_UP_BASE_SCORE) {
+					score = ONGOING_FOLLOW_UP_BASE_SCORE;
+					matchedSensory = false;
+				}
+			}
+		} else if (hasSurfaceCondition) {
+			if (matchedSensory) include = true;
+		} else if (matchedSensory) {
+			include = true;
+		} else if (
+			allowFallbackNow &&
+			note.ongoingKind === "personal_thought" &&
+			!args.surfaceState.surfacedIds.has(note.id) &&
+			note.surfaceCondition === null &&
+			note.triggerKind !== "conversational_follow_up"
+		) {
+			include = true;
+			score = ONGOING_GENERIC_NOTE_BASE_SCORE;
+			matchedSensory = false;
+		}
+		if (
+			!include &&
+			freshMorningOpening &&
+			note.ongoingKind === "personal_thought" &&
+			!args.surfaceState.surfacedIds.has(note.id) &&
+			!args.surfaceState.cappedIds.has(note.id)
+		) {
+			include = true;
+			score = ONGOING_GENERIC_NOTE_BASE_SCORE;
+			matchedSensory = false;
+		}
+		if (include && note.ongoingKind === "personal_thought") {
+			if (personalThoughtIncluded) continue;
+			personalThoughtIncluded = true;
+		}
+		if (!include || score <= 0) continue;
+		const line = noteLineFor(note, matchedSensory);
+		addCandidate({
+			key: `id:${String(note.id)}:ONGOING_NOTE`,
+			id: note.id,
+			category: "ONGOING_NOTE",
+			line,
+			scoreText: `${note.content} ${note.surfaceCondition ?? ""}`.trim(),
+			source: followUp ? "follow_up" : "note",
+			score,
+			priority: followUp ? 3 : 4,
+		});
+	}
+
+	const allCandidates = [...candidates.values()];
+	const compareCandidates = (left: OngoingRecallCandidate, right: OngoingRecallCandidate): number =>
+		right.score - left.score ||
+		right.priority - left.priority ||
+		left.id - right.id;
+	const followUpCandidates = allCandidates
+		.filter((candidate) => candidate.sources.has("follow_up") && candidate.source === "follow_up")
+		.sort(compareCandidates);
+	const selected: OngoingRecallCandidate[] = [];
+	const rest = allCandidates
+		.filter((candidate) => !followUpCandidates.includes(candidate))
+		.sort(compareCandidates);
+	const reservedFollowUp = followUpCandidates[0];
+	if (reservedFollowUp !== undefined) {
+		selected.push(reservedFollowUp);
+		selected.push(...rest.slice(0, ONGOING_TURN_RECALL_MAX_ITEMS - 1));
+	} else {
+		selected.push(...rest.slice(0, ONGOING_TURN_RECALL_MAX_ITEMS));
+	}
+	return {
+		payload: buildOngoingRecallBlock(selected.map((candidate) => candidate.line)),
+		selected,
+		scene,
+		reunion,
+	};
 }
 
 function appendPayloadAtUserMessageTail(message: UserMessage, payload: string): boolean {
@@ -1615,6 +2663,16 @@ function appendPayloadAtUserMessageTail(message: UserMessage, payload: string): 
 	}
 	message.content.push({ type: "text", text: payload.trimStart() });
 	return true;
+}
+
+function appendDecisionText(message: UserMessage, text: string): boolean {
+	if (
+		text.includes("<memory-recall>") ||
+		text.includes(EMOTIONAL_AFTERMATH_TAG_OPEN)
+	) {
+		return appendPayloadAtUserMessageTail(message, text);
+	}
+	return appendHintToUserMessage(message, text);
 }
 
 const DEFAULT_SCORE_THRESHOLD = 0.55;
@@ -1842,6 +2900,10 @@ export async function runAutoSearchHintForPi(args: {
 			async (lifecycleSignal): Promise<AgentMessage[]> => {
 				args.passGuard?.assert();
 				if (lifecycleSignal.aborted) return messages;
+				const relationalSync =
+					options.memoryDomain === "ongoing-interaction"
+						? syncActiveRelationalStance(db, sessionId, options.projectPath)
+						: null;
 				if (
 					retryUnpublishedAutoSearchNoHint(db, sessionId, userMsgId, startedAt)
 				) {
@@ -1861,10 +2923,12 @@ export async function runAutoSearchHintForPi(args: {
 						: undefined);
 				if (existingForMessage) {
 					if (existingForMessage.decision === "hint") {
-						if (existingForMessage.text.includes("<memory-recall>")) {
-							appendPayloadAtUserMessageTail(userMsg, existingForMessage.text);
-						} else {
-							appendHintToUserMessage(userMsg, existingForMessage.text);
+						if (appendDecisionText(userMsg, existingForMessage.text)) {
+							emitReplayObservationsForDecision(
+								sessionId,
+								userMsgId,
+								existingForMessage.text,
+							);
 						}
 					}
 					return messages;
@@ -1891,11 +2955,59 @@ export async function runAutoSearchHintForPi(args: {
 					options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD,
 					startedAt,
 				);
+				const rawPartsText = collectUserPromptParts(userMsg);
+				const turnContextForEmotional =
+					options.recallContext ?? getTurnRecallContext(sessionId);
+				const intentTextForRelational =
+					turnContextForEmotional !== undefined
+						? turnContextForEmotional.playerText.trim()
+						: extractOngoingInteractionIntentText(rawPartsText);
+				const softenedAftermath =
+					relationalSync !== null
+						? maybeSoftenAftermathFromPlayerTurn({
+								db,
+								projectPath: options.projectPath,
+								note: relationalSync.note,
+								playerText: intentTextForRelational,
+								sourceTurnId: userMsgId,
+							})
+						: null;
+				const activeAftermath =
+					relationalSync !== null ? (softenedAftermath ?? relationalSync.note) : null;
+				if (
+					relationalSync !== null &&
+					activeAftermath !== null &&
+					softenedAftermath !== relationalSync.note
+				) {
+					const continuityId = continuityIdFromProjectPath(options.projectPath);
+					setActiveRelationalStance(
+						sessionId,
+						stanceFromAftermathNote(activeAftermath),
+						continuityId === null ? undefined : [continuityId],
+					);
+				}
+				const surface = activeAftermath
+					? resolveTurnSurface({
+							sessionId,
+							options,
+							turnContext: turnContextForEmotional,
+							rawPartsText,
+						})
+					: "game";
+				const emotionalBlock = activeAftermath
+					? buildEmotionalAftermathBlock(activeAftermath, surface)
+					: "";
+				const emotionalPayload =
+					emotionalBlock.length > 0 &&
+					!rawPartsText.includes(EMOTIONAL_AFTERMATH_TAG_OPEN)
+						? `\n\n${emotionalBlock}`
+						: "";
 				const snapshot = getProjectEmbeddingSnapshot(options.projectPath);
-				const ongoingVectorlessInline =
-					options.memoryDomain === "ongoing-interaction" &&
-					snapshot?.historyEnabled !== true;
-				if (!snapshot && !ongoingVectorlessInline) {
+				const ongoingInteraction = options.memoryDomain === "ongoing-interaction";
+				const semanticQueryReady = snapshot ? snapshot.semanticQueryReady : true;
+				const activeModelId =
+					snapshot?.modelId && snapshot.modelId !== "off" ? snapshot.modelId : null;
+				if (!snapshot && !ongoingInteraction) {
 					queueAutoSearchRegistration(
 						db,
 						options.projectPath,
@@ -1934,10 +3046,12 @@ export async function runAutoSearchHintForPi(args: {
 						outcome.kind === "already-present" &&
 						outcome.decision.decision === "hint"
 					) {
-						if (outcome.decision.text.includes("<memory-recall>")) {
-							appendPayloadAtUserMessageTail(userMsg, outcome.decision.text);
-						} else {
-							appendHintToUserMessage(userMsg, outcome.decision.text);
+						if (appendDecisionText(userMsg, outcome.decision.text)) {
+							emitReplayObservationsForDecision(
+								sessionId,
+								userMsgId,
+								outcome.decision.text,
+							);
 						}
 					}
 					observation.finish(
@@ -1952,9 +3066,48 @@ export async function runAutoSearchHintForPi(args: {
 					);
 				};
 
+				const persistEmotionalOnlyHint = async (
+					reason?: AutoSearchHintNoHintReason,
+				): Promise<boolean> => {
+					if (emotionalPayload.length === 0) return false;
+					args.passGuard?.assert();
+					const outcome = persistAutoSearchDecision(
+						db,
+						sessionId,
+						{
+							messageId: userMsgId,
+							decision: "hint",
+							text: emotionalPayload,
+						},
+						startedAt,
+					);
+					args.passGuard?.assert();
+					if (outcome === null) {
+						void persistAutoSearchSkip(db, sessionId, userMsgId);
+						observation.finish("timeout");
+						return true;
+					}
+					if (!outcome.ok) {
+						observation.finish("error", outcome.kind);
+						return true;
+					}
+					if (outcome.decision.decision === "hint") {
+						if (appendDecisionText(userMsg, outcome.decision.text)) {
+							emitMemoryRecallObservation(sessionId, {
+								messageId: userMsgId,
+								mode: "emotional_aftermath",
+								text:
+									extractEmotionalAftermathBlock(outcome.decision.text) ||
+									outcome.decision.text,
+							});
+						}
+					}
+					observation.finish("attached", reason);
+					return true;
+				};
+
 				// Check raw text before stripping because stripping removes the
 				// augmentation tags that tell us a hint was already attached.
-				const rawPartsText = collectUserPromptParts(userMsg);
 				if (
 					hasStackedAugmentation(rawPartsText) ||
 					rawPartsText.includes("<memory-recall>")
@@ -1963,53 +3116,36 @@ export async function runAutoSearchHintForPi(args: {
 						sessionId,
 						"auto-search: skipping — user message already carries augmentation/hint",
 					);
+					if (await persistEmotionalOnlyHint("stacked")) return messages;
 					await writeNoHintAndReconcile("stacked");
 					return messages;
 				}
 
-				if (ongoingVectorlessInline) {
+				if (ongoingInteraction) {
 					const memoryEnabled = snapshot?.features.memoryEnabled ?? true;
 					if (!memoryEnabled) {
+						if (await persistEmotionalOnlyHint("empty")) return messages;
 						await writeNoHintAndReconcile("empty");
 						return messages;
 					}
 					const turnContext = options.recallContext ?? getTurnRecallContext(sessionId);
-					const minPromptChars =
-						options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
+					const minPromptChars = options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
 					const intentText =
 						turnContext !== undefined
 							? turnContext.playerText.trim()
 							: extractOngoingInteractionIntentText(rawPartsText);
 					const hasRecallIntent = hasOngoingInteractionRecallIntent(intentText, minPromptChars);
-					const payloads: string[] = [];
-
-					const memoryHits = hasRecallIntent
-						? searchMemoriesFTS(
-								db,
-								options.projectPath,
-								intentText,
-								ONGOING_INLINE_MAX_MEMORIES * 2,
-							).filter(
-								(memory) =>
-									(memory.category === "SEMANTIC_MEMORY" ||
-										memory.category === "INTERACTION_EPISODE") &&
-									!options.visibleMemoryIds?.has(memory.id),
-							)
-						: [];
 					const companionBusy =
 						turnContext !== undefined
 							? turnContext.companionBusy
 							: isCompanionBusyInDeliveredText(rawPartsText);
-					const cleanPlayerCueText = stripNegatedClauses(
-						turnContext !== undefined ? turnContext.playerText : intentText,
-					);
+					const rawPlayerText = turnContext !== undefined ? turnContext.playerText : intentText;
+					const cleanPlayerCueText = stripNegatedClauses(rawPlayerText);
 					const sensoryEnvTerms =
 						turnContext !== undefined
 							? mergeUniqueRecallCues(turnContext.weatherCues, turnContext.cues)
 							: undefined;
-					const sensoryPlayerTerms = extractPlayerCueTerms(
-						turnContext !== undefined ? turnContext.playerText : intentText,
-					);
+					const sensoryPlayerTerms = extractPlayerCueTerms(rawPlayerText);
 					const surfaceState = collectSessionOngoingSurfaceState(
 						db,
 						sessionId,
@@ -2027,186 +3163,75 @@ export async function runAutoSearchHintForPi(args: {
 					const nonLaborBusyHold = companionBusy && isNonLaborCompanionHold(rawPartsText);
 					const salientBusyEdge =
 						companionBusy && hasSalientRecallEdge(turnContext, rawPartsText);
-					const hasUnvoicedAftermath = rawUnvoicedPool.some(
-						(note) => note.ongoingKind === "aftermath",
-					);
+					const hasActiveAftermath = activeAftermath !== null;
 					const busyAllowsProactiveRecall =
-						nonLaborBusyHold || salientBusyEdge || hasUnvoicedAftermath;
+						nonLaborBusyHold || salientBusyEdge || hasActiveAftermath;
 					const busySuppressionActive = companionBusy && !hasRecallIntent;
+					const freshMorningOpening = isFreshMorningDayStartedTurn({
+						rawPartsText,
+						turnContext,
+						intentText,
+						hasRecallIntent,
+					});
 					const unvoicedPool = !busySuppressionActive
 						? rawUnvoicedPool
-						: nonLaborBusyHold || salientBusyEdge
+						: nonLaborBusyHold || salientBusyEdge || freshMorningOpening
 							? rawUnvoicedPool
 							: rawUnvoicedPool.filter((note) => note.ongoingKind === "aftermath");
-					const sensoryNotes = await recallUnvoicedOngoingNotesForSensoryText({
+					const selection = await selectOngoingTurnRecall({
 						db,
 						sessionId,
 						projectPath: options.projectPath,
-						rawText: hasRecallIntent ? rawPartsText : expandWeatherRawText(rawPartsText),
+						rawPartsText,
 						messages,
+						options,
+						turnContext,
+						intentText,
+						hasRecallIntent,
+						hasPriorConversationOrHint,
+						companionBusy,
+						busyAllowsProactiveRecall,
+						unvoicedPool,
+						surfaceState,
 						envTerms: sensoryEnvTerms,
 						playerTerms: sensoryPlayerTerms,
-						cleanPlayerText: cleanPlayerCueText,
-						unvoicedPool,
+						cleanPlayerCueText,
+						playerRawText: rawPlayerText,
+						semanticQueryReady,
+						activeModelId,
 					});
-					const sensoryHits = ongoingSensoryNoteHits(sensoryNotes);
-					const historyHits =
-						hasRecallIntent && memoryHits.length + sensoryNotes.length < ONGOING_INLINE_MAX_MEMORIES
-							? searchPriorOngoingChatHistory(
-									db,
-									options.projectPath,
-									sessionId,
-									intentText,
-									ONGOING_INLINE_MAX_MEMORIES - memoryHits.length - sensoryNotes.length,
-								)
-							: [];
-
-					const ftsHits = hasRecallIntent ? [...sensoryHits, ...memoryHits, ...historyHits] : [];
-					const ftsBlock = ftsHits.length > 0 ? buildOngoingInlineRecallBlock(ftsHits) : "";
-					if (ftsBlock) payloads.push(`\n\n${ftsBlock}`);
-
-					const scene = composeSceneCueRecall({
-						db,
-						sessionId,
-						projectPath: options.projectPath,
-						rawText: rawPartsText,
-						turnContext,
-					});
-					if (scene.kind === "skipped") {
-						if (!hasRecallIntent) {
-							emitMemoryRecallObservation(sessionId, {
-								messageId: userMsgId,
-								mode: "scene_cues",
-								text: "",
-								skipReason: scene.reason,
-							});
-						}
-					} else {
-						payloads.push(scene.payload);
+					if (selection.scene.kind === "skipped" && !hasRecallIntent) {
+						emitMemoryRecallObservation(sessionId, {
+							messageId: userMsgId,
+							mode: "scene_cues",
+							text: "",
+							skipReason: selection.scene.reason,
+						});
 					}
-
-					const reunion = composeReunionGreetingRecall({
-						db,
-						sessionId,
-						projectPath: options.projectPath,
-						intentText,
-						rawText: rawPartsText,
-						structuredArrival: turnContext?.triggers.includes("companion_arrival") === true,
-						hasPriorDecision: hasPriorConversationOrHint,
-						visibleMemoryIds: options.visibleMemoryIds,
-					});
-					if (reunion.kind === "recall") {
-						payloads.push(reunion.payload);
-					} else if (
+					if (
+						selection.reunion.kind === "skipped" &&
 						!hasRecallIntent &&
-						reunion.reason !== "not_a_greeting" &&
-						reunion.reason !== "not_first_turn"
+						selection.reunion.reason !== "not_a_greeting" &&
+						selection.reunion.reason !== "not_first_turn"
 					) {
 						emitMemoryRecallObservation(sessionId, {
 							messageId: userMsgId,
 							mode: "reunion_greeting",
 							text: "",
-							skipReason: reunion.reason,
+							skipReason: selection.reunion.reason,
 						});
 					}
 
-					const sensoryBlock =
-						!hasRecallIntent && (!companionBusy || busyAllowsProactiveRecall)
-							? buildOngoingInlineRecallBlock(sensoryHits)
-							: "";
-					if (sensoryBlock) payloads.push(`\n\n${sensoryBlock}`);
-
-					let worldDriveBlock = "";
-					const worldTriggerFromHost = turnContext?.triggers.find(
-						(trigger) =>
-							trigger === "idle_intention" ||
-							trigger === "partner_presence_edge" ||
-							trigger === "day_started" ||
-							trigger === "companion_arrival",
-					);
-					const isTrivialChatReply =
-						intentText.length < ONGOING_INLINE_MIN_CJK_CHARS ||
-						ONGOING_INLINE_TRIVIAL_GREETING.test(intentText) ||
-						/^(?:嗯+|好的?|行吧?|走吧|来了|没事|知道了)[！!。.~～\s]*$/iu.test(intentText);
-					const hasStructuredEnvCues =
-						turnContext !== undefined &&
-						(turnContext.cues.length > 0 || turnContext.weatherCues.length > 0);
-					const hasChatWorldCueTurn =
-						hasRecallIntent ||
-						(reunion.kind !== "recall" && (!isTrivialChatReply || hasStructuredEnvCues));
-					const worldDriveTurn = companionBusy
-						? null
-						: turnContext !== undefined
-							? (worldTriggerFromHost ?? (hasChatWorldCueTurn ? "player_chat_context" : null))
-							: (detectWorldDriveTurnKind(rawPartsText) ??
-								detectWorldArrivalOrDayCueTurn(rawPartsText) ??
-								(hasChatWorldCueTurn ? "player_chat_context" : null));
-					if (worldDriveTurn !== null) {
-						const cues =
-							turnContext !== undefined
-								? mergeUniqueRecallCues(
-										turnContext.cues,
-										turnContext.weatherCues,
-										sensoryPlayerTerms,
-									)
-								: mergeUniqueRecallCues(
-										extractWorldDriveRecallCues(rawPartsText),
-										extractWeatherAndLocationCues(rawPartsText),
-									);
-						const excludeIds = sessionVoicedMemoryIds(db, sessionId, options.visibleMemoryIds);
-						for (const id of recalledIdsFromPayloads(payloads)) excludeIds.add(id);
-						const picked = recallHighImportanceMemoryForCues(
-							db,
-							options.projectPath,
-							cues,
-							WORLD_DRIVE_MIN_IMPORTANCE,
-							excludeIds,
-							1,
-						);
-						if (picked.length > 0) {
-							worldDriveBlock = `\n\n${buildWorldDriveRecallBlock(picked[0])}`;
-							payloads.push(worldDriveBlock);
-						}
-					}
-
-					const allowFallbackUnvoicedOngoingNote =
-						turnContext !== undefined
-							? worldTriggerFromHost !== undefined ||
-								(hasChatWorldCueTurn && !isTrivialChatReply && !/[?？]/u.test(intentText))
-							: worldDriveTurn !== null || hasChatWorldCueTurn;
-					const allowFallbackNow = companionBusy
-						? !hasRecallIntent && busyAllowsProactiveRecall
-						: allowFallbackUnvoicedOngoingNote;
-					if (
-						payloads.length === 0 &&
-						reunion.kind !== "recall" &&
-						allowFallbackNow
-					) {
-						const fallbackNote = pickFallbackUnvoicedOngoingNote(
-							unvoicedPool,
-							surfaceState.surfacedIds,
-						);
-						if (fallbackNote !== undefined) {
-							payloads.push(
-								`\n\n${buildWorldDriveRecallBlock({
-									id: fallbackNote.id,
-									category: "ONGOING_NOTE",
-									content: fallbackNote.content,
-								})}`,
-							);
-						}
-					}
-
-					if (payloads.length === 0) {
+					if (selection.payload.length === 0 && emotionalPayload.length === 0) {
 						await writeNoHintAndReconcile(
-							!hasRecallIntent && scene.kind === "skipped"
-								? SCENE_CUE_NO_HINT_REASONS[scene.reason]
+							!hasRecallIntent && selection.scene.kind === "skipped"
+								? SCENE_CUE_NO_HINT_REASONS[selection.scene.reason]
 								: "empty",
 						);
 						return messages;
 					}
 
-					const payload = combineRecallPayloads(payloads);
+					const payload = `${emotionalPayload}${selection.payload}`;
 					args.passGuard?.assert();
 					const outcome = persistAutoSearchDecision(
 						db,
@@ -2225,53 +3250,89 @@ export async function runAutoSearchHintForPi(args: {
 					}
 					if (!outcome.ok) return messages;
 					if (outcome.decision.decision === "hint") {
-						if (appendPayloadAtUserMessageTail(userMsg, outcome.decision.text)) {
-							if (ftsBlock) {
+						if (appendDecisionText(userMsg, outcome.decision.text)) {
+							if (emotionalPayload.length > 0) {
 								emitMemoryRecallObservation(sessionId, {
 									messageId: userMsgId,
-									mode: "ongoing_fts5",
-									text: `\n\n${ftsBlock}`,
+									mode: "emotional_aftermath",
+									text:
+										extractEmotionalAftermathBlock(outcome.decision.text) ||
+										emotionalPayload,
 								});
 							}
-							if (scene.kind === "recall") {
+							const selected = selection.selected;
+							const sceneLines = selected
+								.filter((candidate) => candidate.source === "scene")
+								.map((candidate) => candidate.line);
+							if (sceneLines.length > 0) {
 								emitMemoryRecallObservation(sessionId, {
 									messageId: userMsgId,
 									mode: "scene_cues",
-									text: scene.payload,
+									text: buildOngoingRecallBlock(sceneLines),
 								});
 							}
-							if (reunion.kind === "recall") {
-								if (reunion.voicedOngoingNoteId !== undefined) {
-									voiceNote(db, reunion.voicedOngoingNoteId, {
+							const reunionLines = selected.filter(
+								(candidate) => candidate.source === "reunion",
+							);
+							if (reunionLines.length > 0 && selection.reunion.kind === "recall") {
+								const voicedId = selection.reunion.voicedOngoingNoteId;
+								if (
+									voicedId !== undefined &&
+									reunionLines.some((candidate) => candidate.id === voicedId)
+								) {
+									voiceNote(db, voicedId, {
 										projectPath: options.projectPath,
 										sessionId,
 									});
 								}
+								reunionVoicedSessions.add(sessionId);
 								emitMemoryRecallObservation(sessionId, {
 									messageId: userMsgId,
 									mode: "reunion_greeting",
-									text: reunion.payload,
+									text: buildOngoingRecallBlock(reunionLines.map((candidate) => candidate.line)),
 								});
 							}
-							if (sensoryBlock) {
+							const ftsLines = selected
+								.filter(
+									(candidate) =>
+										candidate.source === "memory" || candidate.source === "history",
+								)
+								.map((candidate) => candidate.line);
+							if (ftsLines.length > 0) {
 								emitMemoryRecallObservation(sessionId, {
 									messageId: userMsgId,
 									mode: "ongoing_fts5",
-									text: sensoryBlock,
+									text: buildOngoingRecallBlock(ftsLines),
 								});
 							}
-							if (worldDriveBlock) {
+							const noteLines = selected
+								.filter(
+									(candidate) =>
+										candidate.source === "note" || candidate.source === "follow_up",
+								)
+								.map((candidate) => candidate.line);
+							if (noteLines.length > 0) {
 								emitMemoryRecallObservation(sessionId, {
 									messageId: userMsgId,
 									mode: "ongoing_fts5",
-									text: worldDriveBlock,
+									text: buildOngoingRecallBlock(noteLines),
+								});
+							}
+							const worldLines = selected
+								.filter((candidate) => candidate.source === "world")
+								.map((candidate) => candidate.line);
+							if (worldLines.length > 0) {
+								emitMemoryRecallObservation(sessionId, {
+									messageId: userMsgId,
+									mode: "ongoing_fts5",
+									text: buildOngoingRecallBlock(worldLines),
 								});
 							}
 						}
 					}
 					sessionLog(
 						sessionId,
-						`auto-search: attached ongoing recall to ${userMsgId} (fts=${ftsBlock ? "hit" : "none"}, scene=${scene.kind === "recall" ? "hit" : scene.reason}, reunion=${reunion.kind === "recall" ? "hit" : reunion.reason}, sensory=${sensoryBlock ? "hit" : "none"}, world-drive=${worldDriveBlock ? worldDriveTurn ?? "hit" : "none"})`,
+						`auto-search: attached ongoing recall to ${userMsgId} (aftermath=${emotionalPayload.length > 0 ? "hit" : "none"}, selected=${selection.selected.length}, scene=${selection.scene.kind === "recall" ? "hit" : selection.scene.reason}, reunion=${selection.reunion.kind === "recall" ? "hit" : selection.reunion.reason})`,
 					);
 					return messages;
 				}
@@ -2280,6 +3341,7 @@ export async function runAutoSearchHintForPi(args: {
 				const minPromptChars =
 					options.minPromptChars ?? DEFAULT_MIN_PROMPT_CHARS;
 				if (rawPrompt.length < minPromptChars) {
+					if (await persistEmotionalOnlyHint("too-short")) return messages;
 					await writeNoHintAndReconcile("too-short");
 					return messages;
 				}
@@ -2294,7 +3356,7 @@ export async function runAutoSearchHintForPi(args: {
 							// Use the snapshot's history setting for query embedding, independently
 							// of memory.enabled. Memory and git-commit retrieval have separate gates.
 							const embeddingEnabled = snapshot
-								? snapshot.historyEnabled
+								? snapshot.semanticQueryReady
 								: true;
 							const gitCommitsEnabled = snapshot?.gitCommitEnabled ?? false;
 							const searchOptions: UnifiedSearchOptions = {
@@ -2349,12 +3411,14 @@ export async function runAutoSearchHintForPi(args: {
 					if (error instanceof AutoSearchBusyError) {
 						// An earlier search of this session is still running. Serve this
 						// turn without a hint and freeze that decision, as a timeout does.
+						if (await persistEmotionalOnlyHint("error")) return messages;
 						observation.finish("timeout", "worker-busy");
 						void persistAutoSearchSkip(db, sessionId, userMsgId);
 						return messages;
 					}
 					// This pass serves the user message without a hint. Freeze that decision
 					// before returning so a recovered search cannot rewrite cached bytes.
+					if (await persistEmotionalOnlyHint("error")) return messages;
 					await writeNoHintAndReconcile("error");
 					return messages;
 				}
@@ -2365,12 +3429,14 @@ export async function runAutoSearchHintForPi(args: {
 					if (results === null) {
 						// The request was served without a hint; retries of this turn must
 						// keep those bytes rather than append a late search result.
+						if (await persistEmotionalOnlyHint("empty")) return messages;
 						observation.finish("timeout");
 						void persistAutoSearchSkip(db, sessionId, userMsgId);
 						return messages;
 					}
 
 					if (results.length === 0) {
+						if (await persistEmotionalOnlyHint("empty")) return messages;
 						await writeNoHintAndReconcile("empty");
 						return messages;
 					}
@@ -2379,6 +3445,7 @@ export async function runAutoSearchHintForPi(args: {
 						options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD;
 					results = selectAutoSearchResults(results, scoreThreshold);
 					if (results.length === 0) {
+						if (await persistEmotionalOnlyHint("below-threshold")) return messages;
 						await writeNoHintAndReconcile("below-threshold");
 						return messages;
 					}
@@ -2388,12 +3455,13 @@ export async function runAutoSearchHintForPi(args: {
 						query: rawPrompt,
 					});
 					if (!hintText) {
+						if (await persistEmotionalOnlyHint("empty")) return messages;
 						await writeNoHintAndReconcile("empty");
 						return messages;
 					}
 
 					// Prefix with two newlines so the hint is a separate text block.
-					const payload = `\n\n${hintText}`;
+					const payload = `${emotionalPayload}\n\n${hintText}`;
 					args.passGuard?.assert();
 					const outcome = persistAutoSearchDecision(
 						db,
@@ -2416,11 +3484,23 @@ export async function runAutoSearchHintForPi(args: {
 						return messages;
 					}
 					if (outcome.decision.decision === "hint") {
-						if (appendHintToUserMessage(userMsg, outcome.decision.text)) {
+						if (appendDecisionText(userMsg, outcome.decision.text)) {
+							if (emotionalPayload.length > 0) {
+								emitMemoryRecallObservation(sessionId, {
+									messageId: userMsgId,
+									mode: "emotional_aftermath",
+									text:
+										extractEmotionalAftermathBlock(outcome.decision.text) ||
+										emotionalPayload,
+								});
+							}
 							emitMemoryRecallObservation(sessionId, {
 								messageId: userMsgId,
 								mode: "unified_hint",
-								text: outcome.decision.text,
+								text:
+									emotionalPayload.length > 0
+										? outcome.decision.text.replace(emotionalPayload, "").trim()
+										: outcome.decision.text,
 							});
 						}
 					}
@@ -2450,28 +3530,8 @@ export async function runAutoSearchHintForPi(args: {
 					(entry) => entry.messageId === userMsgId,
 				);
 				if (decision?.decision === "hint") {
-					if (decision.text.includes("<memory-recall>")) {
-						if (appendPayloadAtUserMessageTail(userMsg, decision.text)) {
-							emitMemoryRecallObservation(sessionId, {
-								messageId: userMsgId,
-								// THE PAYLOAD NAMES ITS OWN LANE: a joining pass replays a persisted decision whose
-								// text is all it holds, and a scene cue is the only one of the two that carries the
-								// direction sentence. Labelling every `<memory-recall>` here `ongoing_fts5` would make a
-								// scene recall indistinguishable in the trace from a spoken one.
-								mode: decision.text.includes(SCENE_CUE_BEHAVIOUR_DIRECTION)
-									? "scene_cues"
-									: decision.text.includes(REUNION_RECALL_DIRECTION)
-										? "reunion_greeting"
-										: "ongoing_fts5",
-								text: decision.text,
-							});
-						}
-					} else if (appendHintToUserMessage(userMsg, decision.text)) {
-						emitMemoryRecallObservation(sessionId, {
-							messageId: userMsgId,
-							mode: "unified_hint",
-							text: decision.text,
-						});
+					if (appendDecisionText(userMsg, decision.text)) {
+						emitReplayObservationsForDecision(sessionId, userMsgId, decision.text);
 					}
 				}
 			},
@@ -2487,5 +3547,6 @@ export async function runAutoSearchHintForPi(args: {
 export function clearAutoSearchForPiSession(sessionId: string): void {
 	clearAutoSearchTimeoutForSession(sessionId);
 	sceneCueFrames.delete(sessionId);
+	reunionVoicedSessions.delete(sessionId);
 	// Auto-search decisions live in session_meta and are cleared by clearSession().
 }

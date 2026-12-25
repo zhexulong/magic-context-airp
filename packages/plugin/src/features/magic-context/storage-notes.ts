@@ -10,7 +10,11 @@ import { managedAuthorityNoteRow } from "./migrations";
  */
 export type NoteType = "session" | "smart" | "ongoing";
 export type OngoingNoteKind = "aftermath" | "personal_thought";
+export type NoteTriggerKind = "scene_bound" | "conversational_follow_up";
 export type NoteStatus = "active" | "pending" | "ready" | "dismissed";
+export type AftermathStance = "unresolved" | "softened" | "reconciled" | "faded";
+export type ActiveAftermathStance = "unresolved" | "softened";
+export type RelationalStance = "none" | "unresolved" | "softened";
 export type NoteCheckStatus = "uncompiled" | "compiled" | "failing" | "fallback" | "parked";
 export type ConditionCompileStatus = "compiled" | "plain" | "refused";
 
@@ -61,7 +65,132 @@ export interface Note {
     ongoingKind: OngoingNoteKind | null;
     saveId: string | null;
     writtenAtTotalDays: number | null;
+    triggerKind: NoteTriggerKind | null;
     surfaceConditionEmbedding: readonly number[] | null;
+    embeddingModelId: string | null;
+    stanceState: AftermathStance | null;
+    stanceActor: string | null;
+    stanceSourceTurnId: string | null;
+    stanceEvidence: string | null;
+}
+
+const RELATIONAL_STANCE_SLOT = Symbol.for("magic-context.pi.relational-stance");
+const relationalStanceAliases = new Map<string, Set<string>>();
+
+function relationalStanceMap(): Map<string, RelationalStance> {
+    const g = globalThis as typeof globalThis & {
+        [RELATIONAL_STANCE_SLOT]?: Map<string, RelationalStance>;
+    };
+    if (!g[RELATIONAL_STANCE_SLOT]) {
+        g[RELATIONAL_STANCE_SLOT] = new Map<string, RelationalStance>();
+    }
+    return g[RELATIONAL_STANCE_SLOT];
+}
+
+function isRelationalStanceKey(key: unknown): key is string {
+    return typeof key === "string" && key.trim().length > 0;
+}
+
+export function continuityIdFromProjectPath(projectPath: string): string | null {
+    const marker = ":continuity:";
+    const index = projectPath.lastIndexOf(marker);
+    if (index < 0) return null;
+    const value = projectPath.slice(index + marker.length).trim();
+    return value.length > 0 ? value : null;
+}
+
+export function getActiveRelationalStance(sessionId: string): RelationalStance {
+    if (!isRelationalStanceKey(sessionId)) return "none";
+    const value = relationalStanceMap().get(sessionId);
+    return value === "unresolved" || value === "softened" ? value : "none";
+}
+
+export function setActiveRelationalStance(
+    sessionId: string,
+    stance: RelationalStance,
+    aliasKeys?: readonly string[],
+): void {
+    if (!isRelationalStanceKey(sessionId)) return;
+    const map = relationalStanceMap();
+    const keys = new Set<string>([sessionId]);
+    for (const key of aliasKeys ?? []) {
+        if (isRelationalStanceKey(key)) keys.add(key);
+    }
+    const aliases = relationalStanceAliases.get(sessionId) ?? new Set<string>();
+    for (const key of keys) {
+        if (key === sessionId) continue;
+        aliases.add(key);
+        if (stance === "none") map.delete(key);
+        else map.set(key, stance);
+    }
+    relationalStanceAliases.set(sessionId, aliases);
+    if (stance === "none") map.delete(sessionId);
+    else map.set(sessionId, stance);
+}
+
+export const updateActiveRelationalStance = setActiveRelationalStance;
+
+export function clearActiveRelationalStance(key: string): void {
+    if (!isRelationalStanceKey(key)) return;
+    const map = relationalStanceMap();
+    map.delete(key);
+    for (const alias of relationalStanceAliases.get(key) ?? []) map.delete(alias);
+    relationalStanceAliases.delete(key);
+}
+
+export function resetActiveRelationalStancesForTest(): void {
+    relationalStanceMap().clear();
+    relationalStanceAliases.clear();
+}
+
+export function relationalStanceFromAftermathNote(note: Note | null): RelationalStance {
+    if (note === null || note.status !== "active" || note.ongoingKind !== "aftermath") {
+        return "none";
+    }
+    return note.stanceState === "softened" ? "softened" : "unresolved";
+}
+
+export function syncRelationalStanceAfterAftermathMutation(
+    db: Database,
+    input: Readonly<{
+        projectPath: string;
+        note?: Note | null;
+        sessionId?: string | null;
+        saveId?: string | null;
+        currentTotalDays?: number | null;
+    }>,
+): RelationalStance {
+    if (!isRelationalStanceKey(input.projectPath)) return "none";
+    const saveId = input.saveId !== undefined ? input.saveId : (input.note?.saveId ?? undefined);
+    const activeNote =
+        input.note !== undefined &&
+        input.note !== null &&
+        input.note.status === "active" &&
+        input.note.ongoingKind === "aftermath"
+            ? input.note
+            : getActiveAftermathNote(db, input.projectPath, {
+                  ...(saveId === undefined ? {} : { saveId }),
+                  ...(input.currentTotalDays === undefined
+                      ? {}
+                      : { currentTotalDays: input.currentTotalDays }),
+              });
+    const stance = relationalStanceFromAftermathNote(activeNote);
+    const continuityId = continuityIdFromProjectPath(input.projectPath);
+    const continuityKeys = [input.projectPath];
+    if (continuityId !== null && continuityId !== input.projectPath) {
+        continuityKeys.push(continuityId);
+    }
+    const sessionId =
+        typeof input.sessionId === "string" && input.sessionId.trim().length > 0
+            ? input.sessionId
+            : null;
+    const primaryKey = sessionId ?? input.projectPath;
+    setActiveRelationalStance(
+        primaryKey,
+        stance,
+        continuityKeys.filter((key) => key !== primaryKey),
+    );
+    return stance;
 }
 
 export interface GetOngoingNotesOptions {
@@ -94,7 +223,9 @@ export interface UpdateNoteOptions {
     sessionId?: string | null;
     projectPath?: string | null;
     surfaceCondition?: string | null;
+    triggerKind?: NoteTriggerKind | null;
     surfaceConditionEmbedding?: readonly number[] | null;
+    embeddingModelId?: string | null;
     status?: NoteStatus;
     lastCheckedAt?: number | null;
     readyAt?: number | null;
@@ -141,7 +272,13 @@ interface NoteRow {
     ongoing_kind?: string | null;
     save_id?: string | null;
     written_at_total_days?: number | null;
+    trigger_kind?: string | null;
     surface_condition_embedding?: string | null;
+    embedding_model_id?: string | null;
+    stance_state?: string | null;
+    stance_actor?: string | null;
+    stance_source_turn_id?: string | null;
+    stance_evidence?: string | null;
 }
 
 interface SessionNoteInput {
@@ -156,8 +293,10 @@ interface OngoingNoteInput {
     content: string;
     anchorOrdinal?: number | null;
     ongoingKind?: OngoingNoteKind | null;
+    triggerKind?: NoteTriggerKind | null;
     surfaceCondition?: string | null;
     surfaceConditionEmbedding?: readonly number[] | null;
+    embeddingModelId?: string | null;
     saveId?: string | null;
     writtenAtTotalDays?: number | null;
     /** When false, a new note does not dismiss an active note of the same kind and save. */
@@ -178,7 +317,14 @@ interface SmartNoteInput {
 
 const NOTE_TYPES = new Set<NoteType>(["session", "smart", "ongoing"]);
 const ONGOING_NOTE_KINDS = new Set<OngoingNoteKind>(["aftermath", "personal_thought"]);
+const NOTE_TRIGGER_KINDS = new Set<NoteTriggerKind>(["scene_bound", "conversational_follow_up"]);
 const NOTE_STATUSES = new Set<NoteStatus>(["active", "pending", "ready", "dismissed"]);
+const AFTERMATH_STANCES = new Set<AftermathStance>([
+    "unresolved",
+    "softened",
+    "reconciled",
+    "faded",
+]);
 const NOTE_CHECK_STATUSES = new Set<NoteCheckStatus>([
     "uncompiled",
     "compiled",
@@ -238,12 +384,47 @@ function parseNoteEmbeddingJson(raw: unknown): readonly number[] | null {
     }
 }
 
+function noteColumnExists(db: Database, name: string): boolean {
+    try {
+        const columns = db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>;
+        return columns.some((column) => column.name === name);
+    } catch {
+        return false;
+    }
+}
+
 function noteEmbeddingColumnExists(db: Database): boolean {
-    const columns = db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>;
-    return columns.some((column) => column.name === "surface_condition_embedding");
+    return noteColumnExists(db, "surface_condition_embedding");
+}
+
+function noteStanceColumnsExist(db: Database): boolean {
+    try {
+        const columns = db.prepare("PRAGMA table_info(notes)").all() as Array<{ name?: string }>;
+        return columns.some((column) => column.name === "stance_state");
+    } catch {
+        return false;
+    }
 }
 
 function toNote(row: NoteRow): Note {
+    const ongoingKind =
+        typeof row.ongoing_kind === "string" &&
+        ONGOING_NOTE_KINDS.has(row.ongoing_kind as OngoingNoteKind)
+            ? (row.ongoing_kind as OngoingNoteKind)
+            : null;
+    const triggerKind =
+        typeof row.trigger_kind === "string" &&
+        NOTE_TRIGGER_KINDS.has(row.trigger_kind as NoteTriggerKind)
+            ? (row.trigger_kind as NoteTriggerKind)
+            : null;
+    const parsedStance =
+        typeof row.stance_state === "string" &&
+        AFTERMATH_STANCES.has(row.stance_state as AftermathStance)
+            ? (row.stance_state as AftermathStance)
+            : null;
+    const stanceState =
+        parsedStance ??
+        (ongoingKind === "aftermath" && row.status === "active" ? "unresolved" : null);
     return {
         id: row.id,
         type: row.type as NoteType,
@@ -285,14 +466,16 @@ function toNote(row: NoteRow): Note {
         checkLastLivenessAt: toNullableNumber(row.check_last_liveness_at),
         policyVersion: toNullableNumber(row.policy_version),
         voicedSessionId: toNullableString(row.voiced_session_id),
-        ongoingKind:
-            typeof row.ongoing_kind === "string" &&
-            ONGOING_NOTE_KINDS.has(row.ongoing_kind as OngoingNoteKind)
-                ? (row.ongoing_kind as OngoingNoteKind)
-                : null,
+        ongoingKind,
         saveId: toNullableString(row.save_id),
         writtenAtTotalDays: toNullableNumber(row.written_at_total_days),
+        triggerKind,
         surfaceConditionEmbedding: parseNoteEmbeddingJson(row.surface_condition_embedding),
+        embeddingModelId: toNullableString(row.embedding_model_id),
+        stanceState,
+        stanceActor: toNullableString(row.stance_actor),
+        stanceSourceTurnId: toNullableString(row.stance_source_turn_id),
+        stanceEvidence: toNullableString(row.stance_evidence),
     };
 }
 
@@ -453,6 +636,12 @@ export function addNote(
               ? (() => {
                     const ongoing = options as OngoingNoteInput;
                     const kind = ongoing.ongoingKind ?? null;
+                    const triggerKind =
+                        ongoing.triggerKind !== undefined &&
+                        ongoing.triggerKind !== null &&
+                        NOTE_TRIGGER_KINDS.has(ongoing.triggerKind)
+                            ? ongoing.triggerKind
+                            : null;
                     const saveId = ongoing.saveId ?? null;
                     const writtenAtTotalDays = ongoing.writtenAtTotalDays ?? null;
                     if (kind !== null && ongoing.replaceActive !== false) {
@@ -465,48 +654,81 @@ export function addNote(
                                 (n.saveId ?? null) === saveId,
                         );
                         for (const prior of existingSameKind) {
-                            db.prepare(
-                                "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
-                            ).run(now, prior.id);
+                            if (prior.ongoingKind === "aftermath") {
+                                transitionAftermathStance(db, {
+                                    projectPath: ongoing.projectPath,
+                                    noteId: prior.id,
+                                    to: "faded",
+                                });
+                            } else {
+                                db.prepare(
+                                    "UPDATE notes SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
+                                ).run(now, prior.id);
+                            }
                         }
                     }
                     const embeddingJson = Array.isArray(ongoing.surfaceConditionEmbedding)
                         ? JSON.stringify(ongoing.surfaceConditionEmbedding)
                         : null;
-                    return noteEmbeddingColumnExists(db)
-                        ? db
-                              .prepare(
-                                  "INSERT INTO notes (type, status, content, project_path, surface_condition, surface_condition_embedding, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-                              )
-                              .get(
-                                  options.content,
-                                  ongoing.projectPath,
-                                  ongoing.surfaceCondition?.trim() || null,
-                                  embeddingJson,
-                                  now,
-                                  now,
-                                  getHarness(),
-                                  ongoing.anchorOrdinal ?? null,
-                                  kind,
-                                  saveId,
-                                  writtenAtTotalDays,
-                              )
-                        : db
-                              .prepare(
-                                  "INSERT INTO notes (type, status, content, project_path, surface_condition, created_at, updated_at, harness, anchor_ordinal, ongoing_kind, save_id, written_at_total_days) VALUES ('ongoing', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-                              )
-                              .get(
-                                  options.content,
-                                  ongoing.projectPath,
-                                  ongoing.surfaceCondition?.trim() || null,
-                                  now,
-                                  now,
-                                  getHarness(),
-                                  ongoing.anchorOrdinal ?? null,
-                                  kind,
-                                  saveId,
-                                  writtenAtTotalDays,
-                              );
+                    const columns = [
+                        "type",
+                        "status",
+                        "content",
+                        "project_path",
+                        "surface_condition",
+                    ];
+                    const values: Array<string | number | null> = [
+                        "ongoing",
+                        "active",
+                        options.content,
+                        ongoing.projectPath,
+                        ongoing.surfaceCondition?.trim() || null,
+                    ];
+                    if (noteEmbeddingColumnExists(db)) {
+                        columns.push("surface_condition_embedding");
+                        values.push(embeddingJson);
+                    }
+                    if (noteColumnExists(db, "embedding_model_id")) {
+                        columns.push("embedding_model_id");
+                        values.push(ongoing.embeddingModelId ?? null);
+                    }
+                    if (noteColumnExists(db, "trigger_kind")) {
+                        columns.push("trigger_kind");
+                        values.push(triggerKind);
+                    }
+                    columns.push(
+                        "created_at",
+                        "updated_at",
+                        "harness",
+                        "anchor_ordinal",
+                        "ongoing_kind",
+                        "save_id",
+                        "written_at_total_days",
+                    );
+                    values.push(
+                        now,
+                        now,
+                        getHarness(),
+                        ongoing.anchorOrdinal ?? null,
+                        kind,
+                        saveId,
+                        writtenAtTotalDays,
+                    );
+                    if (noteStanceColumnsExist(db)) {
+                        columns.push(
+                            "stance_state",
+                            "stance_actor",
+                            "stance_source_turn_id",
+                            "stance_evidence",
+                        );
+                        values.push(kind === "aftermath" ? "unresolved" : null, null, null, null);
+                    }
+                    const placeholders = columns.map(() => "?").join(", ");
+                    return db
+                        .prepare(
+                            `INSERT INTO notes (${columns.join(", ")}) VALUES (${placeholders}) RETURNING *`,
+                        )
+                        .get(...values);
                 })()
               : db
                     .prepare(
@@ -571,11 +793,14 @@ export function getOngoingNotes(
 
 /**
  * Bounded drain for game-scoped ongoing notes:
- * - aftermath expires after one full game day (ageDays > 1); a cross-surface or
- *   earlier-session voicing mention must not dismiss it before the Day +1 Game
- *   session has received it
- * - personal_thought expires after 3 game days
+ * - aftermath fades after 2 full game days (ageDays > 2), independent of any
+ *   cross-surface voicing marker
+ * - conversational_follow_up personal_thought expires after 7 game days
+ *   (5-7 day window), other personal_thought after 3 game days
  */
+export const AFTERMATH_MAX_AGE_DAYS = 2;
+const CONVERSATIONAL_FOLLOW_UP_TTL_DAYS = 7;
+const PERSONAL_THOUGHT_TTL_DAYS = 3;
 export function pruneOngoingNotes(
     db: Database,
     projectPath: string,
@@ -595,13 +820,279 @@ export function pruneOngoingNotes(
         if (typeof note.writtenAtTotalDays !== "number") continue;
         if (note.writtenAtTotalDays > options.currentTotalDays) continue;
         const ageDays = options.currentTotalDays - note.writtenAtTotalDays;
-        const expiredAftermath = note.ongoingKind === "aftermath" && ageDays > 1;
-        const expiredThought = note.ongoingKind === "personal_thought" && ageDays > 3;
-        if (expiredAftermath || expiredThought) {
+        const expiredAftermath =
+            note.ongoingKind === "aftermath" && ageDays > AFTERMATH_MAX_AGE_DAYS;
+        const thoughtTtlDays =
+            note.triggerKind === "conversational_follow_up"
+                ? CONVERSATIONAL_FOLLOW_UP_TTL_DAYS
+                : PERSONAL_THOUGHT_TTL_DAYS;
+        const expiredThought = note.ongoingKind === "personal_thought" && ageDays > thoughtTtlDays;
+        if (expiredAftermath) {
+            const result = transitionAftermathStance(db, {
+                projectPath,
+                noteId: note.id,
+                to: "faded",
+            });
+            if (result.ok && result.outcome === "updated") dismissed += 1;
+        } else if (expiredThought) {
             dismissed += stmt.run(now, note.id).changes;
         }
     }
     return dismissed;
+}
+
+export interface GetActiveAftermathNoteOptions {
+    saveId?: string | null;
+    currentTotalDays?: number | null;
+}
+
+function normalizedOptionalText(value: unknown): string | null {
+    return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export interface AftermathStanceTransitionInput {
+    projectPath: string;
+    noteId?: number;
+    saveId?: string | null;
+    currentTotalDays?: number | null;
+    to?: AftermathStance;
+    next?: AftermathStance;
+    state?: AftermathStance;
+    target?: AftermathStance;
+    actor?: string | null;
+    sourceTurnId?: string | null;
+    turnId?: string | null;
+    evidence?: string | null;
+}
+
+export interface AftermathTransitionResult {
+    ok: boolean;
+    outcome: "updated" | "noop" | "rejected" | "not_found";
+    reason?: string;
+    note: Note | null;
+    id?: number;
+    status?: NoteStatus;
+    stanceState?: AftermathStance | null;
+    stanceActor?: string | null;
+    stanceSourceTurnId?: string | null;
+    stanceEvidence?: string | null;
+}
+
+function aftermathTransitionResult(
+    ok: boolean,
+    outcome: AftermathTransitionResult["outcome"],
+    note: Note | null,
+    reason?: string,
+): AftermathTransitionResult {
+    return {
+        ok,
+        outcome,
+        ...(reason === undefined ? {} : { reason }),
+        note,
+        ...(note === null
+            ? {}
+            : {
+                  id: note.id,
+                  status: note.status,
+                  stanceState: note.stanceState,
+                  stanceActor: note.stanceActor,
+                  stanceSourceTurnId: note.stanceSourceTurnId,
+                  stanceEvidence: note.stanceEvidence,
+              }),
+    };
+}
+
+/**
+ * The active aftermath note for a continuity, independent of any voicing marker.
+ * Returns the newest active note if legacy data holds more than one.
+ */
+export function getActiveAftermathNote(
+    db: Database,
+    projectPath: string,
+    options: GetActiveAftermathNoteOptions = {},
+): Note | null {
+    const active = getOngoingNotes(db, projectPath, {
+        status: "active",
+        ...(options.saveId === undefined ? {} : { saveId: options.saveId }),
+        ...(options.currentTotalDays === undefined || options.currentTotalDays === null
+            ? {}
+            : { currentTotalDays: options.currentTotalDays }),
+    }).filter(
+        (note) =>
+            note.ongoingKind === "aftermath" &&
+            (note.stanceState === null ||
+                note.stanceState === "unresolved" ||
+                note.stanceState === "softened"),
+    );
+    return active.length > 0 ? active[active.length - 1]! : null;
+}
+
+/**
+ * The only SQL writer for an aftermath note's stance and terminal status.
+ * `reconciled` requires actor + sourceTurnId + non-empty evidence; terminal
+ * notes are never revived.
+ */
+export function transitionAftermathStance(
+    db: Database,
+    input: AftermathStanceTransitionInput,
+): AftermathTransitionResult {
+    const target = input.to ?? input.next ?? input.state ?? input.target;
+    if (target === undefined || !AFTERMATH_STANCES.has(target)) {
+        return aftermathTransitionResult(false, "rejected", null, "invalid_target_stance");
+    }
+    const note =
+        input.noteId !== undefined
+            ? getNoteById(db, input.noteId)
+            : getActiveAftermathNote(db, input.projectPath, {
+                  ...(input.saveId === undefined ? {} : { saveId: input.saveId }),
+                  ...(input.currentTotalDays === undefined
+                      ? {}
+                      : { currentTotalDays: input.currentTotalDays }),
+              });
+    if (note === null || note.projectPath !== input.projectPath) {
+        return aftermathTransitionResult(false, "not_found", null, "not_found");
+    }
+    if (note.type !== "ongoing" || note.ongoingKind !== "aftermath") {
+        return aftermathTransitionResult(false, "rejected", note, "not_aftermath");
+    }
+    const current: AftermathStance =
+        note.status === "dismissed"
+            ? (note.stanceState ?? "faded")
+            : (note.stanceState ?? "unresolved");
+    if (
+        note.status === "dismissed" ||
+        current === "reconciled" ||
+        current === "faded"
+    ) {
+        if (target === current) {
+            return aftermathTransitionResult(true, "noop", note);
+        }
+        return aftermathTransitionResult(false, "rejected", note, "terminal_stance");
+    }
+    const actor = normalizedOptionalText(input.actor);
+    const sourceTurnId = normalizedOptionalText(input.sourceTurnId ?? input.turnId);
+    const evidence = normalizedOptionalText(input.evidence);
+    if (target === "unresolved") {
+        if (current === "unresolved") {
+            return aftermathTransitionResult(true, "noop", note);
+        }
+        return aftermathTransitionResult(false, "rejected", note, "invalid_transition");
+    }
+    if (target === "softened") {
+        if (current !== "unresolved" && current !== "softened") {
+            return aftermathTransitionResult(false, "rejected", note, "invalid_transition");
+        }
+    }
+    if (target === "reconciled") {
+        if (actor === null) {
+            return aftermathTransitionResult(false, "rejected", note, "actor_required");
+        }
+        if (sourceTurnId === null) {
+            return aftermathTransitionResult(false, "rejected", note, "source_turn_id_required");
+        }
+        if (evidence === null) {
+            return aftermathTransitionResult(false, "rejected", note, "evidence_required");
+        }
+    }
+    const now = Date.now();
+    const sets: string[] = ["updated_at = ?"];
+    const params: Array<string | number | null> = [now];
+    if (noteStanceColumnsExist(db)) {
+        sets.push("stance_state = ?");
+        params.push(target);
+        if (target === "reconciled" || target === "softened") {
+            sets.push("stance_actor = ?");
+            params.push(actor ?? note.stanceActor);
+            sets.push("stance_source_turn_id = ?");
+            params.push(sourceTurnId ?? note.stanceSourceTurnId);
+            sets.push("stance_evidence = ?");
+            params.push(evidence ?? note.stanceEvidence);
+        } else if (target === "faded") {
+            if (actor !== null) {
+                sets.push("stance_actor = ?");
+                params.push(actor);
+            }
+            if (sourceTurnId !== null) {
+                sets.push("stance_source_turn_id = ?");
+                params.push(sourceTurnId);
+            }
+            if (evidence !== null) {
+                sets.push("stance_evidence = ?");
+                params.push(evidence);
+            }
+        }
+    }
+    if (target === "reconciled" || target === "faded") {
+        sets.push("status = 'dismissed'");
+    }
+    params.push(note.id);
+    const result = db
+        .prepare(`UPDATE notes SET ${sets.join(", ")} WHERE id = ? AND status = 'active' RETURNING *`)
+        .get(...params);
+    if (!isNoteRow(result)) {
+        return aftermathTransitionResult(false, "not_found", null, "not_found");
+    }
+    const updatedNote = toNote(result);
+    syncRelationalStanceAfterAftermathMutation(db, {
+        projectPath: input.projectPath,
+        note: updatedNote,
+    });
+    return aftermathTransitionResult(true, "updated", updatedNote);
+}
+
+export interface ReconcileRelationalStanceFromTurnInput
+    extends Omit<AftermathStanceTransitionInput, "to" | "next" | "state" | "target"> {
+    db?: Database;
+    sessionId?: string;
+    to?: AftermathStance;
+    next?: AftermathStance;
+    state?: AftermathStance;
+    target?: AftermathStance;
+    targetStance?: AftermathStance;
+    stance?: AftermathStance;
+    playerText?: string;
+}
+
+/**
+ * One validated reconciliation entry point backed by transitionAftermathStance.
+ * Accepts either (db, input) or a single input object carrying `db`.
+ */
+export function reconcileRelationalStanceFromTurn(
+    db: Database,
+    input: ReconcileRelationalStanceFromTurnInput,
+): AftermathTransitionResult;
+export function reconcileRelationalStanceFromTurn(
+    input: ReconcileRelationalStanceFromTurnInput & { db: Database },
+): AftermathTransitionResult;
+export function reconcileRelationalStanceFromTurn(
+    dbOrInput: Database | (ReconcileRelationalStanceFromTurnInput & { db: Database }),
+    maybeInput?: ReconcileRelationalStanceFromTurnInput,
+): AftermathTransitionResult {
+    let db: Database;
+    let input: ReconcileRelationalStanceFromTurnInput;
+    if (maybeInput !== undefined) {
+        db = dbOrInput as Database;
+        input = maybeInput;
+    } else {
+        const { db: embeddedDb, ...rest } = dbOrInput as ReconcileRelationalStanceFromTurnInput & {
+            db: Database;
+        };
+        db = embeddedDb;
+        input = rest;
+    }
+    const target =
+        input.to ??
+        input.next ??
+        input.state ??
+        input.target ??
+        input.targetStance ??
+        input.stance ??
+        "reconciled";
+    return transitionAftermathStance(db, {
+        ...input,
+        to: target,
+        evidence: input.evidence ?? input.playerText ?? null,
+    });
 }
 
 /**
@@ -718,20 +1209,50 @@ export function updateNote(
     }
 
     if (existing.type === "ongoing") {
+        const contentChanged =
+            updates.content !== undefined && updates.content !== existing.content;
+        const nextSurfaceCondition =
+            updates.surfaceCondition === undefined
+                ? undefined
+                : updates.surfaceCondition?.trim() || null;
+        const surfaceChanged =
+            updates.surfaceCondition !== undefined &&
+            nextSurfaceCondition !== existing.surfaceCondition;
         if (updates.surfaceCondition !== undefined) {
             sets.push("surface_condition = ?");
-            params.push(updates.surfaceCondition?.trim() || null);
-            if (updates.surfaceConditionEmbedding === undefined && noteEmbeddingColumnExists(db)) {
+            params.push(nextSurfaceCondition ?? null);
+        }
+        if (updates.triggerKind !== undefined && noteColumnExists(db, "trigger_kind")) {
+            sets.push("trigger_kind = ?");
+            params.push(
+                updates.triggerKind !== null && NOTE_TRIGGER_KINDS.has(updates.triggerKind)
+                    ? updates.triggerKind
+                    : null,
+            );
+        }
+        const providesEmbedding = updates.surfaceConditionEmbedding !== undefined;
+        if ((contentChanged || surfaceChanged) && !providesEmbedding) {
+            if (noteEmbeddingColumnExists(db)) {
                 sets.push("surface_condition_embedding = NULL");
             }
+            if (noteColumnExists(db, "embedding_model_id")) {
+                sets.push("embedding_model_id = NULL");
+            }
         }
-        if (updates.surfaceConditionEmbedding !== undefined && noteEmbeddingColumnExists(db)) {
+        if (providesEmbedding && noteEmbeddingColumnExists(db)) {
             sets.push("surface_condition_embedding = ?");
             params.push(
                 Array.isArray(updates.surfaceConditionEmbedding)
                     ? JSON.stringify(updates.surfaceConditionEmbedding)
                     : null,
             );
+            if (noteColumnExists(db, "embedding_model_id")) {
+                sets.push("embedding_model_id = ?");
+                params.push(updates.embeddingModelId ?? null);
+            }
+        } else if (updates.embeddingModelId !== undefined && noteColumnExists(db, "embedding_model_id")) {
+            sets.push("embedding_model_id = ?");
+            params.push(updates.embeddingModelId);
         }
     }
 
@@ -813,9 +1334,17 @@ export function updateOngoingNoteCueEmbedding(
     db: Database,
     noteId: number,
     embedding: readonly number[] | null,
+    modelId?: string | null,
 ): void {
     if (!noteEmbeddingColumnExists(db)) return;
     const encoded = Array.isArray(embedding) && embedding.length > 0 ? JSON.stringify(embedding) : null;
+    const hasModelColumn = noteColumnExists(db, "embedding_model_id");
+    if (hasModelColumn) {
+        db.prepare(
+            "UPDATE notes SET surface_condition_embedding = ?, embedding_model_id = ?, updated_at = ? WHERE id = ? AND type = 'ongoing'",
+        ).run(encoded, encoded === null ? null : (modelId ?? null), Date.now(), noteId);
+        return;
+    }
     db.prepare("UPDATE notes SET surface_condition_embedding = ?, updated_at = ? WHERE id = ? AND type = 'ongoing'")
         .run(encoded, Date.now(), noteId);
 }
@@ -836,6 +1365,31 @@ export function dismissNotes(
                 }
                 if (existing.status === "dismissed") {
                     return { noteId, outcome: "already_dismissed" };
+                }
+                if (existing.ongoingKind === "aftermath") {
+                    const transitioned = transitionAftermathStance(db, {
+                        projectPath: scope.projectPath,
+                        noteId,
+                        to: "faded",
+                        actor: "dismiss",
+                        sourceTurnId: "dismiss_notes",
+                        evidence: "dismissed",
+                    });
+                    if (transitioned.ok && transitioned.outcome === "updated") {
+                        syncRelationalStanceAfterAftermathMutation(db, {
+                            projectPath: scope.projectPath,
+                            note: transitioned.note,
+                            sessionId: scope.sessionId,
+                            saveId: existing.saveId,
+                        });
+                    }
+                    return {
+                        noteId,
+                        outcome:
+                            transitioned.ok && transitioned.outcome === "updated"
+                                ? "dismissed"
+                                : "already_dismissed",
+                    };
                 }
 
                 const result = db

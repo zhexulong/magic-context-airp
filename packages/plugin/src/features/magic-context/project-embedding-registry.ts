@@ -165,6 +165,15 @@ export interface ProjectEmbeddingRegistrationSnapshot {
     /** Memory embeddings are on: a provider is configured and `memory.enabled`
      *  is not false. Gates only memory rows, never session history. */
     enabled: boolean;
+    /** A provider is configured and registered active (not `off`, not
+     *  observation mode). It does not imply any vectors exist yet. */
+    providerConfigured: boolean;
+    /** A query embedding can be requested on the live query path. Does not
+     *  require the session's history chunks to have been backfilled. */
+    semanticQueryReady: boolean;
+    /** Compartment-chunk indexing is enabled and available under the active
+     *  `chunkModelId`; gates chunk backfill and coverage endpoints. */
+    historyIndexed: boolean;
     /** History (compartment chunk) embeddings are on. Needs only a provider
      *  that is configured and not `off`; `memory.enabled` does not affect it. */
     historyEnabled: boolean;
@@ -876,8 +885,11 @@ function snapshotFor(
     registration: ProjectEmbeddingRegistration,
 ): ProjectEmbeddingRegistrationSnapshot {
     const providerIsOn = registration.providerIdentity !== OFF_PROVIDER_IDENTITY;
-    const historyEnabled = !registration.observationMode && providerIsOn;
-    const enabled = historyEnabled && registration.features.memoryEnabled;
+    const providerConfigured = !registration.observationMode && providerIsOn;
+    const historyEnabled = providerConfigured;
+    const semanticQueryReady = providerConfigured;
+    const historyIndexed = providerConfigured && registration.chunkModelId !== "off";
+    const enabled = providerConfigured && registration.features.memoryEnabled;
     const gitCommitEnabled =
         !registration.observationMode && providerIsOn && registration.features.gitCommitEnabled;
     const configuredModel =
@@ -899,6 +911,9 @@ function snapshotFor(
             ? { memoryDisabledReason: registration.memoryDisabledReason }
             : {}),
         enabled,
+        providerConfigured,
+        semanticQueryReady,
+        historyIndexed,
         historyEnabled,
         gitCommitEnabled,
         modelId: registration.observationMode || !providerIsOn ? "off" : registration.modelId,
@@ -1352,7 +1367,7 @@ export function sweepStaleEmbeddingIdentitiesForProject(
         },
         {
             scope: "chunk",
-            enabled: snapshot.historyEnabled && snapshot.chunkModelId !== "off",
+            enabled: snapshot.historyIndexed,
             currentModelId: snapshot.chunkModelId,
         },
     ];
@@ -1671,6 +1686,9 @@ export function registerProjectShadowEmbedding(
         generation,
         features: { memoryEnabled: true, gitCommitEnabled: true },
         enabled: true,
+        providerConfigured: true,
+        semanticQueryReady: true,
+        historyIndexed: true,
         historyEnabled: true,
         gitCommitEnabled: true,
         modelId: registration.modelId,
@@ -3028,7 +3046,7 @@ export function installProjectEmbeddingSearchBridge(
         // The bridge is already constructed; never instantiate a provider here.
         config: { provider: "off" },
         provider,
-        observationMode: !snapshot.historyEnabled,
+        observationMode: !snapshot.semanticQueryReady,
     });
 }
 
@@ -3512,7 +3530,7 @@ async function embedCompartmentChunkBatch(
     signal?: AbortSignal,
 ): Promise<number> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
-    if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") return 0;
+    if (!snapshot?.historyIndexed) return 0;
 
     repairMisScopedCompartmentChunkEmbeddingsForProject(db, projectIdentity);
     const priorModels = db.prepare(`SELECT COUNT(*) AS total,
@@ -3794,7 +3812,7 @@ async function drainCompartmentChunkBacklogForProject(
     deadline: number,
 ): Promise<number> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
-    if (!snapshot?.historyEnabled) return 0;
+    if (!snapshot?.historyIndexed) return 0;
 
     const holderId = `chunk-embed-sweep-${randomUUID()}`;
     const lease = acquireGitSweepLease(db, projectIdentity, holderId, { ignoreCooldown: true });
@@ -3908,7 +3926,7 @@ export async function embedSessionCompartmentChunks(
     },
 ): Promise<SessionChunkBackfillOutcome> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
-    if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") {
+    if (!snapshot?.historyIndexed) {
         return { status: "disabled", embedded: 0, total: 0 };
     }
     if (options?.automatic && !options.databaseWorker) {
@@ -4170,7 +4188,7 @@ export function getEmbeddingCoverageStatus(
     sessionId: string,
 ): EmbeddingCoverageStatus {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
-    if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") {
+    if (!snapshot?.historyIndexed) {
         return {
             enabled: false,
             model: snapshot?.model ?? "off",
@@ -4226,7 +4244,7 @@ export async function getAutoEmbeddingSessionCoverage(
     sessionId: string,
 ): Promise<{ enabled: boolean; embedded: number; total: number }> {
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
-    if (!snapshot?.historyEnabled || snapshot.chunkModelId === "off") {
+    if (!snapshot?.historyIndexed) {
         return { enabled: false, embedded: 0, total: 0 };
     }
     const coverage = await countSessionCompartmentEmbedCoveragePolite(
