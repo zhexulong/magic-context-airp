@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getMagicContextStorageDir } from "../../../shared/data-path";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 
 import { classifyLocalEmbeddingFailure } from "./embedding-failure";
@@ -16,6 +17,7 @@ import {
     isNativeRuntimeMissingError,
     type LocalEmbeddingDtype,
     LocalEmbeddingProvider,
+    resolveDefaultLocalModelCacheDir,
     resolveLocalEmbeddingRuntime,
 } from "./embedding-local";
 import {
@@ -24,11 +26,15 @@ import {
 } from "./local-embedding-pooling";
 
 const originalHfEndpoint = process.env.HF_ENDPOINT;
+const originalModelCacheDir = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
 
 afterEach(() => {
     __resetLocalEmbeddingForTests();
     if (originalHfEndpoint === undefined) delete process.env.HF_ENDPOINT;
     else process.env.HF_ENDPOINT = originalHfEndpoint;
+    if (originalModelCacheDir === undefined)
+        delete process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+    else process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = originalModelCacheDir;
 });
 
 function nativeBindingLoadError(): Error & { code: string } {
@@ -72,6 +78,38 @@ function fakeTransformersModule(options?: {
         },
     };
 }
+
+describe("local embedding model cache directory", () => {
+    test("absolute MAGIC_CONTEXT_MODEL_CACHE_DIR overrides the default storage models directory", () => {
+        const absoluteDir = join(tmpdir(), "mc-shared-embedding-model-cache");
+        const defaultDir = join(getMagicContextStorageDir(), "models");
+        process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = absoluteDir;
+        try {
+            expect(resolveDefaultLocalModelCacheDir()).toBe(absoluteDir);
+            expect(resolveDefaultLocalModelCacheDir()).not.toBe(defaultDir);
+        } finally {
+            if (originalModelCacheDir === undefined)
+                delete process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+            else process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = originalModelCacheDir;
+        }
+    });
+
+    test("empty or relative MAGIC_CONTEXT_MODEL_CACHE_DIR falls back to the default", () => {
+        const defaultDir = join(getMagicContextStorageDir(), "models");
+        process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = "   ";
+        try {
+            expect(resolveDefaultLocalModelCacheDir()).toBe(defaultDir);
+            process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = "";
+            expect(resolveDefaultLocalModelCacheDir()).toBe(defaultDir);
+            process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = "relative/magic-context-models";
+            expect(resolveDefaultLocalModelCacheDir()).toBe(defaultDir);
+        } finally {
+            if (originalModelCacheDir === undefined)
+                delete process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+            else process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = originalModelCacheDir;
+        }
+    });
+});
 
 describe("local embedding remote host", () => {
     test("native runtime uses HF_ENDPOINT with one trailing slash", async () => {

@@ -1,6 +1,6 @@
 import { readdirSync, statSync } from "node:fs";
 import { stat, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workerData } from "node:worker_threads";
 import { DEFAULT_LOCAL_EMBEDDING_MODEL } from "../../../config/schema/magic-context";
@@ -326,10 +326,21 @@ let importTransformersNodeWasmFallbackForRuntime = async (): Promise<Transformer
     ).href;
     return (await importPluginModule(() => import(nodeWasmEntry))) as TransformersModule;
 };
-let modelCacheDirForRuntime = () =>
-    workerData?.magicContextEmbeddingWorker && typeof workerData.modelCacheDir === "string"
-        ? workerData.modelCacheDir
-        : join(getMagicContextStorageDir(), "models");
+export function resolveDefaultLocalModelCacheDir(): string {
+    if (
+        workerData?.magicContextEmbeddingWorker &&
+        typeof workerData.modelCacheDir === "string"
+    ) {
+        return workerData.modelCacheDir;
+    }
+    const envModelCacheDir = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR?.trim();
+    if (envModelCacheDir && isAbsolute(envModelCacheDir)) {
+        return envModelCacheDir;
+    }
+    return join(getMagicContextStorageDir(), "models");
+}
+
+let modelCacheDirForRuntime = resolveDefaultLocalModelCacheDir;
 let logForRuntime: (message: string, data?: unknown) => void = log;
 let injectWasmOrtForRuntime: () => Promise<boolean> = injectWasmOrt;
 
@@ -406,8 +417,7 @@ export function __setLocalEmbeddingTestHooks(hooks: LocalEmbeddingTestHooks): vo
     importTransformersNodeWasmFallbackForRuntime =
         hooks.importTransformersNodeWasmFallback ??
         importTransformersNodeWasmFallbackForRuntimeDefault;
-    modelCacheDirForRuntime =
-        hooks.modelCacheDir ?? (() => join(getMagicContextStorageDir(), "models"));
+    modelCacheDirForRuntime = hooks.modelCacheDir ?? resolveDefaultLocalModelCacheDir;
     logForRuntime = hooks.log ?? log;
 }
 
@@ -426,7 +436,7 @@ export function __resetLocalEmbeddingForTests(): void {
     importTransformersWasmFallbackForRuntime = importTransformersWasmFallbackForRuntimeDefault;
     importTransformersNodeWasmFallbackForRuntime =
         importTransformersNodeWasmFallbackForRuntimeDefault;
-    modelCacheDirForRuntime = () => join(getMagicContextStorageDir(), "models");
+    modelCacheDirForRuntime = resolveDefaultLocalModelCacheDir;
     logForRuntime = log;
     injectWasmOrtForRuntime = injectWasmOrt;
     loadedLocalEmbeddingRuntimes.clear();
