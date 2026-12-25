@@ -1127,6 +1127,7 @@ test("applyReflectNoteActions closes a personal_thought with fulfilled invalidat
             memories: [],
         });
         expect(prompt).toContain("unresolved interpersonal friction");
+        expect(prompt).toContain("keep speaker/subject explicit");
         expect(prompt).toContain("coldness");
         expect(prompt).toContain("offense");
         expect(prompt).toContain("hurt feelings");
