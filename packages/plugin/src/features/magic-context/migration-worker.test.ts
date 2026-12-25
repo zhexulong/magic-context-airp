@@ -10,6 +10,7 @@ import { __setMigrationWorkerEntryForTests } from "./migration-worker-client";
 import {
     __getMainThreadMigrationBodyCountForTests,
     FORK_MIGRATIONS,
+    hasPendingMigrations,
     LATEST_MIGRATION_VERSION,
     MIGRATIONS,
 } from "./migrations";
@@ -194,5 +195,32 @@ describe("startup migrations run on a worker thread", () => {
         expect(await opening).not.toBeNull();
         // Once the startup open has finished, the synchronous path reuses its handle.
         expect(openDatabase(dbPath)).not.toBeNull();
+    });
+
+    test("a pending fork migration is detected by hasPendingMigrations and runs via the worker", async () => {
+        const dbPath = join(root, "fork-pending.db");
+        expect(openDatabase(dbPath)).not.toBeNull();
+        closeDatabase();
+        const latestFork = FORK_MIGRATIONS[FORK_MIGRATIONS.length - 1];
+        expect(latestFork).toBeDefined();
+        const setup = new Database(dbPath);
+        try {
+            setup.prepare("DELETE FROM schema_migrations WHERE version = ?").run(latestFork.version);
+            expect(hasPendingMigrations(setup)).toBe(true);
+        } finally {
+            closeQuietly(setup);
+        }
+
+        const migrated = await openDatabaseAsync({ dbPath });
+        expect(migrated).not.toBeNull();
+        const check = new Database(dbPath);
+        try {
+            expect(hasPendingMigrations(check)).toBe(false);
+            expect(
+                check.prepare("SELECT 1 FROM schema_migrations WHERE version = ?").get(latestFork.version),
+            ).not.toBeNull();
+        } finally {
+            closeQuietly(check);
+        }
     });
 });

@@ -3483,7 +3483,7 @@ export function hasPendingMigrations(db: Database): boolean {
         .get();
     if (bookkeeping == null) return true;
     const currentVersion = getCurrentVersion(db);
-    return MIGRATIONS.some(
+    return APPLIED_MIGRATIONS.some(
         (candidate) =>
             candidate.version > currentVersion && !isMigrationApplied(db, candidate.version),
     );
