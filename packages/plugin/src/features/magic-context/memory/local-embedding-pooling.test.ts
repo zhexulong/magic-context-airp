@@ -205,6 +205,40 @@ describe("local sentence-transformers pooling metadata", () => {
         ]);
     });
 
+    test("absolute MAGIC_CONTEXT_MODEL_CACHE_DIR overrides the default pooling metadata directory", async () => {
+        const model = "fixture/env-model-cache-pooling";
+        const modelCacheDir = tempDirectory("mc-pooling-env-cache-");
+        const previous = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+        process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = modelCacheDir;
+        __setLocalEmbeddingPoolingForTests(model, null);
+        try {
+            const metadata = await preflightLocalEmbeddingPooling(model, {
+                fetcher: async (url) => {
+                    if (url.endsWith("/modules.json")) {
+                        return Response.json([
+                            { idx: 0, name: "pool", path: "1_Pooling", type: "sentence_transformers.models.Pooling" },
+                        ]);
+                    }
+                    if (url.endsWith("/1_Pooling/config.json")) {
+                        return Response.json({ pooling_mode_cls_token: true });
+                    }
+                    return new Response(null, { status: 404 });
+                },
+                logger: () => {},
+            });
+            expect(metadata.status).toBe("ready");
+            expect(metadata.pooling).toBe("cls");
+            const digest = createHash("sha256").update(model).digest("hex");
+            expect(
+                existsSync(join(modelCacheDir, ".pooling-metadata", digest, "resolution.json")),
+            ).toBe(true);
+            expect(getCachedLocalEmbeddingPooling(model, modelCacheDir)?.pooling).toBe("cls");
+        } finally {
+            if (previous === undefined) delete process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+            else process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = previous;
+        }
+    });
+
     test("retries unresolved metadata and switches to CLS identity after a successful fetch", async () => {
         const model = "fixture/retry-pooling";
         const modelCacheDir = join(getMagicContextStorageDir(), "models");

@@ -203,6 +203,7 @@ interface ProjectEmbeddingRegistration {
     modelId: string;
     chunkModelId: string;
     observationMode: boolean;
+    modelCacheDir?: string;
 }
 
 interface UnembeddedMemoryRow {
@@ -756,7 +757,7 @@ function resolveEmbeddingConfig(config?: EmbeddingConfig): EmbeddingConfig {
 
 function createProvider(
     config: EmbeddingConfig,
-    context?: { projectRoot: string; session: string },
+    context?: { projectRoot: string; session: string; modelCacheDir?: string },
 ): EmbeddingProvider | null {
     // `off` is an intentional no-provider configuration, including in tests.
     if (config.provider === "off") {
@@ -795,6 +796,7 @@ function createProvider(
             config.max_input_tokens,
             config.local_dtype,
             config.local_runtime,
+            context?.modelCacheDir,
         );
     }
 
@@ -1502,6 +1504,7 @@ export function registerProjectEmbedding(
     config: EmbeddingConfig,
     features: EmbeddingFeatures,
     sourceDirectory: string,
+    options?: { modelCacheDir?: string },
 ): ProjectEmbeddingRegistrationSnapshot {
     const resolvedConfig = resolveEmbeddingConfig(config);
     if (resolvedConfig.provider === "local") {
@@ -1539,11 +1542,13 @@ export function registerProjectEmbedding(
     const runtimeFingerprint = getRuntimeFingerprint(resolvedConfig);
     const chunkModelId = getChunkEmbeddingModelId(resolvedConfig, providerIdentity);
     const prior = projectRegistrations.get(projectIdentity);
+    const modelCacheDir = options?.modelCacheDir;
     const canReuseProvider =
         prior !== undefined &&
         !prior.observationMode &&
         prior.runtimeFingerprint === runtimeFingerprint &&
-        prior.providerIdentity === providerIdentity;
+        prior.providerIdentity === providerIdentity &&
+        prior.modelCacheDir === modelCacheDir;
     recordActiveEmbeddingIdentity(db, projectIdentity, providerIdentity, chunkModelId, features);
     // Synthetic ledger sessions (this project's primary and shadow batch keys)
     // are never deleted through session teardown, so prune their expired rows
@@ -1572,6 +1577,7 @@ export function registerProjectEmbedding(
         modelId: providerIdentity === OFF_PROVIDER_IDENTITY ? "off" : providerIdentity,
         chunkModelId: providerIdentity === OFF_PROVIDER_IDENTITY ? "off" : chunkModelId,
         observationMode: false,
+        ...(modelCacheDir === undefined ? {} : { modelCacheDir }),
     };
 
     projectRegistrations.set(projectIdentity, registration);
@@ -3078,6 +3084,9 @@ function getOrCreateProjectProvider(
     const provider = createProvider(registration.config, {
         projectRoot: registration.sourceDirectory,
         session: `project:${registration.projectIdentity}`,
+        ...(registration.modelCacheDir === undefined
+            ? {}
+            : { modelCacheDir: registration.modelCacheDir }),
     });
     registration.provider = provider;
     return provider;

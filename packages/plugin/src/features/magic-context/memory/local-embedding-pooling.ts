@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { getMagicContextStorageDir } from "../../../shared/data-path";
 import { log } from "../../../shared/logger";
 import { writeStorageFileAsync } from "../../../shared/storage-permissions";
@@ -39,8 +39,16 @@ const LEGACY_MEAN_POOLING: LocalEmbeddingPoolingMetadata = {
     reason: "no sentence-transformers Pooling module is declared; preserving legacy mean pooling and normalization",
 };
 
-function defaultModelCacheDir(): string {
+export function resolveConfiguredLocalModelCacheDir(): string {
+    const envModelCacheDir = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR?.trim();
+    if (envModelCacheDir && isAbsolute(envModelCacheDir)) {
+        return envModelCacheDir;
+    }
     return join(getMagicContextStorageDir(), "models");
+}
+
+function defaultModelCacheDir(): string {
+    return resolveConfiguredLocalModelCacheDir();
 }
 
 function metadataDirectory(model: string, modelCacheDir: string): string {

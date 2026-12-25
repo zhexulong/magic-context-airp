@@ -1,6 +1,6 @@
 import { readdirSync, statSync } from "node:fs";
 import { stat, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workerData } from "node:worker_threads";
 import { DEFAULT_LOCAL_EMBEDDING_MODEL } from "../../../config/schema/magic-context";
@@ -28,6 +28,7 @@ import {
     type LocalEmbeddingPoolingMetadata,
     logLocalEmbeddingPoolingDecisionOnce,
     logLocalEmbeddingPoolingUnavailableOnce,
+    resolveConfiguredLocalModelCacheDir,
     UNRESOLVED_LOCAL_EMBEDDING_POOLING,
 } from "./local-embedding-pooling";
 import { configureTransformersRemoteHost } from "./transformers-remote-host";
@@ -333,11 +334,7 @@ export function resolveDefaultLocalModelCacheDir(): string {
     ) {
         return workerData.modelCacheDir;
     }
-    const envModelCacheDir = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR?.trim();
-    if (envModelCacheDir && isAbsolute(envModelCacheDir)) {
-        return envModelCacheDir;
-    }
-    return join(getMagicContextStorageDir(), "models");
+    return resolveConfiguredLocalModelCacheDir();
 }
 
 let modelCacheDirForRuntime = resolveDefaultLocalModelCacheDir;
@@ -814,6 +811,7 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
     private readonly model: string;
     private readonly dtype: LocalEmbeddingDtype;
     private readonly runtimePreference: LocalEmbeddingRuntime;
+    private readonly modelCacheDir: string | undefined;
     private pipeline: EmbeddingPipeline | null = null;
     private poolingMetadata: LocalEmbeddingPoolingMetadata | null = null;
     private readonly workerClient: EmbeddingWorkerClient | null;
@@ -831,16 +829,18 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
         maxInputTokens = 512,
         dtype: LocalEmbeddingDtype = DEFAULT_LOCAL_DTYPE,
         runtimePreference: LocalEmbeddingRuntime = "auto",
+        modelCacheDir?: string,
     ) {
         this.model = model;
         this.maxInputTokens = maxInputTokens;
         this.dtype = dtype || DEFAULT_LOCAL_DTYPE;
         this.runtimePreference = runtimePreference;
+        this.modelCacheDir = modelCacheDir;
         this.workerClient =
             !workerData?.magicContextEmbeddingWorker && !useInThreadTestRuntime
                 ? (workerFactoryForTests ?? ((data) => new EmbeddingWorkerClient(data)))({
                       magicContextEmbeddingWorker: true,
-                      modelCacheDir: modelCacheDirForRuntime(),
+                      modelCacheDir: this.modelCacheDir ?? modelCacheDirForRuntime(),
                       enforcePrivateStoragePermissions: shouldEnforcePrivateStoragePermissions(),
                       harness: getHarness(),
                       model,
@@ -932,7 +932,7 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
                 // (e.g. ~\.cache\opencode\packages\...\node_modules\@huggingface\transformers\.cache)
                 // can be inaccessible or non-writable, causing "Unable to get model file path
                 // or buffer" failures. Using our own storage dir survives plugin updates too.
-                const modelCacheDir = modelCacheDirForRuntime();
+                const modelCacheDir = this.modelCacheDir ?? modelCacheDirForRuntime();
                 const cachedPoolingMetadata = getCachedLocalEmbeddingPooling(
                     this.model,
                     modelCacheDir,

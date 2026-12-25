@@ -40,6 +40,7 @@ import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 
 import {
 	ensureProjectRegisteredFromPiDirectory,
+	pinPiEmbeddingBootstrapEnv,
 	unregisterPiProjectEmbeddings,
 } from "./embedding-bootstrap";
 import { createTestDb } from "./test-utils.test";
@@ -616,6 +617,78 @@ describe("ensureProjectRegisteredFromPiDirectory", () => {
 			_resetProjectEmbeddingRegistryForTests();
 			if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
 			else process.env.XDG_CONFIG_HOME = previous;
+			closeQuietly(db);
+		}
+	});
+
+	it("keeps pinned boot XDG_CONFIG_HOME and modelCacheDir after process env is restored", async () => {
+		const db = createTestDb();
+		const directory = createTestTempDir("pi-pinned-env-project-").dir;
+		const pinnedConfigHome = createTestTempDir("pi-pinned-env-config-").dir;
+		const operatorConfigHome = createTestTempDir("pi-operator-env-config-").dir;
+		const pinnedModelCacheDir = createTestTempDir("pi-pinned-env-models-").dir;
+		const previousConfig = process.env.XDG_CONFIG_HOME;
+		const previousCache = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+		const preflightSpy = spyOn(localPooling, "preflightLocalEmbeddingPooling").mockResolvedValue({
+			status: "ready",
+			pooling: "cls",
+			normalize: true,
+			declared: true,
+			reason: "fixture",
+		});
+		const registerSpy = spyOn(projectEmbedding, "registerProjectEmbedding");
+		try {
+			await fs.mkdir(path.join(pinnedConfigHome, "cortexkit"), { recursive: true });
+			await fs.writeFile(
+				path.join(pinnedConfigHome, "cortexkit", "magic-context.jsonc"),
+				JSON.stringify({
+					embedding: {
+						provider: "local",
+						model: "Xenova/bge-small-zh-v1.5",
+						local_dtype: "q8",
+					},
+				}),
+			);
+			await fs.mkdir(path.join(operatorConfigHome, "cortexkit"), { recursive: true });
+			await fs.writeFile(
+				path.join(operatorConfigHome, "cortexkit", "magic-context.jsonc"),
+				JSON.stringify({ embedding: { provider: "off" } }),
+			);
+
+			pinPiEmbeddingBootstrapEnv(db, {
+				xdgConfigHome: pinnedConfigHome,
+				modelCacheDir: pinnedModelCacheDir,
+			});
+
+			// Simulate host restoring process.env after loader.reload() finishes.
+			process.env.XDG_CONFIG_HOME = operatorConfigHome;
+			delete process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+
+			await ensureProjectRegisteredFromPiDirectory(directory, db, {
+				preflightLocalPooling: true,
+			});
+
+			const projectIdentity = resolveProjectIdentity(directory);
+			expect(projectIdentity).toBeTruthy();
+			const snap = getProjectEmbeddingSnapshot(projectIdentity as string);
+			expect(snap?.provider).toBe("local");
+			expect(snap?.model).toBe("Xenova/bge-small-zh-v1.5");
+			expect(preflightSpy).toHaveBeenCalledWith("Xenova/bge-small-zh-v1.5", {
+				modelCacheDir: pinnedModelCacheDir,
+			});
+			expect(registerSpy.mock.calls[0]?.[5]).toEqual({
+				modelCacheDir: pinnedModelCacheDir,
+			});
+			expect(process.env.XDG_CONFIG_HOME).toBe(operatorConfigHome);
+			expect(process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR).toBeUndefined();
+		} finally {
+			preflightSpy.mockRestore();
+			registerSpy.mockRestore();
+			_resetProjectEmbeddingRegistryForTests();
+			if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = previousConfig;
+			if (previousCache === undefined) delete process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR;
+			else process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR = previousCache;
 			closeQuietly(db);
 		}
 	});

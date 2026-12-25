@@ -22,7 +22,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type {
 	ExtensionAPI,
 	ModelRegistry,
@@ -211,7 +211,9 @@ import { registerPiDroppedInputGuard } from "./dropped-input-guard-pi";
 import { EmbeddedPiHistorianRunner } from "./embedded-pi-historian-runner";
 import {
 	ensureProjectRegisteredFromPiDirectory,
+	pinPiEmbeddingBootstrapEnv,
 	shutdownPiProjectEmbeddings,
+	withPinnedConfigHome,
 } from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
 import { __gamebuddyReadPresetSegments } from "./gamebuddy-preset-segments-source";
@@ -1568,6 +1570,20 @@ async function startPiMagicContextRuntime(
 		return;
 	}
 
+	const rawBootXdgConfigHome = process.env.XDG_CONFIG_HOME?.trim();
+	const bootXdgConfigHome =
+		rawBootXdgConfigHome && isAbsolute(rawBootXdgConfigHome)
+			? rawBootXdgConfigHome
+			: undefined;
+	const rawBootModelCacheDir = process.env.MAGIC_CONTEXT_MODEL_CACHE_DIR?.trim();
+	const bootModelCacheDir =
+		rawBootModelCacheDir && isAbsolute(rawBootModelCacheDir)
+			? rawBootModelCacheDir
+			: undefined;
+	pinPiEmbeddingBootstrapEnv(db, {
+		xdgConfigHome: bootXdgConfigHome,
+		modelCacheDir: bootModelCacheDir,
+	});
 	await ensureProjectRegisteredFromPiDirectory(projectDir, db);
 	if (isUsableProjectIdentity(projectIdentity)) {
 		info(`registered embedding config for project ${projectIdentity}`);
@@ -1602,7 +1618,9 @@ async function startPiMagicContextRuntime(
 				dir,
 				boot,
 				() => {
-					const loaded = loadPiConfigDetailed({ cwd: dir }, false);
+					const loaded = withPinnedConfigHome(bootXdgConfigHome, () =>
+						loadPiConfigDetailed({ cwd: dir }, false),
+					);
 					if (
 						[
 							"project-file-parse-error",
@@ -1618,6 +1636,9 @@ async function startPiMagicContextRuntime(
 				},
 				warn,
 				changedLiveKeys,
+				bootXdgConfigHome
+					? () => join(bootXdgConfigHome, "cortexkit", "magic-context")
+					: undefined,
 			);
 			reader.poll();
 			liveReaders.set(dir, reader);

@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import {
 	cortexKitProjectConfigBasePath,
 	cortexKitUserConfigBasePath,
@@ -31,11 +32,57 @@ interface RegistrationFingerprint {
 	fingerprint: string;
 }
 
+export interface PinnedPiEmbeddingBootstrapEnv {
+	xdgConfigHome?: string;
+	modelCacheDir?: string;
+}
+
 const registrationFingerprintsByDatabase = new WeakMap<
 	object,
 	Map<string, RegistrationFingerprint>
 >();
 const registeredIdentitiesByDatabase = new WeakMap<object, Set<string>>();
+const pinnedBootstrapEnvByDatabase = new WeakMap<
+	object,
+	PinnedPiEmbeddingBootstrapEnv
+>();
+
+export function pinPiEmbeddingBootstrapEnv(
+	db: ContextDatabase,
+	env: PinnedPiEmbeddingBootstrapEnv,
+): void {
+	const xdgConfigHome =
+		env.xdgConfigHome?.trim() && isAbsolute(env.xdgConfigHome.trim())
+			? env.xdgConfigHome.trim()
+			: undefined;
+	const modelCacheDir =
+		env.modelCacheDir?.trim() && isAbsolute(env.modelCacheDir.trim())
+			? env.modelCacheDir.trim()
+			: undefined;
+	if (!xdgConfigHome && !modelCacheDir) {
+		pinnedBootstrapEnvByDatabase.delete(db);
+		return;
+	}
+	pinnedBootstrapEnvByDatabase.set(db, {
+		...(xdgConfigHome ? { xdgConfigHome } : {}),
+		...(modelCacheDir ? { modelCacheDir } : {}),
+	});
+}
+
+export function withPinnedConfigHome<T>(
+	xdgConfigHome: string | undefined,
+	fn: () => T,
+): T {
+	if (!xdgConfigHome || !isAbsolute(xdgConfigHome)) return fn();
+	const previous = process.env.XDG_CONFIG_HOME;
+	process.env.XDG_CONFIG_HOME = xdgConfigHome;
+	try {
+		return fn();
+	} finally {
+		if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+		else process.env.XDG_CONFIG_HOME = previous;
+	}
+}
 
 function configCandidatePaths(
 	directory: string,
@@ -101,7 +148,10 @@ export async function ensureProjectRegisteredFromPiDirectory(
 	db: ContextDatabase,
 	options: { preflightLocalPooling?: boolean } = {},
 ): Promise<void> {
-	const detailed = loadPiConfigDetailed({ cwd: directory });
+	const pinned = pinnedBootstrapEnvByDatabase.get(db);
+	const detailed = withPinnedConfigHome(pinned?.xdgConfigHome, () =>
+		loadPiConfigDetailed({ cwd: directory }),
+	);
 	const projectIdentity = resolveProjectIdentityForSession(
 		directory,
 		detailed.config.allow_home_project,
@@ -143,9 +193,14 @@ export async function ensureProjectRegisteredFromPiDirectory(
 		gitCommitEnabled: detailed.config.memory.git_commit_indexing.enabled,
 	};
 	if (options.preflightLocalPooling && routing.primary.provider === "local") {
-		await preflightLocalEmbeddingPooling(
-			routing.primary.model ?? "Xenova/all-MiniLM-L6-v2",
-		);
+		const model = routing.primary.model ?? "Xenova/all-MiniLM-L6-v2";
+		if (pinned?.modelCacheDir) {
+			await preflightLocalEmbeddingPooling(model, {
+				modelCacheDir: pinned.modelCacheDir,
+			});
+		} else {
+			await preflightLocalEmbeddingPooling(model);
+		}
 	}
 	let registered = registeredIdentitiesByDatabase.get(db);
 	if (!registered) {
@@ -153,13 +208,24 @@ export async function ensureProjectRegisteredFromPiDirectory(
 		registeredIdentitiesByDatabase.set(db, registered);
 	}
 	registered.add(projectIdentity);
-	registerProjectEmbedding(
-		db,
-		projectIdentity,
-		routing.primary,
-		features,
-		directory,
-	);
+	if (pinned?.modelCacheDir) {
+		registerProjectEmbedding(
+			db,
+			projectIdentity,
+			routing.primary,
+			features,
+			directory,
+			{ modelCacheDir: pinned.modelCacheDir },
+		);
+	} else {
+		registerProjectEmbedding(
+			db,
+			projectIdentity,
+			routing.primary,
+			features,
+			directory,
+		);
+	}
 	if (routing.shadow) {
 		registerProjectShadowEmbedding(
 			db,
@@ -184,9 +250,8 @@ export async function ensureProjectRegisteredFromPiDirectory(
 			? routing.primary.provider !== "synapse"
 			: routing.shadow === null);
 	if (!discoveryFailed) {
-		const fingerprintPaths = configCandidatePaths(
-			directory,
-			detailed.loadedFromPaths,
+		const fingerprintPaths = withPinnedConfigHome(pinned?.xdgConfigHome, () =>
+			configCandidatePaths(directory, detailed.loadedFromPaths),
 		);
 		registrationFingerprints.set(projectIdentity, {
 			paths: fingerprintPaths,

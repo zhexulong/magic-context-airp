@@ -52,6 +52,7 @@ export class LiveConfigReader<T> {
                     JSON.stringify((previous as Record<string, unknown>)[key]) !==
                     JSON.stringify((next as Record<string, unknown>)[key]),
             ),
+        private readonly userConfigBasePath: () => string = cortexKitUserConfigBasePath,
     ) {
         this.snapshot = {
             generation: 1,
@@ -71,7 +72,7 @@ export class LiveConfigReader<T> {
 
     poll(): ConfigSnapshot<T> {
         const paths = [
-            cortexKitUserConfigBasePath(),
+            this.userConfigBasePath(),
             cortexKitProjectConfigBasePath(this.directory),
         ].map((base) => detectConfigFile(base).path);
         const next = new Map<string, FileState>();
