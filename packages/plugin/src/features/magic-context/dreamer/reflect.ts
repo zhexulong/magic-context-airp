@@ -14,6 +14,7 @@ import type { Database } from "../../../shared/sqlite";
 import { durableFactImportanceForDomain, type MemoryDomain } from "../memory/domain";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import { embedTextForProject } from "../memory/embedding";
+import { embedUnembeddedMemoriesForProject } from "../project-embedding-registry";
 import { getMemoriesByProject, insertMemoryIdempotent } from "../memory/storage-memory";
 import type { MemoryCategory } from "../memory/types";
 import { recordChildInvocation } from "../subagent-token-capture";
@@ -1070,6 +1071,17 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                 }
             } catch {
                 // Best-effort write-time embedding: lexical/morphological matching always remains active.
+            }
+        }
+        if (result.memoryWritten > 0) {
+            try {
+                await embedUnembeddedMemoriesForProject(
+                    args.db,
+                    args.projectIdentity,
+                    Math.max(10, result.memoryWritten),
+                );
+            } catch {
+                // Best-effort write-time embedding: lexical matching and scheduled backfill remain active.
             }
         }
         const rejectedSuffix =

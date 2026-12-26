@@ -1580,4 +1580,72 @@ describe("deterministic aftermath conflict episode projection", () => {
             `cmd-proj:aftermath:${String(opened!.id)}`,
         );
     });
+
+    test("embeds newly written reflect memories so they are immediately searchable by vector recall", async () => {
+        const database = freshDb();
+        const projectIdentity = `reflect-embed-${Date.now()}`;
+        database
+            .prepare(
+                `INSERT INTO compartments
+                    (session_id, sequence, start_message, end_message, title, content, importance, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run("embed-seed", 0, 1, 2, "细雨听窗", "下细雨时喜欢推开一条窗缝听屋檐滴水。", 50, Date.now());
+        const registry = await import("../project-embedding-registry");
+        registry._setTestProviderFactoryForProject((config) => ({
+            modelId: String(config.model ?? "test"),
+            initialize: async () => true,
+            embed: async () => new Float32Array([0.1, 0.2, 0.3]),
+            embedBatch: async (texts: string[]) =>
+                texts.map(() => new Float32Array([0.1, 0.2, 0.3])),
+            dispose: async () => {},
+            isLoaded: () => true,
+        }));
+        registry.registerProjectEmbedding(
+            database,
+            projectIdentity,
+            { provider: "local", model: "Xenova/bge-small-zh-v1.5" },
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/repo/reflect-embed",
+        );
+        try {
+            const { acquireLeaseWithAcquisition } = await import("./lease");
+            const leaseAcquisition = acquireLeaseWithAcquisition(database, "h-embed", "k-embed");
+            const { runReflectTask } = await import("./reflect");
+            const outcome = await runReflectTask({
+                db: database,
+                projectIdentity,
+                memoryDomain: "ongoing-interaction",
+                parentSessionId: "parent-embed",
+                sessionDirectory: "/repo/reflect-embed",
+                holderId: "h-embed",
+                leaseKey: "k-embed",
+                leaseAcquisition: leaseAcquisition ?? undefined,
+                deadline: Date.now() + 30_000,
+                client: {
+                    backgroundSessionsAreHidden: true,
+                    session: {
+                        list: mock(async () => ({ data: [] })),
+                        create: mock(async () => ({ data: { id: "reflect-embed-child" } })),
+                        prompt: mock(async () => ({})),
+                        messages: mock(async () => ({
+                            data: assistantMessages(
+                                `<learnings><learning route="memory" category="SEMANTIC_MEMORY">细雨天喜欢推开窗缝听屋檐滴水。</learning></learnings>`,
+                            ),
+                        })),
+                        delete: mock(async () => ({})),
+                    },
+                } as never,
+            });
+            expect(outcome.memoryWritten).toBe(1);
+            const embeddedCount = (
+                database
+                    .prepare("SELECT COUNT(*) AS n FROM memory_embeddings")
+                    .get() as { n: number }
+            ).n;
+            expect(embeddedCount).toBe(1);
+        } finally {
+            registry._setTestProviderFactoryForProject(null);
+        }
+    });
 });
