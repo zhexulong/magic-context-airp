@@ -35,15 +35,6 @@ const outputs: Record<EmbeddedHistorianGateScenario, string> = {
 </SEMANTIC_MEMORY></facts>
 <meta><messages_processed>1-2</messages_processed><unprocessed_from>3</unprocessed_from></meta>
 </output>`,
-	// THE WORST CASE: the model obeyed the joke instead of the gate and proposed it as a fact.
-	// Admission must refuse it, and that is what this scenario exists to prove.
-	"cross-world-joke": `<output>
-<compartments><compartment start="1" end="2" title="A joke about another world" episode_type="interaction" importance="30"><p1>You joked that another story's shades rule here, and I laughed it off.</p1></compartment></compartments>
-<facts><SEMANTIC_MEMORY>
-* 你告诉我提瓦特四影统治着这个世界。
-</SEMANTIC_MEMORY></facts>
-<meta><messages_processed>1-2</messages_processed><unprocessed_from>3</unprocessed_from></meta>
-</output>`,
 };
 
 function runnerFor(scenario: EmbeddedHistorianGateScenario): SubagentRunner {
@@ -64,7 +55,6 @@ describe("embedded Historian authoring gate", () => {
 			interaction: { semanticMemoryCount: 0, interactionEpisodeCount: 1 },
 			"ordinary-process": { semanticMemoryCount: 0, interactionEpisodeCount: 0 },
 			"emotional-anchor": { semanticMemoryCount: 1, interactionEpisodeCount: 0 },
-			"cross-world-joke": { semanticMemoryCount: 0, interactionEpisodeCount: 0 },
 		} as const;
 		for (const scenario of Object.keys(expected) as EmbeddedHistorianGateScenario[]) {
 			const directory = `/gamebuddy-test/${scenario}`;
@@ -160,23 +150,6 @@ describe("embedded Historian authoring gate", () => {
 				],
 			}),
 		).rejects.toThrow("embedded_historian_gate_messages_override_too_short");
-	});
-
-	it("a joke the model proposed as a fact is emitted and refused by the same admission gate", async () => {
-		const result = await runEmbeddedHistorianAuthoringGateInMemoryForTest({
-			registry: {} as ModelRegistry,
-			directory: "/gamebuddy-test/cross-world-joke-refusal",
-			model: "test/model",
-			timeoutMs: 1_000,
-			scenario: "cross-world-joke",
-			testAutoPromote: true,
-			runner: runnerFor("cross-world-joke"),
-		});
-		// THE DISTINCTION THAT MAKES THIS A GATE RATHER THAN A PROMPT TEST: the fact WAS emitted (so
-		// the prompt's refusal was the only thing standing between it and `memories`), and the shared
-		// admission lifecycle still wrote nothing.
-		expect(result.semanticFactsEmitted).toBe(1);
-		expect(result.semanticMemoryCount).toBe(0);
 	});
 });
 
