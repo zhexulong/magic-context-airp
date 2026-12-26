@@ -14,7 +14,7 @@ import type { Database } from "../../../shared/sqlite";
 import { durableFactImportanceForDomain, type MemoryDomain } from "../memory/domain";
 import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import { embedTextForProject } from "../memory/embedding";
-import { embedUnembeddedMemoriesForProject } from "../project-embedding-registry";
+import { embedUnembeddedMemoriesForProjectOutcome } from "../project-embedding-registry";
 import { getMemoriesByProject, insertMemoryIdempotent } from "../memory/storage-memory";
 import type { MemoryCategory } from "../memory/types";
 import { recordChildInvocation } from "../subagent-token-capture";
@@ -1073,21 +1073,32 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
                 // Best-effort write-time embedding: lexical/morphological matching always remains active.
             }
         }
+        let memoryEmbedStatus = "";
         if (result.memoryWritten > 0) {
             try {
-                await embedUnembeddedMemoriesForProject(
+                const embedOutcome = await embedUnembeddedMemoriesForProjectOutcome(
                     args.db,
                     args.projectIdentity,
                     Math.max(10, result.memoryWritten),
                 );
-            } catch {
+                if (embedOutcome.kind === "embedded") {
+                    memoryEmbedStatus = ` embed=embedded:${String(embedOutcome.count)}`;
+                } else if (embedOutcome.kind === "unavailable") {
+                    memoryEmbedStatus = ` embed=unavailable:${embedOutcome.reason}`;
+                } else if (embedOutcome.kind === "failed") {
+                    memoryEmbedStatus = ` embed=failed:${describeError(embedOutcome.error).brief}`;
+                } else {
+                    memoryEmbedStatus = ` embed=${embedOutcome.kind}`;
+                }
+            } catch (error) {
+                memoryEmbedStatus = ` embed=error:${describeError(error).brief}`;
                 // Best-effort write-time embedding: lexical matching and scheduled backfill remain active.
             }
         }
         const rejectedSuffix =
             rejectedReasons.length > 0 ? ` rejectedReasons=${rejectedReasons.join(",")}` : "";
         log(
-            `[dreamer] reflect: learnings=${result.learnings} memory=${result.memoryWritten} rejected=${result.rejected}${rejectedSuffix}`,
+            `[dreamer] reflect: learnings=${result.learnings} memory=${result.memoryWritten} rejected=${result.rejected}${memoryEmbedStatus}${rejectedSuffix}`,
         );
         return result;
     } catch (error) {

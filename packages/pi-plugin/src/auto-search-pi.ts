@@ -861,6 +861,7 @@ function parseOngoingNumber(raw: string): number | null {
 interface OngoingTemporalDescriptor {
 	kind: "year" | "month" | "day" | "hour" | "weekday" | "ordinal" | "count";
 	value: number;
+	unit?: string;
 }
 
 interface OngoingTemporalReading {
@@ -911,7 +912,6 @@ function extractOngoingTemporalReading(text: string): OngoingTemporalReading {
 		["month", new RegExp(`(${ONGOING_NUM})\\s*月`, "gu")],
 		["day", new RegExp(`(${ONGOING_NUM})\\s*(?:日|号)`, "gu")],
 		["hour", new RegExp(`(${ONGOING_NUM})\\s*(?:点|时)`, "gu")],
-		["ordinal", new RegExp(`第\\s*(${ONGOING_NUM})`, "gu")],
 		[
 			"count",
 			new RegExp(`(${ONGOING_NUM})\\s*(?:只|个|杯|次|条|块|颗|株|位|份|碗)`, "gu"),
@@ -919,6 +919,15 @@ function extractOngoingTemporalReading(text: string): OngoingTemporalReading {
 	];
 	for (const [kind, pattern] of patterns) {
 		for (const match of text.matchAll(pattern)) add(kind, match[1]);
+	}
+	for (const match of text.matchAll(
+		new RegExp(`第\\s*(${ONGOING_NUM})\\s*([天日章层次回节步遍组批趟篇页条个位])?`, "gu"),
+	)) {
+		const value = parseOngoingNumber(match[1] ?? "");
+		if (value === null) continue;
+		const rawUnit = match[2] ?? "";
+		const unit = rawUnit === "日" ? "天" : rawUnit;
+		descriptors.push({ kind: "ordinal", value, unit });
 	}
 	for (const match of text.matchAll(/(?:周|星期)\s*([一二三四五六日天1-7])/gu)) {
 		const value = ONGOING_WEEKDAYS[match[1] ?? ""];
@@ -937,13 +946,29 @@ function dateNumberConflict(queryText: string, candidateText: string): boolean {
 	const query = extractOngoingTemporalReading(queryText);
 	const candidate = extractOngoingTemporalReading(candidateText);
 	if (query.descriptors.length > 0 && candidate.descriptors.length > 0) {
-		for (const kind of ["year", "month", "day", "hour", "weekday", "ordinal", "count"] as const) {
+		for (const kind of ["year", "month", "day", "hour", "weekday", "count"] as const) {
 			const q = query.descriptors.filter((entry) => entry.kind === kind).map((entry) => entry.value);
 			const c = candidate.descriptors
 				.filter((entry) => entry.kind === kind)
 				.map((entry) => entry.value);
 			if (q.length > 0 && c.length > 0 && !q.some((value) => c.includes(value))) {
 				return true;
+			}
+		}
+		const queryOrdinals = query.descriptors.filter((entry) => entry.kind === "ordinal");
+		const candidateOrdinals = candidate.descriptors.filter((entry) => entry.kind === "ordinal");
+		if (queryOrdinals.length > 0 && candidateOrdinals.length > 0) {
+			const units = new Set(queryOrdinals.map((entry) => entry.unit ?? ""));
+			for (const unit of units) {
+				const q = queryOrdinals
+					.filter((entry) => (entry.unit ?? "") === unit)
+					.map((entry) => entry.value);
+				const c = candidateOrdinals
+					.filter((entry) => (entry.unit ?? "") === unit)
+					.map((entry) => entry.value);
+				if (q.length > 0 && c.length > 0 && !q.some((value) => c.includes(value))) {
+					return true;
+				}
 			}
 		}
 	}

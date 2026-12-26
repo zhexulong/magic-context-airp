@@ -4674,4 +4674,85 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("does not let game-day ordinal 第14天 block a follow_up note containing book chapter 第三章, while same-unit ordinals still conflict", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const registry = await import("@magic-context/core/features/magic-context/project-embedding-registry");
+		const db = createTestDb();
+		const projectIdentity = `git:ordinal-units-${String(Date.now())}`;
+		const now = Date.now();
+		const snapshotSpy = spyOn(registry, "getProjectEmbeddingSnapshot").mockReturnValue({
+			enabled: true,
+			modelId: "test-zh",
+			chunkModelId: "test-zh:chunk",
+			generation: 1,
+			semanticQueryReady: true,
+			historyEnabled: true,
+			features: { memoryEnabled: true },
+			gitCommitEnabled: false,
+		} as never);
+		const embedSpy = spyOn(embeddingModule, "embedTextForProject").mockImplementation(
+			async (_project, text) => {
+				if (text.includes("修补旧卷子") || text.includes("第三章") || text.includes("第五章")) {
+					return { vector: new Float32Array([0.95, 0.3, 0]), modelId: "test-zh" } as never;
+				}
+				return { vector: new Float32Array([0, 0, 1]), modelId: "test-zh" } as never;
+			},
+		);
+		try {
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-ord-unit", projectIdentity, now);
+			const chapterNote = addNote(db, "ongoing", {
+				projectPath: projectIdentity,
+				content: "表妹月底的古籍修复资格考，复习到第三章总犯困。",
+				ongoingKind: "personal_thought",
+				triggerKind: "conversational_follow_up",
+				replaceActive: false,
+			});
+			const dayNote = addNote(db, "ongoing", {
+				projectPath: projectIdentity,
+				content: "第9天修补旧卷子的草稿记得收好。",
+				ongoingKind: "personal_thought",
+				triggerKind: "conversational_follow_up",
+				replaceActive: false,
+			});
+			const options = {
+				...baseOptions,
+				projectPath: projectIdentity,
+				memoryDomain: "ongoing-interaction" as const,
+			};
+			// 1. 第14天 vs 第三章 (different units: 天 vs 章) must NOT conflict.
+			const crossUnitTurn = userMessage(
+				"[春季 第14天 · 闲聊] 我那位亲戚要参加的那个修补旧卷子的考核，最近我还跟瞌睡较劲吗？",
+				1,
+			);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-ord-unit",
+				messages: [crossUnitTurn],
+				entryIds: ["u-ord-cross"],
+				decisions: [],
+				options,
+			});
+			expect(textOf(crossUnitTurn)).toContain(chapterNote.content);
+			expect(textOf(crossUnitTurn)).not.toContain(dayNote.content);
+
+			// 2. 第五章 vs 第三章 (same unit: 章) MUST still conflict.
+			const sameUnitTurn = userMessage("第五章修补旧卷子的考核，最近怎么样？", 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-ord-unit",
+				messages: [sameUnitTurn],
+				entryIds: ["u-ord-same"],
+				decisions: [],
+				options,
+			});
+			expect(textOf(sameUnitTurn)).not.toContain(chapterNote.content);
+		} finally {
+			embedSpy.mockRestore();
+			snapshotSpy.mockRestore();
+			closeQuietly(db);
+		}
+	});
 });
