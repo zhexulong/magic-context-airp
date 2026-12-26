@@ -4755,4 +4755,85 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("preserves unresolved aftermath across an intermediate Chat small-talk session and softens only on apology in Day 2 Game", async () => {
+		const { addNote, getOngoingNotes } = await import(
+			"@magic-context/core/features/magic-context/storage-notes"
+		);
+		const db = createTestDb();
+		const projectIdentity = `git:d2-cross-surface-${String(Date.now())}`;
+		const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
+		const prevTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+		process.env.GAMEBUDDY_SAVE_ID = "447088730";
+		process.env.GAMEBUDDY_TOTAL_DAYS = "2";
+		try {
+			const now = Date.now();
+			for (const sid of ["ses-game-d1", "ses-chat-cross", "ses-game-d2"]) {
+				db.prepare(
+					"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+				).run(sid, projectIdentity, now);
+			}
+			const aftermath = addNote(db, "ongoing", {
+				projectPath: projectIdentity,
+				content: "今晚这一通把我赶得心里还堵着，话没说开。",
+				ongoingKind: "aftermath",
+				saveId: "447088730",
+				writtenAtTotalDays: 1,
+			});
+			const options = {
+				...baseOptions,
+				projectPath: projectIdentity,
+				memoryDomain: "ongoing-interaction" as const,
+			};
+			// 1. Intermediate Chat session with casual greeting must NOT dismiss or soften the aftermath.
+			const chatTurn = userMessage("早啊，昨晚睡得还行吗？", 1);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-chat-cross",
+				messages: [chatTurn],
+				entryIds: ["u-d2-chat-1"],
+				decisions: [],
+				options,
+			});
+			const afterChat = getOngoingNotes(db, projectIdentity, { saveId: "447088730" }).find(
+				(n) => n.id === aftermath.id,
+			);
+			expect(afterChat?.status).toBe("active");
+			expect(afterChat?.stanceState).toBe("unresolved");
+
+			// 2. Next-morning Game session MUST still receive <emotional-aftermath>.
+			const gameMorningTurn = userMessage("早。昨晚那事……今儿地里的活咱怎么着？", 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-game-d2",
+				messages: [gameMorningTurn],
+				entryIds: ["u-d2-game-1"],
+				decisions: [],
+				options,
+			});
+			expect(textOf(gameMorningTurn)).toContain("<emotional-aftermath>");
+			expect(textOf(gameMorningTurn)).toContain(aftermath.content);
+
+			// 3. Explicit apology in Game transitions unresolved -> softened.
+			const apologyTurn = userMessage("昨晚是我说话太冲了，对不起，别生气了。", 3);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-game-d2",
+				messages: [gameMorningTurn, apologyTurn],
+				entryIds: ["u-d2-game-1", "u-d2-game-2"],
+				decisions: [],
+				options,
+			});
+			const afterApology = getOngoingNotes(db, projectIdentity, { saveId: "447088730" }).find(
+				(n) => n.id === aftermath.id,
+			);
+			expect(afterApology?.stanceState).toBe("softened");
+		} finally {
+			if (prevSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+			else process.env.GAMEBUDDY_SAVE_ID = prevSaveId;
+			if (prevTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+			else process.env.GAMEBUDDY_TOTAL_DAYS = prevTotalDays;
+			closeQuietly(db);
+		}
+	});
 });
