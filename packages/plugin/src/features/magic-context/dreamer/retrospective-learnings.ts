@@ -6,7 +6,6 @@ import {
     type MemoryDomain,
 } from "../memory/domain";
 import { computeNormalizedHash } from "../memory/normalize-hash";
-import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import {
     getMemoriesByProject,
     getMemoryByHash,
@@ -214,7 +213,7 @@ export function applyRetrospectiveLearnings(args: {
     sourceUserTexts?: readonly string[];
     /** Provenance tag stored on the written rows; names the task that asked for them. */
     source?: string;
-    /** The active memory domain; the companion domain also asks the cross-story gate. */
+    /** The active memory domain. */
     memoryDomain?: MemoryDomain;
 }): RetrospectiveApplyResult {
     const result: RetrospectiveApplyResult = {
@@ -245,16 +244,6 @@ export function applyRetrospectiveLearnings(args: {
         const rejectReason = validateRetrospectiveLearningText(learning.content, sourceUserTexts);
         if (rejectReason) {
             result.rejected.push({ content: learning.content, reason: rejectReason });
-            continue;
-        }
-        // A durable companion line that installs another story's world is refused here too: the
-        // historian's promotion gate is not the only door into `memories`, and the same joke must
-        // not survive by arriving through reflection instead.
-        if (
-            args.memoryDomain === "ongoing-interaction" &&
-            refusesCrossStoryWorldviewTakeover(learning.content)
-        ) {
-            result.rejected.push({ content: learning.content, reason: "cross_story_takeover" });
             continue;
         }
 

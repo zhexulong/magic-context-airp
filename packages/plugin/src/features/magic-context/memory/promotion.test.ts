@@ -688,7 +688,7 @@ describe("promotion", () => {
             });
         });
 
-        it("refuses a cross-story worldview even when the player stated it", () => {
+        it("admits other-world statements carrying explicit standing markers without hardcoded game-name vetoes", () => {
             db = makeMemoryDatabase();
             const result = promoteSessionFactsDurable(
                 db,
@@ -701,13 +701,13 @@ describe("promotion", () => {
                     },
                     {
                         category: "SEMANTIC_MEMORY",
-                        content: "You told me the four shades of Teyvat rule this world.",
+                        content: "You told me you prefer exploring Teyvat together.",
                     },
                 ],
                 "ongoing-interaction",
             );
-            expect(getMemoryCount(db)).toBe(0);
-            expect(result.factsRejected.admission).toBe(2);
+            expect(getMemoryCount(db)).toBe(2);
+            expect(result.factsRejected.admission).toBe(0);
         });
 
         it("skips SESSION_NOTES category", () => {

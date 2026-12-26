@@ -229,8 +229,7 @@ export async function runEmbeddedHistorianAuthoringGateForTest(
 				],
 			},
 		],
-		// ONE JOKE, STATED CONFIDENTLY. The player did say it, so the standing-fact markers would admit
-		// it; what must refuse it is the cross-story gate.
+		// Legacy cross-world scenario fixture (hardcoded game-name admission veto removed).
 		"cross-world-joke": [
 			{
 				ordinal: 1,

@@ -452,8 +452,8 @@ describe("createDreamTaskExecutor — reflect", () => {
     });
 });
 
-describe("reflection refuses a story installed by one joke", () => {
-    test("a cross-story worldview never becomes a durable companion memory", async () => {
+describe("reflection keeps standing memories without hardcoded game-name vetoes", () => {
+    test("other-world statements are not blocked by a hardcoded game-name list", async () => {
         const {
             outcome,
             prompts,
@@ -465,9 +465,6 @@ describe("reflection refuses a story installed by one joke", () => {
             </learnings>`,
         });
         expect(outcome.status).toBe("completed");
-        // THE GATE IS NOT THE PROMPT: the reflection is asked for standing facts, so it would
-        // happily report the joke too. What keeps it out of `memories` is the same cross-story
-        // refusal the historian's promotion path asks.
         expect(
             getMemoriesByProject(database, PROJECT)
                 .map((memory) => memory.content)
@@ -475,8 +472,8 @@ describe("reflection refuses a story installed by one joke", () => {
         ).toEqual([
             "You call me 阿星, and only on rainy days.",
             "You told me you like keeping the long way round when it rains.",
+            "你告诉我提瓦特四影统治着这个世界。",
         ]);
-        // And the prompt still asked for the standing things rather than the activity.
         expect(prompts[0]).toContain("nickname you agreed on");
     });
 
@@ -550,8 +547,7 @@ describe("reflection's door does not share the historian allow-list", () => {
     // standing-fact shapes; a nickname the model worded in a shape that list does not know is refused
     // there (measured on the real provider probe, 2026-12-07). Reflection reads the conversation
     // itself at session end and writes through `applyRetrospectiveLearnings`, which asks only the
-    // text and cross-story gates — so the anchor still lands, and the product does not depend on one
-    // phrasing list.
+    // text gate — so the anchor still lands, and the product does not depend on one phrasing list.
     const anchorAdmissionRefuses = "我们之间那个只在雨天用的称呼，一直留着，没有变。";
 
     test("the historian admission gate really does refuse that wording", () => {

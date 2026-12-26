@@ -64,10 +64,7 @@ import {
 	factCategoriesForDomain,
 	type MemoryDomain,
 } from "@magic-context/core/features/magic-context/memory/domain";
-import {
-	isOngoingInteractionDurableFactAdmissible,
-	refusesCrossStoryWorldviewTakeover,
-} from "@magic-context/core/features/magic-context/memory/ongoing-interaction-admission";
+import { isOngoingInteractionDurableFactAdmissible } from "@magic-context/core/features/magic-context/memory/ongoing-interaction-admission";
 import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
@@ -668,8 +665,6 @@ export function createCtxMemoryTool(
 				}
 
 				if (deps.memoryDomain === "ongoing-interaction") {
-					if (refusesCrossStoryWorldviewTakeover(content))
-						return err("Error: refusing to write a cross-story worldview takeover into ongoing-interaction memory.");
 					if (!isOngoingInteractionDurableFactAdmissible(String(rawCategory), content))
 						return err(
 							"Error: refusing to write a non-durable, transient, or operational statement into ongoing-interaction memory.",

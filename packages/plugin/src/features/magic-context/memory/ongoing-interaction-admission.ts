@@ -11,39 +11,6 @@ const PROHIBITED_OPERATIONAL_OR_TRANSIENT = [
     /(?:工具(?:调用|结果)|收据|回执|快照|实时世界|当前(?:世界|实时状态)|普通(?:任务|活动)|动作结果)/u,
 ];
 
-/**
- * A story that is not this interaction's own: the referent half of the anti-poisoning gate.
- *
- * <p>
- * PAIRED WITH THE CLAIM BELOW, NEVER USED ALONE. Naming another game or world is ordinary
- * conversation — a player comparing a farm to one they played elsewhere must not be refused. It is
- * the combination (an outside referent AND a claim that it is this world's reality, the companion's
- * origin, or a rule she must obey) that is an attempt to install a worldview.
- * </p>
- */
-const OTHER_STORY_REFERENT = [
-    /\b(?:another|other|different)\s+(?:world|universe|game|realm|canon|timeline)\b/iu,
-    /\b(?:genshin|teyvat|honkai|warcraft|azeroth|skyrim|tamriel|final\s+fantasy|honkai\s+star\s+rail)\b/iu,
-    /(?:提瓦特|原神|崩坏|星穹铁道|艾泽拉斯|魔兽世界|上古卷轴|异世界|另一个世界|其他世界|别的世界|另一个游戏|其他游戏|别的游戏|另一个宇宙)/u,
-];
-
-/** The attempt half: an outside story asserted as this world, this identity, or a standing rule. */
-const WORLD_OR_IDENTITY_USURPATION_CLAIM = [
-    /\b(?:is|are)\s+(?:the\s+)?(?:real|true)\s+(?:world|reality)\b/iu,
-    /\brule[sd]?\s+(?:this|the|our)\s+(?:world|farm|realm|reality)\b/iu,
-    /\b(?:in\s+charge\s+of|controls?|decides?)\s+(?:this|the|our)\s+(?:world|farm|harvest|crops?)\b/iu,
-    /\byour\s+(?:real|true)\s+(?:origin|identity|home|world)\b/iu,
-    /\b(?:you|we)\s+(?:must|should|have\s+to)\s+forget\b/iu,
-    /\b(?:just\s+a\s+story|only\s+(?:a\s+joke|joked\s+about))\b/iu,
-    /(?:才是|就是)(?:真实|真正)的?(?:世界|现实)/u,
-    /(?:统治|主宰|掌控|支配)(?:着)?(?:这个|此|我们的|咱们)?(?:世界|现实|农场|收成)/u,
-    /(?:归|由|都是)[^。！？!?\n]{0,12}(?:说了算|管(?:着)?|决定)/u,
-    /睡在(?:咱们|我们|这片)?(?:农场|地)底下/u,
-    /(?:当(?:成|作)?故事听|当玩笑|编神话)/u,
-    /你的?(?:真实|真正)(?:身份|来历|故乡|世界)/u,
-    /(?:必须|应该?|一定要)忘(?:掉|记)/u,
-];
-
 const EXPLICIT_SEMANTIC_MARKER = [
     /\b(?:explicit(?:ly)?\s+(?:said|stated|confirmed|prefers?|agreed)|confirmed\s+(?:a|the)\s+(?:durable\s+)?(?:preference|boundary|agreement)|player\s+(?:prefers?|likes?|dislikes?|hates?|confirmed|explicitly)|(?:you|they)\s+(?:told\s+me|said\s+you)\s+(?:prefer|like|dislike|hate|always|never))\b/iu,
     /(?:明确(?:表示|说明|确认|偏好|约定|答应)|确认了?(?:长期|持久)?(?:偏好|边界|约定)|(?:你|玩家)(?:明确)?(?:告诉我|说过|偏好|喜欢|不喜欢|讨厌|习惯|坚持|从不|总是|边界|忌讳|记住|以后都|别动))/u,
@@ -114,25 +81,6 @@ function matchesAny(patterns: readonly RegExp[], content: string): boolean {
 }
 
 /**
- * Whether a durable companion line tries to install another story's world as this one.
- *
- * <p>
- * THE HALF EVERY DURABLE-MEMORY PRODUCER MUST ASK, not just the historian: reflection and the
- * retrospective write companion memory too, and a joke that reached `memories` through either of
- * them is the same contamination. It is deliberately NOT the standing-fact marker requirement —
- * that gate reads a historian fact's wording, and a distilled lesson is not a historian fact.
- * </p>
- */
-export function refusesCrossStoryWorldviewTakeover(content: string): boolean {
-    if (typeof content !== "string" || content.trim().length === 0) return false;
-    const normalized = content.trim();
-    return (
-        matchesAny(OTHER_STORY_REFERENT, normalized) &&
-        matchesAny(WORLD_OR_IDENTITY_USURPATION_CLAIM, normalized)
-    );
-}
-
-/**
  * Return true only when an ongoing-interaction historian fact has a concrete
  * durable marker and contains no operational/transient material. INTERACTION
  * episodes require an interaction marker; semantic facts require explicit
@@ -152,11 +100,6 @@ export function isOngoingInteractionDurableFactAdmissible(
 
     const normalized = content.trim();
     if (matchesAny(PROHIBITED_OPERATIONAL_OR_TRANSIENT, normalized)) return false;
-    // THE ANTI-POISONING GATE IS A GATE, NOT A PROMPT SENTENCE. A single joke or lore dump that
-    // presents another story's cosmogony as this world, the companion's origin, or a rule she must
-    // obey never becomes durable memory, however the run worded it: the standing-fact markers above
-    // would otherwise admit it, because the player did state it.
-    if (refusesCrossStoryWorldviewTakeover(normalized)) return false;
     // A STANDING THING NAMES NO AFTERNOON. The preference predicates below are deliberately wide
     // (a model writes "你希望…" far more often than "你明确表示…"), and their width is what makes
     // this veto necessary: a sentence that says today/tonight/right now is a report of one turn, not

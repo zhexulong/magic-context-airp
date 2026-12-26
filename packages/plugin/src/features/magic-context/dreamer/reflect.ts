@@ -12,7 +12,6 @@ import type { ModelInput } from "../../../shared/model-resolution";
 import { modelBodyField } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import { durableFactImportanceForDomain, type MemoryDomain } from "../memory/domain";
-import { refusesCrossStoryWorldviewTakeover } from "../memory/ongoing-interaction-admission";
 import { embedTextForProject } from "../memory/embedding";
 import { embedUnembeddedMemoriesForProjectOutcome } from "../project-embedding-registry";
 import { getMemoriesByProject, insertMemoryIdempotent } from "../memory/storage-memory";
@@ -311,8 +310,7 @@ export function parseReflectNoteActions(
         if (
             actionAttr === "open" &&
             !openedKinds.has(ongoingKind) &&
-            body.length > 0 &&
-            !refusesCrossStoryWorldviewTakeover(body)
+            body.length > 0
         ) {
             const validCues =
                 normalizedCues && normalizedCues !== "none" ? normalizedCues : undefined;
@@ -329,7 +327,7 @@ export function parseReflectNoteActions(
         } else if (actionAttr === "update") {
             const matchAttr = /\bmatch\s*=\s*"([^"]+)"/i.exec(attrs)?.[1]?.trim() ?? "";
             const nextContent = body.length > 0 ? body : undefined;
-            if (matchAttr.length === 0 || (nextContent !== undefined && refusesCrossStoryWorldviewTakeover(nextContent))) {
+            if (matchAttr.length === 0) {
                 continue;
             }
             const nextCues =
@@ -970,12 +968,7 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
             // Module-managed project: the module owns these rows, so the reflection
             // must never also write them with the TypeScript store.
             const writable = learnings.filter((learning) => {
-                const textReason = validateRetrospectiveLearningText(learning.content);
-                const reason =
-                    textReason ??
-                    (refusesCrossStoryWorldviewTakeover(learning.content)
-                        ? "cross_story_takeover"
-                        : null);
+                const reason = validateRetrospectiveLearningText(learning.content);
                 if (reason || !learning.category) {
                     result.rejected += 1;
                     rejectedReasons.push(reason ?? "missing_category");
