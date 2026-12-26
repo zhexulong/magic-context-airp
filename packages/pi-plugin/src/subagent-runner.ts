@@ -438,6 +438,25 @@ function formatCheckedPaths(checkedPaths: readonly string[]): string {
 		: visible.join(", ");
 }
 
+function unwrapWindowsNodeCmdShim(
+	shimPath: string,
+	fs: PiResolutionFs,
+): string | null {
+	try {
+		const raw = fs.readFileSync(shimPath, "utf8");
+		const match = raw.match(
+			/^\s*(?:@?call\s+)?(?:"[^"]*node(?:\.exe)?"|node(?:\.exe)?)\s+"%~dp0([^"]+)"\s+%\*\s*$/im,
+		);
+		if (!match?.[1]) return null;
+		const rel = match[1].trim();
+		if (rel.length === 0 || rel.includes("..")) return null;
+		const target = win32Path.join(win32Path.dirname(shimPath), rel);
+		return fs.existsSync(target) && fs.statSync(target).isFile() ? target : null;
+	} catch {
+		return null;
+	}
+}
+
 function resolvePiInvocation(
 	options: ResolvePiInvocationOptions = {},
 ): PiInvocation {
@@ -504,6 +523,15 @@ function resolvePiInvocation(
 		if (resolved.path && resolved.extension) {
 			const diagnostic = `${detectionMiss}; Windows PATHEXT resolved ${resolved.path}`;
 			if (resolved.extension === ".CMD" || resolved.extension === ".BAT") {
+				const unwrappedScript = unwrapWindowsNodeCmdShim(resolved.path, fs);
+				if (unwrappedScript) {
+					return {
+						command: scriptRuntime,
+						prefixArgs: [unwrappedScript],
+						targetHarness: piHarnessKindFromExecutable(resolved.path) ?? "pi",
+						fallbackDiagnostic: `${diagnostic}; unwrapped Node shim ${unwrappedScript}`,
+					};
+				}
 				const command = env.ComSpec?.trim() || env.COMSPEC?.trim() || "cmd.exe";
 				return {
 					command,

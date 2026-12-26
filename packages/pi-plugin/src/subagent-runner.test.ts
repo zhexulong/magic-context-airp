@@ -3085,6 +3085,39 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		expect(posix.PATH).toBe("/usr/bin");
 	});
 
+	it("unwraps a Windows node '%~dp0<script>' .cmd shim directly to Node so >8191-char PATH cannot drop node inside cmd.exe", () => {
+		const shimPath = "C:\\Users\\long\\.pi\\agent\\bin\\pi.cmd";
+		const launcherPath = "C:\\Users\\long\\.pi\\agent\\bin\\pi-launcher.js";
+		const files = new Map<string, string>([
+			[shimPath, '@ECHO off\r\nnode "%~dp0pi-launcher.js" %*\r\n'],
+			[launcherPath, "// launcher"],
+		]);
+		const invocation = __test.resolvePiInvocation({
+			platform: "win32",
+			execPath: "D:\\Program Files\\nodejs\\node.exe",
+			argv1: "E:\\app\\host.js",
+			env: {
+				PATH: "C:\\Users\\long\\.pi\\agent\\bin",
+				PATHEXT: ".CMD;.EXE",
+				ComSpec: "C:\\Windows\\System32\\cmd.exe",
+			},
+			fs: {
+				existsSync: (path) => files.has(path),
+				statSync: () => ({ isFile: () => true }),
+				readFileSync: (path, encoding) => {
+					if (encoding !== "utf8") {
+						throw new Error(`expected utf8 encoding for ${path}`);
+					}
+					const content = files.get(path);
+					if (content === undefined) throw new Error(`ENOENT:${path}`);
+					return content;
+				},
+			},
+		});
+		expect(invocation.command).toBe("D:\\Program Files\\nodejs\\node.exe");
+		expect(invocation.prefixArgs).toEqual([launcherPath]);
+	});
+
 	it("with no piBinary override, does not re-run an embedded host", async () => {
 		// The Bun test file stands in for pi-web's Next.js argv[1].
 		const child = createMockChild();
