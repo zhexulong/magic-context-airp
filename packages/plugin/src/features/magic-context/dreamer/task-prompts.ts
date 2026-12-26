@@ -391,7 +391,7 @@ export function buildReflectPrompt(args: {
             : "";
     const semanticGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes=\"short distinctive substring of the old line\" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one."
+            ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. Skip any fact already covered in 'What you already keep' instead of rewording it. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes=\"short distinctive substring of the old line\" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one."
             : "";
     const worldExperienceGuidance =
         worldExperienceSummary.length > 0

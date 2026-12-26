@@ -795,8 +795,14 @@ export async function runReflectTask(args: ReflectTaskArgs): Promise<ReflectTask
     const existingKept: ReflectPromptMemory[] =
         args.memoryDomain === "ongoing-interaction"
             ? getMemoriesByProject(args.db, args.projectIdentity)
-                  .slice(0, REFLECT_WINDOW_LIMIT)
                   .filter((memory) => !keptContents.has(memory.content))
+                  .sort((left, right) => {
+                      const leftRank = left.category === "SEMANTIC_MEMORY" ? 0 : 1;
+                      const rightRank = right.category === "SEMANTIC_MEMORY" ? 0 : 1;
+                      if (leftRank !== rightRank) return leftRank - rightRank;
+                      return (right.updatedAt ?? 0) - (left.updatedAt ?? 0) || left.id - right.id;
+                  })
+                  .slice(0, REFLECT_WINDOW_LIMIT)
                   .map((memory) => ({
                       category: memory.category,
                       content: memory.content,

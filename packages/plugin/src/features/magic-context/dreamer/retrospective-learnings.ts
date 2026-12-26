@@ -236,7 +236,6 @@ export function applyRetrospectiveLearnings(args: {
                   (memory) => memory.category === "SEMANTIC_MEMORY",
               )
             : [];
-    const keptSemanticContents = activeSemanticMemories.map((memory) => memory.content);
 
     for (const learning of args.learnings) {
         const dedupeKey = `${learning.route}:${learning.category ?? ""}:${learning.content}`;
@@ -270,14 +269,6 @@ export function applyRetrospectiveLearnings(args: {
                 computeNormalizedHash(learning.content),
             );
             if (existing) continue;
-            if (
-                !learning.supersedes &&
-                args.memoryDomain === "ongoing-interaction" &&
-                learning.category === "SEMANTIC_MEMORY" &&
-                keptSemanticContents.some((prev) => areNearDuplicateStatements(prev, learning.content))
-            ) {
-                continue;
-            }
             const inserted = insertMemory(args.db, {
                 projectPath: args.projectIdentity,
                 category: learning.category,
@@ -296,18 +287,16 @@ export function applyRetrospectiveLearnings(args: {
             });
             if (
                 args.memoryDomain === "ongoing-interaction" &&
-                learning.category === "SEMANTIC_MEMORY"
+                learning.category === "SEMANTIC_MEMORY" &&
+                learning.supersedes
             ) {
-                keptSemanticContents.push(learning.content);
-                if (learning.supersedes) {
-                    for (const prev of activeSemanticMemories) {
-                        if (
-                            prev.id !== inserted.id &&
-                            (prev.content.includes(learning.supersedes) ||
-                                areNearDuplicateStatements(prev.content, learning.supersedes))
-                        ) {
-                            supersededMemory(args.db, prev.id, inserted.id);
-                        }
+                for (const prev of activeSemanticMemories) {
+                    if (
+                        prev.id !== inserted.id &&
+                        (prev.content.includes(learning.supersedes) ||
+                            areNearDuplicateStatements(prev.content, learning.supersedes))
+                    ) {
+                        supersededMemory(args.db, prev.id, inserted.id);
                     }
                 }
             }

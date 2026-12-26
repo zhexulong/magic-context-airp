@@ -812,12 +812,12 @@ test("applyReflectNoteActions closes a personal_thought with fulfilled invalidat
         expect(prompts[0]).toContain("下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。");
     });
 
-    test("runReflectTask deduplicates near-duplicate SEMANTIC_MEMORY paraphrases (89f5f56c replay)", async () => {
+    test("runReflectTask deduplicates exact SEMANTIC_MEMORY duplicates and leaves paraphrases for explicit supersedes or native curate", async () => {
         const { outcome, db: database } = await runReflect({
             seed: "下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。",
             answer: `<learnings>
+                <learning route="memory" category="SEMANTIC_MEMORY">下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。</learning>
                 <learning route="memory" category="SEMANTIC_MEMORY">下雨天你不碰冰水，只泡一大杯热姜茶暖手，这个习惯我记着。</learning>
-                <learning route="memory" category="SEMANTIC_MEMORY">下雨天你从不碰冰水，就爱泡一大杯热姜茶捧在手里暖着。</learning>
                 <learning route="memory" category="SEMANTIC_MEMORY">下雨天你喜欢躲在农舍屋檐下听雨看书，不爱出门淋湿。</learning>
             </learnings>`,
         });
@@ -825,8 +825,9 @@ test("applyReflectNoteActions closes a personal_thought with fulfilled invalidat
         const semantic = getMemoriesByProject(database, PROJECT)
             .filter((m) => m.category === "SEMANTIC_MEMORY")
             .map((m) => m.content);
-        expect(semantic).toHaveLength(2);
+        expect(semantic).toHaveLength(3);
         expect(semantic).toContain("下雨天你不喝冰水，只泡一大杯热姜茶暖手，这事我记下了。");
+        expect(semantic).toContain("下雨天你不碰冰水，只泡一大杯热姜茶暖手，这个习惯我记着。");
         expect(semantic).toContain("下雨天你喜欢躲在农舍屋檐下听雨看书，不爱出门淋湿。");
     });
 
@@ -993,6 +994,7 @@ test("applyReflectNoteActions closes a personal_thought with fulfilled invalidat
             memories: [{ category: "SEMANTIC_MEMORY", content: oldMem.content }],
         });
         expect(prompt).toContain("supersedes=");
+        expect(prompt).toContain("Skip any fact already covered");
         expect(prompt).toContain("沙滩");
 
         const parsed = parseRetrospectiveLearnings(

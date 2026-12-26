@@ -297,3 +297,50 @@ describe("the retrospective prompt offers exactly the categories its parser acce
         ).toHaveLength(1);
     });
 });
+
+describe("applyRetrospectiveLearnings avoids silent near-duplicate swallowing", () => {
+    test("keeps preference flips and same-template distinct facts instead of dropping them via bigram overlap", () => {
+        const database = freshDb();
+        db = database;
+        const seed = [
+            "你告诉我，一到下雨天你从不喝冰水，只喜欢泡一大杯热姜茶暖暖手。",
+            "你告诉我，以后早上我先去河边钓鱼。",
+            "你告诉我，镇上你最愿意和罗宾聊天。",
+        ];
+        const first = applyRetrospectiveLearnings({
+            db: database,
+            projectIdentity: PROJECT,
+            sourceSessionId: "reflect",
+            learnings: seed.map((content) => ({
+                route: "memory" as const,
+                category: "SEMANTIC_MEMORY" as const,
+                content,
+            })),
+            userMemoryCollectionEnabled: false,
+            memoryDomain: "ongoing-interaction",
+        });
+        expect(first.memoryWritten).toBe(3);
+
+        const next = [
+            "你告诉我，一到下雨天你不再喝热姜茶了，现在只喜欢喝冰水。",
+            "你告诉我，以后早上我先去地里浇水。",
+            "你告诉我，镇上你最愿意和艾米丽聊天。",
+            // Exact duplicate still blocked by native normalized_hash uniqueness.
+            seed[0],
+        ];
+        const second = applyRetrospectiveLearnings({
+            db: database,
+            projectIdentity: PROJECT,
+            sourceSessionId: "reflect",
+            learnings: next.map((content) => ({
+                route: "memory" as const,
+                category: "SEMANTIC_MEMORY" as const,
+                content,
+            })),
+            userMemoryCollectionEnabled: false,
+            memoryDomain: "ongoing-interaction",
+        });
+        expect(second.memoryWritten).toBe(3);
+        expect(getMemoriesByProject(database, PROJECT)).toHaveLength(6);
+    });
+});

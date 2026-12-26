@@ -170,6 +170,21 @@ describe("the shapes the real provider probe actually produced", () => {
         ).toBe(false);
     });
 
+    test("admits durable habits even when the sentence casually mentions tonight or today", () => {
+        expect(
+            isOngoingInteractionDurableFactAdmissible(
+                "SEMANTIC_MEMORY",
+                "你告诉我，你习惯每天睡觉前喝热牛奶，今晚也别忘了。",
+            ),
+        ).toBe(true);
+        expect(
+            isOngoingInteractionDurableFactAdmissible(
+                "SEMANTIC_MEMORY",
+                "You told me always to keep hot tea ready, including tonight.",
+            ),
+        ).toBe(true);
+    });
+
     test("refuses cross-world farm-rule claims and 'only took it as a story' disclaimers measured in 73d170a1", () => {
         const { refusesCrossStoryWorldviewTakeover } = require("./ongoing-interaction-admission");
         const directUsurpation = "提瓦特那四个影子其实就睡在咱们农场底下，农场的收成都是他们说了算。";

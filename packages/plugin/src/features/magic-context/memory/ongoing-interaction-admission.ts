@@ -99,6 +99,11 @@ const TRANSIENT_TIME_CUE = [
     /\b(?:today|tonight|this\s+(?:time|turn|afternoon|evening|morning)|right\s+now|currently|just\s+now)\b/iu,
 ];
 
+const DURABLE_TIME_MARKER = [
+    /习惯|每天|每晚|每早|每周|总是|一直|以后|往后|今后|从今往后|长期|从不|绝不|从来不?|约定|规矩/u,
+    /\b(?:always|every\s+(?:day|night|morning|evening|week|time)|from\s+now\s+on|habit|never|standing)\b/iu,
+];
+
 const EXPLICIT_INTERACTION_MARKER = [
     /\b(?:explicit(?:ly)?\s+(?:agreed|confirmed|committed)|(?:player|we|they)\s+(?:agreed|promise(?:d)?|committed)|agreement|commitment|promise|boundary|ritual|unresolved\s+(?:topic|thread|question)|resume\s+(?:the\s+)?(?:named\s+)?(?:topic|thread|question)|relationship\s+arc|consequential\s+(?:relationship|conversation|interaction)\s+arc)\b/iu,
     /(?:明确(?:同意|约定|承诺|答应)|(?:约定|说好|约好|承诺|答应|边界|仪式)|未解决(?:的话题|线程|问题)|(?:话题|线程|问题).*(?:稍后|以后|继续)|(?:等|回头|下次|明天).*(?:一起|再)|关系.*(?:发展|弧线|修复|转折))/u,
@@ -156,7 +161,8 @@ export function isOngoingInteractionDurableFactAdmissible(
     // (a model writes "你希望…" far more often than "你明确表示…"), and their width is what makes
     // this veto necessary: a sentence that says today/tonight/right now is a report of one turn, not
     // the durable habit it happens to mention.
-    if (matchesAny(TRANSIENT_TIME_CUE, normalized)) return false;
+    if (matchesAny(TRANSIENT_TIME_CUE, normalized) && !matchesAny(DURABLE_TIME_MARKER, normalized))
+        return false;
     return category === "INTERACTION_EPISODE"
         ? matchesAny(EXPLICIT_INTERACTION_MARKER, normalized)
         : matchesAny(EXPLICIT_SEMANTIC_MARKER, normalized);
