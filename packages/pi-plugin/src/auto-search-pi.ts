@@ -63,10 +63,16 @@ import {
 } from "@magic-context/core/features/magic-context/storage-notes";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
-import type {
-	UnifiedSearchOptions,
-	UnifiedSearchResult,
+import { autoSearchRelevance } from "@magic-context/core/features/magic-context/auto-search-diagnostics";
+import {
+	unifiedSearch,
+	type UnifiedSearchOptions,
+	type UnifiedSearchResult,
 } from "@magic-context/core/features/magic-context/search";
+import {
+	fuseSearchLanes,
+	type SearchLanes,
+} from "@magic-context/core/features/magic-context/search-rerank";
 import {
 	type AutoSearchHintDecision,
 	type AutoSearchHintNoHintReason,
@@ -160,6 +166,7 @@ function extractOngoingInteractionIntentText(rawPartsText: string): string {
 		.replace(/§\d+§\s*/g, "")
 		.replace(/(?:^|\s)玩家「[^」\n]{1,40}」(?:在游戏聊天里)?对你说[:：]\s*/gu, " ")
 		.replace(/（你的话只有写在游戏聊天里，对方才听得到）/gu, "")
+		.replace(/\s*\[发话位置(?:\(tick \d+\))?\]\s*在 [^\n[\]]+?(?=\s*(?:玩家「|$|<))/gu, "")
 		.replace(/\s*\[(?:发话位置(?:\(tick \d+\))?\]\s*)?在 [^\]\n]+\]/gu, "")
 		.replace(/\s*（(?:发话)?位置未测）/gu, "")
 		.replace(/\s+/g, " ")
@@ -2383,67 +2390,158 @@ export async function selectOngoingTurnRecall(
 	}
 
 	if (args.hasRecallIntent) {
-		const memoryHits = searchMemoriesFTS(
-			args.db,
-			args.projectPath,
-			args.intentText,
-			ONGOING_INLINE_MAX_MEMORIES * 2,
-		).filter(
-			(memory) =>
-				(memory.category === "SEMANTIC_MEMORY" || memory.category === "INTERACTION_EPISODE") &&
-				!args.options.visibleMemoryIds?.has(memory.id),
-		);
-		for (const memory of memoryHits) {
-			const candidateText = memory.content.replace(/\s+/gu, " ").trim();
-			if (
-				polarityConflict(args.playerRawText, candidateText) ||
-				dateNumberConflict(args.playerRawText, candidateText) ||
-				polarityConflict(args.intentText, candidateText) ||
-				dateNumberConflict(args.intentText, candidateText)
-			) {
-				continue;
+		const isBlockedByConflict = (candidateText: string): boolean =>
+			polarityConflict(args.playerRawText, candidateText) ||
+			dateNumberConflict(args.playerRawText, candidateText) ||
+			polarityConflict(args.intentText, candidateText) ||
+			dateNumberConflict(args.intentText, candidateText);
+		let semanticHandled = false;
+		if (semanticQueryReady && getProjectEmbeddingSnapshot(args.projectPath)?.semanticQueryReady === true) {
+			const queryText = (playerQueryText || args.intentText).trim();
+			let capturedLanes: SearchLanes | undefined;
+			try {
+				const unified = await unifiedSearch(
+					args.db,
+					args.sessionId,
+					args.projectPath,
+					queryText,
+					{
+						limit: ONGOING_INLINE_MAX_MEMORIES * 3,
+						maxMessageOrdinal: Math.max(0, getLastCompartmentEndMessage(args.db, args.sessionId)),
+						memoryEnabled: true,
+						embeddingEnabled: true,
+						gitCommitsEnabled: false,
+						autoHint: true,
+						countRetrievals: false,
+						chunkPoolWarmOnly: true,
+						isEmbeddingRuntimeEnabled: () => true,
+						visibleMemoryIds: args.options.visibleMemoryIds ?? null,
+						sources: ["memory", "message"],
+						embeddingModelIdOverride: args.activeModelId ?? undefined,
+						embedQuery: async (text) => {
+							const embedded = await getEmbedding(text, "query");
+							return embedded === null ? null : embedded.vector;
+						},
+						captureRerankLanes: (lanes) => {
+							capturedLanes = lanes;
+						},
+					},
+				);
+				const fused = capturedLanes ? fuseSearchLanes(capturedLanes) : unified;
+				const relevanceByKey = new Map<string, number>();
+				for (const item of unified) {
+					if (item.source === "memory") {
+						relevanceByKey.set(`memory:${String(item.memoryId)}`, item.relevanceScore ?? item.score);
+					} else if (item.source === "compartment") {
+						relevanceByKey.set(
+							`compartment:${String(item.compartmentId)}`,
+							item.relevanceScore ?? item.score,
+						);
+					}
+				}
+				const scored = fused
+					.filter((item) => item.source === "memory" || item.source === "compartment")
+					.map((item) => {
+						const key =
+							item.source === "memory"
+								? `memory:${String(item.memoryId)}`
+								: `compartment:${String(item.compartmentId)}`;
+						return {
+							...item,
+							relevanceScore: relevanceByKey.get(key) ?? autoSearchRelevance(queryText, item),
+						};
+					});
+				const threshold = args.options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD;
+				for (const item of selectAutoSearchResults(scored, threshold)) {
+					if (item.source === "memory") {
+						if (
+							item.category !== "SEMANTIC_MEMORY" &&
+							item.category !== "INTERACTION_EPISODE"
+						) {
+							continue;
+						}
+						if (args.options.visibleMemoryIds?.has(item.memoryId)) continue;
+						const candidateText = item.content.replace(/\s+/gu, " ").trim();
+						if (candidateText.length === 0 || isBlockedByConflict(candidateText)) continue;
+						addCandidate({
+							key: `id:${String(item.memoryId)}:${item.category}`,
+							id: item.memoryId,
+							category: item.category,
+							line: `- #${String(item.memoryId)} (${item.category}): ${candidateText}`,
+							scoreText: candidateText,
+							source: "memory",
+							score: item.relevanceScore ?? item.score,
+							priority: 2,
+						});
+					} else if (item.source === "compartment") {
+						const candidateText = extractOngoingInteractionIntentText(item.title);
+						if (candidateText.length === 0 || isBlockedByConflict(candidateText)) continue;
+						addCandidate({
+							key: `id:${String(item.compartmentId)}:COMPARTMENT`,
+							id: item.compartmentId,
+							category: "COMPARTMENT",
+							line: `- #${String(item.compartmentId)} (COMPARTMENT): ${candidateText}`,
+							scoreText: candidateText,
+							source: "history",
+							score: item.relevanceScore ?? item.score,
+							priority: 1,
+						});
+					}
+				}
+				semanticHandled = true;
+			} catch {
+				semanticHandled = false;
 			}
-			const lexical = lexicalOverlapScore(playerQueryText || args.intentText, candidateText);
-			const line = `- #${String(memory.id)} (${memory.category}): ${candidateText}`;
-			addCandidate({
-				key: `id:${String(memory.id)}:${memory.category}`,
-				id: memory.id,
-				category: memory.category,
-				line,
-				scoreText: candidateText,
-				source: "memory",
-				score: 0.5 + lexical * 0.35,
-				priority: 2,
-			});
 		}
-		const historyHits = searchPriorOngoingChatHistory(
-			args.db,
-			args.projectPath,
-			args.sessionId,
-			args.intentText,
-			ONGOING_INLINE_MAX_MEMORIES,
-		);
-		for (const hit of historyHits) {
-			const candidateText = hit.content.replace(/\s+/gu, " ").trim();
-			if (
-				polarityConflict(args.playerRawText, candidateText) ||
-				dateNumberConflict(args.playerRawText, candidateText) ||
-				polarityConflict(args.intentText, candidateText) ||
-				dateNumberConflict(args.intentText, candidateText)
-			) {
-				continue;
+		if (!semanticHandled) {
+			const memoryHits = searchMemoriesFTS(
+				args.db,
+				args.projectPath,
+				args.intentText,
+				ONGOING_INLINE_MAX_MEMORIES * 2,
+			).filter(
+				(memory) =>
+					(memory.category === "SEMANTIC_MEMORY" || memory.category === "INTERACTION_EPISODE") &&
+					!args.options.visibleMemoryIds?.has(memory.id),
+			);
+			for (const memory of memoryHits) {
+				const candidateText = memory.content.replace(/\s+/gu, " ").trim();
+				if (isBlockedByConflict(candidateText)) continue;
+				const lexical = lexicalOverlapScore(playerQueryText || args.intentText, candidateText);
+				const line = `- #${String(memory.id)} (${memory.category}): ${candidateText}`;
+				addCandidate({
+					key: `id:${String(memory.id)}:${memory.category}`,
+					id: memory.id,
+					category: memory.category,
+					line,
+					scoreText: candidateText,
+					source: "memory",
+					score: 0.5 + lexical * 0.35,
+					priority: 2,
+				});
 			}
-			const lexical = lexicalOverlapScore(playerQueryText || args.intentText, candidateText);
-			addCandidate({
-				key: `id:${String(hit.id)}:${hit.category}`,
-				id: hit.id,
-				category: hit.category,
-				line: `- #${String(hit.id)} (${hit.category}): ${candidateText}`,
-				scoreText: candidateText,
-				source: "history",
-				score: 0.25 + lexical * 0.3,
-				priority: 1,
-			});
+			const historyHits = searchPriorOngoingChatHistory(
+				args.db,
+				args.projectPath,
+				args.sessionId,
+				args.intentText,
+				ONGOING_INLINE_MAX_MEMORIES,
+			);
+			for (const hit of historyHits) {
+				const candidateText = hit.content.replace(/\s+/gu, " ").trim();
+				if (isBlockedByConflict(candidateText)) continue;
+				const lexical = lexicalOverlapScore(playerQueryText || args.intentText, candidateText);
+				addCandidate({
+					key: `id:${String(hit.id)}:${hit.category}`,
+					id: hit.id,
+					category: hit.category,
+					line: `- #${String(hit.id)} (${hit.category}): ${candidateText}`,
+					scoreText: candidateText,
+					source: "history",
+					score: lexical * 0.3,
+					priority: 1,
+				});
+			}
 		}
 	}
 

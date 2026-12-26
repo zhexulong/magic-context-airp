@@ -4434,4 +4434,160 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("strips legacy unclosed location anchors and never floods ongoing recall with low-relevance PAST_CHAT pings", async () => {
+		snapshotSpy.mockReturnValue(null);
+		const projectIdentity = `git:test-legacy-anchor-noise-${Date.now()}`;
+		const db = createTestDb();
+		try {
+			const now = Date.now();
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-old", projectIdentity, now - 10_000);
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-new", projectIdentity, now);
+			indexMessagesAfterOrdinal(
+				db,
+				"ses-old",
+				[96615, 102027, 91209].map((tick, idx) => ({
+					id: `m-${tick}`,
+					ordinal: idx + 1,
+					role: "user" as const,
+					createdAt: now - 9_000 + idx * 100,
+					parts: [
+						{
+							type: "text" as const,
+							text: `你那边进展怎么样了？ [发话位置(tick ${tick})] 在 Farm (54,13) 面朝南 (54,14)（与你不同图）`,
+						},
+					],
+				})),
+				0,
+			);
+			const turn = userMessage(
+				"你那边今天地里的苗看着怎么样了，是不是得再浇点水？",
+				1,
+			);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-new",
+				messages: [turn],
+				entryIds: ["u-noise-1"],
+				decisions: [],
+				options: { ...baseOptions, projectPath: projectIdentity, memoryDomain: "ongoing-interaction" as const },
+			});
+			const delivered = textOf(turn);
+			expect(delivered).not.toContain("发话位置");
+			expect(delivered).not.toContain("面朝南");
+			expect((delivered.match(/你那边进展怎么样了/gu) ?? []).length).toBeLessThanOrEqual(1);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("in semantic ongoing-interaction mode, uses RRF unifiedSearch + abstention to recall semantic memory and drop raw PAST_CHAT noise", async () => {
+		const { saveEmbedding } = await import(
+			"@magic-context/core/features/magic-context/memory/storage-memory-embeddings"
+		);
+		const embeddingModule = await import(
+			"@magic-context/core/features/magic-context/memory/embedding"
+		);
+		const projectIdentity = `git:test-ongoing-rrf-${Date.now()}`;
+		const db = createTestDb();
+		snapshotSpy.mockReturnValue({
+			provider: "local",
+			model: "test-zh",
+			modelId: "test-zh",
+			chunkModelId: "test-zh:chunk",
+			generation: 1,
+			semanticQueryReady: true,
+			historyEnabled: true,
+			features: { memoryEnabled: true },
+			gitCommitEnabled: false,
+		} as never);
+		const embedSpy = spyOn(embeddingModule, "embedTextForProject").mockImplementation(
+			async (_project, text) => {
+				if (/咖啡|黑汤|调料|酸浆果/u.test(text)) {
+					return { vector: new Float32Array([1, 0, 0]), modelId: "test-zh" };
+				}
+				if (/篝火|晚会|烤鱼/u.test(text)) {
+					return { vector: new Float32Array([0, 1, 0]), modelId: "test-zh" };
+				}
+				return { vector: new Float32Array([0, 0, 1]), modelId: "test-zh" };
+			},
+		);
+		try {
+			const now = Date.now();
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-old", projectIdentity, now - 10_000);
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-new", projectIdentity, now);
+			const mem = insertMemory(db, {
+				projectPath: projectIdentity,
+				category: "SEMANTIC_MEMORY",
+				content: "你喝咖啡最怕发酸，绝不加酸浆果，只爱烤得焦一点、带点苦味的。",
+				sourceSessionId: "ses-old",
+				sourceType: "dreamer",
+			});
+			saveEmbedding(db, mem.id, new Float32Array([0.99, 0, 0.05]), "test-zh");
+			indexMessagesAfterOrdinal(
+				db,
+				"ses-old",
+				[
+					{
+						id: "m-noise",
+						ordinal: 1,
+						role: "user",
+						createdAt: now - 5_000,
+						parts: [
+							{
+								type: "text",
+								text: "你那边进展怎么样了？ [发话位置(tick 96615)] 在 Farm (54,13) 面朝南 (54,14)（与你不同图）",
+							},
+						],
+					},
+				],
+				0,
+			);
+			const options = {
+				...baseOptions,
+				projectPath: projectIdentity,
+				memoryDomain: "ongoing-interaction" as const,
+			};
+			// 1. Semantic hit with paraphrased cue (no "咖啡" keyword in prompt) succeeds without PAST_CHAT noise.
+			const hitTurn = userMessage("清早那杯提神的黑汤，我总爱讲究哪味调料？", 1);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-new",
+				messages: [hitTurn],
+				entryIds: ["u-rrf-hit-1"],
+				decisions: [],
+				options,
+			});
+			const hitText = textOf(hitTurn);
+			expect(hitText).toContain("酸浆果");
+			expect(hitText).not.toContain("PAST_CHAT");
+			expect(hitText).not.toContain("你那边进展怎么样了");
+
+			// 2. Irrelevant trap query abstains cleanly — neither memory nor raw PAST_CHAT ping is injected.
+			const noiseTurn = userMessage("上个月咱们不是办过一场篝火晚会吗？我烤的那串鱼味道怎么样？", 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-new",
+				messages: [noiseTurn],
+				entryIds: ["u-rrf-noise-1"],
+				decisions: [],
+				options,
+			});
+			const noiseText = textOf(noiseTurn);
+			expect(noiseText).not.toContain("PAST_CHAT");
+			expect(noiseText).not.toContain("你那边进展怎么样了");
+			expect(noiseText).not.toContain("酸浆果");
+		} finally {
+			embedSpy.mockRestore();
+			closeQuietly(db);
+		}
+	});
 });
