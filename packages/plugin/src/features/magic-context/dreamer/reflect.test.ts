@@ -423,6 +423,33 @@ describe("createDreamTaskExecutor — reflect", () => {
         expect(prompt).not.toContain("user:");
         expect(prompt).not.toContain("assistant:");
     });
+
+    test("readReflectWindow keeps un-folded recent session dialogue even when an older compartment is newer than since", () => {
+        const database = freshDb();
+        database
+            .prepare(
+                `INSERT INTO compartments
+                    (session_id, sequence, start_message, end_message, title, content, importance, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run("old-ses", 1, 1, 2, "旧第10天", "旧的已折叠章节。", 50, 2_000);
+        database
+            .prepare(
+                `INSERT INTO session_meta (session_id, last_response_time, cached_m0_project_identity)
+                 VALUES (?, ?, ?)`,
+            )
+            .run("new-ses", 5_000, PROJECT);
+        database
+            .prepare(
+                `INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
+                 VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run("new-ses", "1", "m-new-1", "user", "飘细雨的时候我喜欢推开窗听屋檐滴水。");
+
+        const windowRows = readReflectWindow(database, PROJECT, 1_000);
+        expect(windowRows.some((row) => row.content.includes("旧的已折叠章节"))).toBe(true);
+        expect(windowRows.some((row) => row.content.includes("屋檐滴水"))).toBe(true);
+    });
 });
 
 describe("reflection refuses a story installed by one joke", () => {

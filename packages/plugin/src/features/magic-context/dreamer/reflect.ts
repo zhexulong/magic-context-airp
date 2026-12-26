@@ -158,16 +158,25 @@ export function readReflectWindow(
               ORDER BY created_at DESC, sequence DESC
               LIMIT ?`,
         )
-        .all(since, limit) as Array<{ title: string | null; content: string | null }>;
-    if (rows.length > 0) {
-        return rows.map((row) => ({
-            category: "INTERACTION_EPISODE",
-            content: [row.title, row.content]
-                .map((part) => (typeof part === "string" ? part.trim() : ""))
-                .filter((part) => part.length > 0)
-                .join("\n"),
-        }));
-    }
+        .all(since, limit) as Array<{
+        title: string | null;
+        content: string | null;
+        created_at: number | null;
+    }>;
+    const compartmentMemories: ReflectPromptMemory[] = rows.map((row) => ({
+        category: "INTERACTION_EPISODE",
+        content: [row.title, row.content]
+            .map((part) => (typeof part === "string" ? part.trim() : ""))
+            .filter((part) => part.length > 0)
+            .join("\n"),
+    }));
+    const dialogueSince =
+        rows.length > 0
+            ? Math.max(
+                  since,
+                  ...rows.map((row) => (typeof row.created_at === "number" ? row.created_at : 0)),
+              )
+            : since;
 
     // Short sessions / early overnight sleep transitions can finish before Historian
     // reaches execute_threshold and before async message_history_fts catches up.
@@ -184,12 +193,17 @@ export function readReflectWindow(
                     ORDER BY CAST(m.message_ordinal AS INTEGER) DESC
                     LIMIT ?`,
               )
-              .all(since, rawLimit) as Array<{ role: string | null; content: string | null }>)
+              .all(dialogueSince, rawLimit) as Array<{ role: string | null; content: string | null }>)
         : [];
-    if (hasMeaningfulUserDialogue(ftsRows)) return toReflectDialogueMemories(ftsRows, limit);
-    const sourceRows = readTagSourceDialogueRows(db, since, rawLimit);
-    if (hasMeaningfulUserDialogue(sourceRows)) return toReflectDialogueMemories(sourceRows, limit);
-    return [];
+    const dialogueMemories = hasMeaningfulUserDialogue(ftsRows)
+        ? toReflectDialogueMemories(ftsRows, limit)
+        : (() => {
+              const sourceRows = readTagSourceDialogueRows(db, dialogueSince, rawLimit);
+              return hasMeaningfulUserDialogue(sourceRows)
+                  ? toReflectDialogueMemories(sourceRows, limit)
+                  : [];
+          })();
+    return [...compartmentMemories, ...dialogueMemories];
 }
 
 /**
