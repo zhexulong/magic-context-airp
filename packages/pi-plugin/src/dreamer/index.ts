@@ -22,6 +22,10 @@ import {
 } from "@magic-context/core/features/magic-context/dreamer/token-budget";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import {
+	getProjectEmbeddingSnapshot,
+	registerProjectEmbedding,
+} from "@magic-context/core/features/magic-context/project-embedding-registry";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { startDreamScheduleTimer as defaultStartDreamScheduleTimer } from "@magic-context/core/plugin/dream-timer";
 import { extractLatestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
@@ -404,6 +408,25 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			);
 		}
 		const mural = sampled?.mural ?? manualOpts.mural;
+		if (
+			manualOpts.embeddingConfig.provider !== "off" &&
+			!getProjectEmbeddingSnapshot(manualOpts.projectIdentity)?.enabled
+		) {
+			try {
+				registerProjectEmbedding(
+					manualOpts.db,
+					manualOpts.projectIdentity,
+					manualOpts.embeddingConfig,
+					{
+						memoryEnabled: manualOpts.memoryEnabled,
+						gitCommitEnabled: manualOpts.gitCommitIndexing.enabled,
+					},
+					manualOpts.projectDir,
+				);
+			} catch {
+				// Best-effort: manual dream still runs with lexical matching if embedding cannot register.
+			}
+		}
 		const manualClient = createPiDreamerClient(
 			manualOpts,
 			notifyOwnersOfAdjunctRefresh,
