@@ -4590,4 +4590,88 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("recalls a matching conversational_follow_up note semantically on a paraphrased question without requiring hasRecallIntent keywords, picks the best match, and abstains below threshold", async () => {
+		const { addNote } = await import("@magic-context/core/features/magic-context/storage-notes");
+		const registry = await import("@magic-context/core/features/magic-context/project-embedding-registry");
+		const db = createTestDb();
+		const projectIdentity = `git:followup-semantic-${String(Date.now())}`;
+		const now = Date.now();
+		const snapshotSpy = spyOn(registry, "getProjectEmbeddingSnapshot").mockReturnValue({
+			enabled: true,
+			modelId: "test-zh",
+			chunkModelId: "test-zh:chunk",
+			generation: 1,
+			semanticQueryReady: true,
+			historyEnabled: true,
+			features: { memoryEnabled: true },
+			gitCommitEnabled: false,
+		} as never);
+		const embedSpy = spyOn(embeddingModule, "embedTextForProject").mockImplementation(
+			async (_project, text) => {
+				if (text.includes("做菜书") || text.includes("蓝皮食谱")) {
+					return { vector: new Float32Array([0.9, 0.43, 0]), modelId: "test-zh" } as never;
+				}
+				if (text.includes("阿澈") || text.includes("旧小说")) {
+					return { vector: new Float32Array([0.05, 0.99, 0]), modelId: "test-zh" } as never;
+				}
+				// Noise / farm chore query stays well below 0.55 cosine to both notes.
+				return { vector: new Float32Array([0, 0, 1]), modelId: "test-zh" } as never;
+			},
+		);
+		try {
+			db.prepare(
+				"INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'pi', ?, ?)",
+			).run("ses-fu-sem", projectIdentity, now);
+			// Seed unrelated follow_up FIRST so ordering alone would pick the wrong row.
+			const weddingNote = addNote(db, "ongoing", {
+				projectPath: projectIdentity,
+				content: "阿澈的婚礼挑一本旧小说当贺礼，好让他在火车上翻着看",
+				ongoingKind: "personal_thought",
+				triggerKind: "conversational_follow_up",
+				replaceActive: false,
+			});
+			const recipeNote = addNote(db, "ongoing", {
+				projectPath: projectIdentity,
+				content: "邻居借走的蓝皮食谱，说好秋收后顺路去他家取回来",
+				ongoingKind: "personal_thought",
+				triggerKind: "conversational_follow_up",
+				replaceActive: false,
+			});
+			const options = {
+				...baseOptions,
+				projectPath: projectIdentity,
+				memoryDomain: "ongoing-interaction" as const,
+			};
+			// 1. Paraphrased question with NO "来着/记得/说过" recall keyword must still recall #recipeNote.
+			const hitTurn = userMessage("街坊那本做菜书，咱们是不是说好过些日子去取？", 1);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-fu-sem",
+				messages: [hitTurn],
+				entryIds: ["u-fu-sem-hit"],
+				decisions: [],
+				options,
+			});
+			expect(textOf(hitTurn)).toContain(recipeNote.content);
+			expect(textOf(hitTurn)).not.toContain(weddingNote.content);
+
+			// 2. Unrelated farm question stays silent (no false-positive follow_up injection).
+			const noiseTurn = userMessage("傍晚收工了，先把锄头洗净放回箱子里。", 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: "ses-fu-sem",
+				messages: [noiseTurn],
+				entryIds: ["u-fu-sem-noise"],
+				decisions: [],
+				options,
+			});
+			expect(textOf(noiseTurn)).not.toContain(recipeNote.content);
+			expect(textOf(noiseTurn)).not.toContain(weddingNote.content);
+		} finally {
+			embedSpy.mockRestore();
+			snapshotSpy.mockRestore();
+			closeQuietly(db);
+		}
+	});
 });

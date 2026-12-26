@@ -253,13 +253,21 @@ function hasOngoingInteractionRecallIntent(intentText: string, minPromptChars: n
 
 const SENSORY_NEGATION_CLAUSE_PATTERN =
 	/(?:没(?:有)?|别|不(?![错赖好多])|不要|不去|别去|算了|取消|关闭|关门|停业|不是|并非|勿|未)/u;
+const NEUTRAL_INTERROGATIVE_PATTERN =
+	/(?:是不是|有没有|记不记得|好不好|行不行|能不能|要不要|对不对|会不会|可不可以|去不去|吃不吃|喝不喝|做不做|说不说|(?:了|过)没(?:有)?(?=\s*[？?]*$))/gu;
 const ONGOING_NOTE_MAX_SURFACES_PER_SESSION = 4;
+
+function stripNeutralInterrogatives(clause: string): string {
+	return clause.replace(NEUTRAL_INTERROGATIVE_PATTERN, "");
+}
 
 function stripNegatedClauses(text: string): string {
 	const kept: string[] = [];
 	for (const rawClause of text.split(/[,，。！？!?；;、:：\n]+/u)) {
 		const clause = rawClause.trim();
-		if (clause.length === 0 || SENSORY_NEGATION_CLAUSE_PATTERN.test(clause)) continue;
+		if (clause.length === 0 || SENSORY_NEGATION_CLAUSE_PATTERN.test(stripNeutralInterrogatives(clause))) {
+			continue;
+		}
 		kept.push(clause);
 	}
 	return kept.join(" ");
@@ -725,7 +733,7 @@ function ongoingClauses(text: string): string[] {
 }
 
 function isNegatedOngoingClause(clause: string): boolean {
-	return SENSORY_NEGATION_CLAUSE_PATTERN.test(clause);
+	return SENSORY_NEGATION_CLAUSE_PATTERN.test(stripNeutralInterrogatives(clause));
 }
 
 function meaningfulOngoingText(text: string): string {
@@ -2300,7 +2308,7 @@ export async function selectOngoingTurnRecall(
 	};
 	const evaluateNote = async (
 		note: Note,
-	): Promise<{ score: number; playerBlocked: boolean; envBlocked: boolean }> => {
+	): Promise<{ score: number; semanticScore: number; playerBlocked: boolean; envBlocked: boolean }> => {
 		const candidateText = `${note.content} ${note.surfaceCondition ?? ""}`.trim();
 		const playerBlocked =
 			polarityConflict(args.playerRawText, candidateText) ||
@@ -2323,7 +2331,12 @@ export async function selectOngoingTurnRecall(
 			playerBlocked,
 			envBlocked,
 		);
-		return { score: Math.max(lexicalScore, semanticScore), playerBlocked, envBlocked };
+		return {
+			score: Math.max(lexicalScore, semanticScore),
+			semanticScore,
+			playerBlocked,
+			envBlocked,
+		};
 	};
 	const candidates = new Map<string, OngoingRecallCandidate>();
 	const addCandidate = (candidate: Omit<OngoingRecallCandidate, "sources">): void => {
@@ -2667,10 +2680,20 @@ export async function selectOngoingTurnRecall(
 			`- #${String(note.id)} (ONGOING_NOTE): ${note.content.replace(/\s+/gu, " ").trim()}`
 		);
 	};
-	let personalThoughtIncluded = false;
+	const semanticThreshold = args.options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD;
+	const evaluatedNotes: Array<{
+		note: Note;
+		evaluation: Awaited<ReturnType<typeof evaluateNote>>;
+	}> = [];
 	for (const note of args.unvoicedPool) {
 		if (!note.content.trim()) continue;
-		const evaluation = await evaluateNote(note);
+		evaluatedNotes.push({ note, evaluation: await evaluateNote(note) });
+	}
+	evaluatedNotes.sort(
+		(left, right) => right.evaluation.score - left.evaluation.score || left.note.id - right.note.id,
+	);
+	let personalThoughtIncluded = false;
+	for (const { note, evaluation } of evaluatedNotes) {
 		const followUp = note.triggerKind === "conversational_follow_up";
 		const hasSurfaceCondition =
 			typeof note.surfaceCondition === "string" && note.surfaceCondition.trim().length > 0;
@@ -2679,9 +2702,9 @@ export async function selectOngoingTurnRecall(
 		let matchedSensory = evaluation.score >= ONGOING_LEXICAL_CANDIDATE_MIN;
 		if (followUp) {
 			const directRecall =
-				args.hasRecallIntent &&
 				!evaluation.playerBlocked &&
-				evaluation.score >= ONGOING_LEXICAL_CANDIDATE_MIN;
+				((args.hasRecallIntent && evaluation.score >= ONGOING_LEXICAL_CANDIDATE_MIN) ||
+					(semanticQueryReady && evaluation.semanticScore >= semanticThreshold));
 			if (followUpTurn || directRecall) {
 				include = true;
 				if (score < ONGOING_FOLLOW_UP_BASE_SCORE) {
