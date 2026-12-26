@@ -7,7 +7,6 @@ import {
 	type Memory,
 	MemoryCommandFacade,
 } from "@magic-context/core/features/magic-context/memory";
-import { resolveProjectIdentityOrFallback } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { openDatabaseAsync } from "@magic-context/core/features/magic-context/storage-db";
 import { getDeclaredProjectIdentity } from "@magic-context/core/shared/harness";
 
@@ -17,28 +16,22 @@ import { getDeclaredProjectIdentity } from "@magic-context/core/shared/harness";
  * continuities never read or mutate one another's player-managed memories.
  */
 export function resolveGameBuddyMemoryProjectPath(
-	runtimeCwd: string,
+	_runtimeCwd: string,
 	continuityId: string,
 ): string {
 	// A host that declared its render-side partition (setDeclaredProjectIdentity)
 	// supplies the FULL final path already; returning it unchanged makes this
-	// function idempotent for that host. Without this, the declared value flows
-	// back through resolveProjectIdentityOrFallback and the path becomes
-	// `gamebuddy:gamebuddy:<identity>:continuity:<id>:continuity:<id>` - the
-	// double-wrap the memory loop measured: management wrote a doubled path while
-	// the render session bound the single-wrapped one, so the two halves of one
-	// continuity could never meet.
+	// function idempotent for that host. Without this, the declared value would
+	// be re-wrapped and the management/render halves of one continuity could
+	// diverge.
 	const declared = getDeclaredProjectIdentity();
 	if (declared !== undefined) return declared;
-	// GameBuddy passes its private product runtime root, not an interactive Pi
-	// project cwd. It may legitimately live beneath the player's home directory
-	// (a disposable fixture root under %TEMP%, or a product data root under
-	// %LOCALAPPDATA%), so the home-project gate must not apply here: the very
-	// first call (before the host has a declared identity to return) resolves
-	// the base identity this wrapper partitions, and a home-directory runtime is
-	// the GameBuddy product's normal case, never a user's interactive project.
-	const projectIdentity = resolveProjectIdentityOrFallback(runtimeCwd, true);
-	return `gamebuddy:${projectIdentity}:continuity:${continuityId}`;
+	// Each GameBuddy continuity already owns an isolated `context.db` under
+	// `contexts/<identityKey>/data/cortexkit/magic-context/context.db`, so
+	// deriving a `git:` or `dir:` prefix from `runtimeCwd` adds zero isolation
+	// while making stored `project_path` keys drift whenever a folder moves or
+	// leaves a git repository.
+	return `gamebuddy:continuity:${continuityId}`;
 }
 
 export type GameBuddyPlayerMemoryProfileBinding = Readonly<{

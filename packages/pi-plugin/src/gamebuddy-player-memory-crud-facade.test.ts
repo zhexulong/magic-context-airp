@@ -32,6 +32,32 @@ afterEach(async () => {
 });
 
 describe("resolveGameBuddyMemoryProjectPath with a declared partition", () => {
+	test("derives a path-independent continuity key regardless of cwd or git ancestry", async () => {
+		const gitDir = createTestTempDirFromPath(
+			join(tmpdir(), "gamebuddy-memory-git-"),
+		);
+		const movedDir = createTestTempDirFromPath(
+			join(tmpdir(), "gamebuddy memory moved "),
+		);
+		try {
+			const expected = "gamebuddy:continuity:continuity_stable";
+			expect(resolveGameBuddyMemoryProjectPath(gitDir, "continuity_stable")).toBe(
+				expected,
+			);
+			expect(
+				resolveGameBuddyMemoryProjectPath(movedDir, "continuity_stable"),
+			).toBe(expected);
+			expect(
+				resolveGameBuddyMemoryProjectPath(process.cwd(), "continuity_stable"),
+			).toBe(expected);
+			expect(
+				resolveGameBuddyMemoryProjectPath(movedDir, "continuity_other"),
+			).toBe("gamebuddy:continuity:continuity_other");
+		} finally {
+			await rm(gitDir, { recursive: true, force: true }).catch(() => undefined);
+			await rm(movedDir, { recursive: true, force: true }).catch(() => undefined);
+		}
+	});
 	test("is idempotent: the declared full path is returned verbatim", async () => {
 		// The render side declares the full path (setDeclaredProjectIdentity). The
 		// management CRUD side runs in the same process and must write under that
