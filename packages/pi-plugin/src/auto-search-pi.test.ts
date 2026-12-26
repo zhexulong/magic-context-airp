@@ -2403,8 +2403,8 @@ describe("reunion-greeting recall", () => {
 			const deliveredText = textOf(msg[0]);
 			expect(deliveredText).toContain("ONGOING_NOTE");
 			expect(deliveredText).toContain(content);
-			expect(deliveredText).toContain("先自然带出这半句");
-			expect(deliveredText).toContain("别只报任务进度");
+			expect(deliveredText).not.toContain("先自然带出这半句");
+			expect(deliveredText).not.toContain("别只报任务进度");
 			const [afterInjection] = getOngoingNotes(db, projectPath);
 			expect(afterInjection?.id).toBe(written.id);
 			expect(afterInjection?.voicedSessionId).toBeNull();
