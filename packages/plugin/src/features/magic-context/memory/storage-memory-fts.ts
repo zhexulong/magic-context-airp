@@ -126,10 +126,7 @@ export function hasMemoryCjkFtsTable(db: Database): boolean {
 export function tokenizeForCjkFts(text: string): string {
     const tokens = new Set<string>();
     for (const match of text.match(CJK_RUN_REGEX) ?? []) {
-        if (match.length === 1) {
-            tokens.add(match);
-            continue;
-        }
+        if (match.length < 2) continue;
         for (let i = 0; i <= match.length - 2; i += 1) {
             tokens.add(match.slice(i, i + 2));
             if (i <= match.length - 3) tokens.add(match.slice(i, i + 3));
@@ -383,10 +380,7 @@ function cueTermMatch(
     if (CJK_CHAR_REGEX.test(cue) && hasMemoryCjkFtsTable(db)) {
         const tokens: string[] = [];
         for (const run of cue.match(CUE_HAN_RUN) ?? []) {
-            if (run.length === 1) {
-                tokens.push(run);
-                continue;
-            }
+            if (run.length < 2) continue;
             for (let at = 0; at <= run.length - 2; at += 1) tokens.push(run.slice(at, at + 2));
         }
         for (const ascii of cue.match(CUE_ASCII_WORD) ?? []) tokens.push(ascii.toLowerCase());
@@ -734,7 +728,8 @@ function worldDriveCueTokens(cues: readonly string[]): string[] {
     const tokens = new Set<string>();
     for (const cue of cues) {
         for (const run of cue.match(/\p{Script=Han}+/gu) ?? []) {
-            if (run.length <= 2) {
+            if (run.length < 2) continue;
+            if (run.length === 2) {
                 if (!WORLD_DRIVE_CUE_STOP_BIGRAMS.has(run)) tokens.add(run);
                 continue;
             }

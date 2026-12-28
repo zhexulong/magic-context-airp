@@ -46,6 +46,7 @@ import {
 import { PiContextBudget, PiContextDeadlineError } from "./pi-context-budget";
 import {
 	assistantMessage,
+	assistantToolCall,
 	createTestDb,
 	textOf,
 	userMessage,
@@ -2637,15 +2638,31 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			].join("\
 ");
 		try {
-			const first = await deliver(db, sid, projectPath, userMessage(prompt(1), 1), "entry-idle-1");
+			const firstTurn = userMessage(prompt(1), 1);
+			const first = await deliver(db, sid, projectPath, firstTurn, "entry-idle-1");
 			expect(first).toContain(`- #${rain.id} (SEMANTIC_MEMORY)`);
 			expect(first).toContain(rain.content);
+			expect(first).toContain("眼前场景刚好勾起这件旧事");
 			expect(first).not.toContain(lowRain.content);
 			expect(first).not.toContain(unrelated.content);
 			expect(first.match(/<memory-recall>/gu)?.length ?? 0).toBe(1);
 			expect(first.match(/^- #/gmu)?.length ?? 0).toBe(1);
 
-			const second = await deliver(db, sid, projectPath, userMessage(prompt(2), 2), "entry-idle-2");
+			const secondTurn = userMessage(prompt(2), 3);
+			const secondMessages = [
+				firstTurn,
+				assistantMessage(`下雨天你总爱泡一杯热姜茶捧着手坐在木椅旁，我记着呢。`, 2),
+				secondTurn,
+			];
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: secondMessages,
+				entryIds: ["entry-idle-1", "assistant-idle-1", "entry-idle-2"],
+				decisions: [],
+				options: optionsFor(projectPath),
+			});
+			const second = textOf(secondTurn);
 			expect(second).not.toContain(rain.content);
 			expect(second).not.toContain("<memory-recall>");
 
@@ -2661,6 +2678,322 @@ describe("ongoing recall lane composition and world-drive cues", () => {
 			expect(hidden).not.toContain(rain.content);
 			expect(hidden).not.toContain("<memory-recall>");
 		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("re-surfaces an injected world-drive memory after stardew_yield_turn until spoken or capped at four surfaces", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-voiced-until-spoken`;
+		const memory = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "你喜欢在测试镇慢慢散步，总爱买一袋糖炒栗子。",
+			importance: 88,
+		});
+		const prompt = (revision: number) =>
+			[
+				"<world-state>",
+				`世界（revision ${revision}，刚刚更新） 18:30（傍晚）；1年第5天 春季；位置: 测试镇`,
+				"</world-state>",
+				"<world-facts>",
+				"- 18:30 眼下没人等你回话；想挑件自己的小事做就去做",
+				"</world-facts>",
+			].join("\n");
+		type Conversation = {
+			messages: Parameters<typeof runAutoSearchHintForPi>[0]["messages"];
+			entryIds: string[];
+		};
+		const turn = async (
+			sid: string,
+			state: Conversation,
+			revision: number,
+			assistant?: ReturnType<typeof assistantToolCall> | ReturnType<typeof assistantMessage>,
+		) => {
+			if (assistant) {
+				state.messages.push(assistant);
+				state.entryIds.push(`assistant-${sid}-${String(revision)}`);
+			}
+			const user = userMessage(prompt(revision), revision * 10);
+			state.messages.push(user);
+			state.entryIds.push(`user-${sid}-${String(revision)}`);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sid,
+				messages: state.messages,
+				entryIds: state.entryIds,
+				decisions: [],
+				options: optionsFor(projectPath),
+			});
+			return textOf(user);
+		};
+		try {
+			const yieldSid = sessionId("voiced-yield");
+			const yieldState: Conversation = { messages: [], entryIds: [] };
+			const first = await turn(yieldSid, yieldState, 1);
+			expect(first).toContain(`- #${memory.id} (SEMANTIC_MEMORY)`);
+			expect(first).toContain(memory.content);
+			expect(first).toContain("眼前场景刚好勾起这件旧事");
+
+			const afterYield = await turn(
+				yieldSid,
+				yieldState,
+				2,
+				assistantToolCall("yield-swallowed-1", "stardew_yield_turn", {}, 25),
+			);
+			expect(afterYield).toContain(`- #${memory.id} (SEMANTIC_MEMORY)`);
+			expect(afterYield).toContain(memory.content);
+
+			const afterSay = await turn(
+				yieldSid,
+				yieldState,
+				3,
+				assistantToolCall("say-voiced-1", "stardew_say", { text: "我刚在测试镇买了一袋糖炒栗子。" }, 35),
+			);
+			expect(afterSay).not.toContain(memory.content);
+			expect(afterSay).not.toContain("<memory-recall>");
+
+			const textSid = sessionId("voiced-text");
+			const textState: Conversation = { messages: [], entryIds: [] };
+			expect(await turn(textSid, textState, 1)).toContain(memory.content);
+			const afterText = await turn(
+				textSid,
+				textState,
+				2,
+				assistantMessage("我刚在测试镇买了一袋糖炒栗子。", 26),
+			);
+			expect(afterText).not.toContain(memory.content);
+			expect(afterText).not.toContain("<memory-recall>");
+
+			const capSid = sessionId("voiced-cap");
+			const capState: Conversation = { messages: [], entryIds: [] };
+			for (let revision = 1; revision <= 5; revision += 1) {
+				const assistant =
+					revision === 1
+						? undefined
+						: assistantToolCall(
+							`yield-cap-${String(revision)}`,
+							"stardew_yield_turn",
+							{},
+							revision * 10 + 5,
+						);
+				const delivered = await turn(capSid, capState, revision, assistant);
+				if (revision <= 4) {
+					expect(delivered).toContain(memory.content);
+				} else {
+					expect(delivered).not.toContain(memory.content);
+					expect(delivered).not.toContain("<memory-recall>");
+				}
+			}
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("admits a busy world_transition while walking on move_to_tile and blocks mid-labor, receipt, and stale readings", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-busy-transition`;
+		const sid = sessionId("busy-transition");
+		const lighthouse = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "你们约好在旧灯塔下看雨夜归船。",
+			importance: 88,
+		});
+		const quarry = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "在旧矿场入口你们埋过一小罐黑莓酱。",
+			importance: 88,
+		});
+		const depot = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "在旧水塔顶你们挂过一只铜铃。",
+			importance: 88,
+		});
+		const world = (args: {
+			revision: number;
+			location: string;
+			weather: string;
+			body: string;
+			header?: string;
+			result?: string;
+		}) =>
+			[
+				"<world-state>",
+				`世界（revision ${args.revision}，${args.header ?? "刚刚更新"}）`,
+				`18:00（傍晚）；1年第8天 春季；天气：${args.weather}；位置: ${args.location}；身体: ${args.body}`,
+				"</world-state>",
+				...(args.result === undefined ? [] : [`<execution-result>${args.result}</execution-result>`]),
+			].join("\n");
+		const deliver = async (sidValue: string, entryId: string, raw: string) => {
+			const turn = userMessage(raw, 1);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sidValue,
+				messages: [turn],
+				entryIds: [entryId],
+				decisions: [],
+				options: optionsFor(projectPath),
+			});
+			return textOf(turn);
+		};
+		try {
+			const prime = await deliver(
+				sid,
+				"u-prime",
+				world({ revision: 1, location: "农场", weather: "晴天", body: "空闲" }),
+			);
+			expect(prime).not.toContain("<memory-recall>");
+
+			const walking = await deliver(
+				sid,
+				"u-walk",
+				world({
+					revision: 2,
+					location: "旧灯塔（第 1 层）",
+					weather: "雨天",
+					body: "执行中 move_to_tile（running） · 可由指令接管: 否 · 下一步: 等结算",
+				}),
+			);
+			expect(walking).toContain(`- #${lighthouse.id} (INTERACTION_EPISODE)`);
+			expect(walking).toContain(lighthouse.content);
+			expect(walking).toContain("眼前场景刚好勾起这件旧事");
+
+			const labor = await deliver(
+				sid,
+				"u-labor",
+				world({
+					revision: 3,
+					location: "旧矿场",
+					weather: "阴天",
+					body: "执行中 break_resource_clump（running） · 可由指令接管: 否 · 下一步: 等结算",
+				}),
+			);
+			expect(labor).not.toContain(quarry.content);
+			expect(labor).not.toContain("<memory-recall>");
+
+			const receipt = await deliver(
+				sid,
+				"u-receipt",
+				world({
+					revision: 4,
+					location: "旧水塔",
+					weather: "雨天",
+					body: "执行中 move_to_tile（running） · 可由指令接管: 否 · 下一步: 等结算",
+					result: "move_to_tile settled",
+				}),
+			);
+			expect(receipt).not.toContain(depot.content);
+			expect(receipt).not.toContain("<memory-recall>");
+
+			const stale = await deliver(
+				sid,
+				"u-stale",
+				world({
+					revision: 5,
+					location: "旧水塔",
+					weather: "雨天",
+					body: "执行中 move_to_tile（running） · 可由指令接管: 否 · 下一步: 等结算",
+					header: "本轮无新观察",
+				}),
+			);
+			expect(stale).not.toContain(depot.content);
+			expect(stale).not.toContain("<memory-recall>");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("falls back to discrete semantic vector recall in world_drive when 2-gram misses while honoring the clean query, threshold, and excludeIds", async () => {
+		const db = createTestDb();
+		const projectPath = `git:compose-${String(Date.now())}-semantic-fallback`;
+		const snapshot = autoSearchTestSnapshot(projectPath);
+		snapshotSpy.mockReturnValue(snapshot);
+		const modelId = snapshot.modelId;
+		const target = insertMemory(db, {
+			projectPath,
+			category: "INTERACTION_EPISODE",
+			content: "地底黑影里你们拉过勾，实在撑不住就先喝掉红药水再往回走。",
+			importance: 82,
+		});
+		const distractor = insertMemory(db, {
+			projectPath,
+			category: "SEMANTIC_MEMORY",
+			content: "每天早起给菜地浇水，顺手把歪倒的篱笆扶正修好。",
+			importance: 90,
+		});
+		let queryVector = new Float32Array([1, 0, 0]);
+		const targetVector = new Float32Array([1, 0, 0]);
+		const distractorVector = new Float32Array([0, 0, 1]);
+		const capturedQueries: string[] = [];
+		const embedSpy = spyOn(embeddingModule, "embedTextForProject").mockImplementation(
+			async (_project, text, _model, purpose) => {
+				if (purpose === "query") {
+					capturedQueries.push(text);
+					return { vector: queryVector, modelId };
+				}
+				if (text.includes("地底黑影")) return { vector: targetVector, modelId };
+				return { vector: distractorVector, modelId };
+			},
+		);
+		const prompt = (revision: number) =>
+			[
+				"<world-state>",
+				`世界（revision ${revision}，刚刚更新）`,
+				"17:10（傍晚）；1年第8天 春季；天气：晴天；位置: 矿井（第 1 层）；脚下: (4, 5)；手持: 十字镐；体力: 186/270；血量: 100/100；金币: 1420；身体: 空闲",
+				"场景名词：矿洞；楼梯；深处",
+				"</world-state>",
+				"<world-facts>",
+				"- 17:15 眼下没人等你回话；想挑件自己的小事做就去做",
+				"</world-facts>",
+			].join("\n");
+		try {
+			const hitTurn = userMessage(prompt(1), 1);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("sem-idle"),
+				messages: [hitTurn],
+				entryIds: ["u-sem-hit"],
+				decisions: [],
+				options: optionsFor(projectPath),
+			});
+			const hit = textOf(hitTurn);
+			expect(hit).toContain(`- #${target.id} (INTERACTION_EPISODE)`);
+			expect(hit).toContain(target.content);
+			expect(hit).not.toContain(distractor.content);
+			expect(capturedQueries.at(-1)).toBe("矿井 矿洞 楼梯 深处");
+
+			queryVector = new Float32Array([0, 1, 0]);
+			const lowTurn = userMessage(prompt(2), 2);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("sem-low"),
+				messages: [lowTurn],
+				entryIds: ["u-sem-low"],
+				decisions: [],
+				options: optionsFor(projectPath),
+			});
+			const low = textOf(lowTurn);
+			expect(low).not.toContain(target.content);
+			expect(low).not.toContain(distractor.content);
+
+			queryVector = new Float32Array([1, 0, 0]);
+			const excludedTurn = userMessage(prompt(3), 3);
+			await runAutoSearchHintForPi({
+				db,
+				sessionId: sessionId("sem-excluded"),
+				messages: [excludedTurn],
+				entryIds: ["u-sem-excluded"],
+				decisions: [],
+				options: optionsFor(projectPath, { visibleMemoryIds: new Set([target.id]) }),
+			});
+			const excluded = textOf(excludedTurn);
+			expect(excluded).not.toContain(target.content);
+			expect(excluded).not.toContain(distractor.content);
+		} finally {
+			embedSpy.mockRestore();
 			closeQuietly(db);
 		}
 	});

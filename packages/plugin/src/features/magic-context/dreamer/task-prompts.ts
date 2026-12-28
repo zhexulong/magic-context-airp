@@ -389,9 +389,11 @@ export function buildReflectPrompt(args: {
         worldExperienceSummary.length > 0
             ? `\n\n### Yesterday's observed game experience (READ-ONLY factual record, not player dialogue and not memory)\n<lived-game-experience>\n${worldExperienceSummary}\n</lived-game-experience>`
             : "";
+    const relationalShapingGuidance =
+        " When the material genuinely supports it, prefer relational shaping over bare chore counts: keep relational rituals, inside jokes, shared weather or place preferences, and small shared mishaps as INTERACTION_EPISODE or a grounded personal_thought rather than tallying routine tasks. Never invent a ritual, joke, preference, or mishap that the conversation and memories do not actually state.";
     const semanticGuidance =
         args.memoryDomain === "ongoing-interaction"
-            ? " Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. Skip any fact already covered in 'What you already keep' instead of rewording it. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes=\"short distinctive substring of the old line\" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one."
+            ? ` Keep each SEMANTIC_MEMORY short and dense: state only the core habit/preference and its key object or trigger (for example, a rainy-day hot drink or a kept item), with no greeting, no 'the player said/told me' framing, and no narrative padding. Skip any fact already covered in 'What you already keep' instead of rewording it. When recent dialogue changes or replaces a kept preference in 'What you already keep', add supersedes="short distinctive substring of the old line" on the replacement <learning> so the outdated habit is retired instead of contradicting the new one.${relationalShapingGuidance}`
             : "";
     const worldExperienceGuidance =
         worldExperienceSummary.length > 0

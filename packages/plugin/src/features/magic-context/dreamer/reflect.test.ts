@@ -176,6 +176,31 @@ describe("reflection prompt", () => {
         );
         expect(REFLECT_SYSTEM_PROMPT).toContain("It is never your origin");
     });
+
+    test("ongoing-interaction prompts carry relational shaping guidance with no experiment switch", () => {
+        const previous = process.env.GAMEBUDDY_PROACTIVE_EXP_ARM;
+        process.env.GAMEBUDDY_PROACTIVE_EXP_ARM = "baseline";
+        try {
+            const ongoingPrompt = buildReflectPrompt({
+                projectIdentity: PROJECT,
+                memoryDomain: "ongoing-interaction",
+                memories: [],
+            });
+            expect(ongoingPrompt).toContain("prefer relational shaping over bare chore counts");
+            expect(ongoingPrompt).toContain(
+                "Never invent a ritual, joke, preference, or mishap",
+            );
+            const codingPrompt = buildReflectPrompt({
+                projectIdentity: PROJECT,
+                memoryDomain: "coding-project",
+                memories: [],
+            });
+            expect(codingPrompt).not.toContain("prefer relational shaping over bare chore counts");
+        } finally {
+            if (previous === undefined) delete process.env.GAMEBUDDY_PROACTIVE_EXP_ARM;
+            else process.env.GAMEBUDDY_PROACTIVE_EXP_ARM = previous;
+        }
+    });
 });
 
 describe("createDreamTaskExecutor — reflect", () => {

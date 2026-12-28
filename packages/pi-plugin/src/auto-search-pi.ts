@@ -48,11 +48,13 @@
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
 import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
+	cosineSimilarity,
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import type { MemoryDomain } from "@magic-context/core/features/magic-context/memory/domain";
 import { searchMemoriesFTS, recallMemoriesForSceneCues, recallReunionMemory, recallHighImportanceMemoryForCues, type MemoryCueRecall } from "@magic-context/core/features/magic-context/memory/storage-memory-fts";
+import { loadAllEmbeddings } from "@magic-context/core/features/magic-context/memory/storage-memory-embeddings";
 import {
 	getActiveAftermathNote,
 	getOngoingNotes,
@@ -151,6 +153,9 @@ const ONGOING_INLINE_MAX_MEMORIES = 3;
 const ONGOING_INLINE_MAX_CHARS = 2400; // <= 600 estimated tokens at ~4 chars/token
 const ONGOING_INLINE_MIN_CJK_CHARS = 4;
 const ONGOING_INLINE_TRIVIAL_GREETING = /^(?:早|早安|早上好|晚安|好的?|嗯+|哦+|谢谢|去睡了|睡觉|hi|hello|ok)[！!。.~～\s]*$/iu;
+
+const RECALL_TAIL_PRAGMATIC_DIRECTION =
+	"（眼前场景刚好勾起这件旧事：手头不赶活时可顺嘴向对方提一句，别追问审讯，同一场提过一次就别重复）";
 
 function extractOngoingInteractionIntentText(rawPartsText: string): string {
 	return stripNestedSystemReminders(rawPartsText)
@@ -1281,6 +1286,30 @@ function isCompanionBusyInDeliveredText(rawText: string): boolean {
 	);
 }
 
+function companionBodySegments(rawText: string): string[] {
+	return rawText
+		.split(/[；;\n]/u)
+		.map((segment) => segment.trim())
+		.filter((segment) => /^(?:身体|body)\s*[:：]/iu.test(segment));
+}
+
+const COMPANION_MID_LABOR_BODY_PATTERN =
+	/\b(?:break_resource_clump|water_crop|harvest[a-z0-9_]*|plant_seed|plant_sapling|hoe_soil|till_soil|scythe|sweep_scythe|chop_tree|mine_rock|break_rock|cut_grass|cut_weeds|clear_twig|fertilize_tile|refill_watering_can|use_bomb|tool_[a-z0-9_]*|[a-z0-9_]*_tool|[a-z0-9_]*work[a-z0-9_]*)\b/iu;
+const COMPANION_MOVING_BODY_PATTERN =
+	/\b(?:move_to_tile|follow[a-z0-9_]*|[a-z0-9_]*transition[a-z0-9_]*|enter_exit|enter_mine|exit_mine|select_mine_elevator_floor|ride_minecart|ride_bus|use_warp_item|use_obelisk|use_raft)\b/iu;
+
+function isCompanionMidLaborInDeliveredText(rawText: string): boolean {
+	const body = companionBodySegments(rawText).join(" ");
+	if (body.length === 0) return false;
+	if (/(?:推进程序|advancing\s+program)/iu.test(body)) return true;
+	return COMPANION_MID_LABOR_BODY_PATTERN.test(body);
+}
+
+function isCompanionMovingInDeliveredText(rawText: string): boolean {
+	const body = companionBodySegments(rawText).join(" ");
+	return body.length > 0 && COMPANION_MOVING_BODY_PATTERN.test(body);
+}
+
 function isNonLaborCompanionHold(rawText: string): boolean {
 	return (
 		/(?:^|[；;\n])\s*身体[:：]\s*忙\s*·\s*持有[:：]\s*(?:modal|event)(?:\/[^\s·；;]*)?/u.test(
@@ -1373,6 +1402,38 @@ function extractWeatherAndLocationCues(rawText: string): string[] {
 		}
 	}
 	return cues;
+}
+
+function extractWorldLocationWeather(rawText: string): {
+	location: string;
+	weather: string;
+	fresh: boolean;
+} {
+	const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText)?.[1] ?? "";
+	if (block.length === 0) return { location: "", weather: "", fresh: false };
+	const lines = block
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+	const fresh = (lines[0] ?? "").includes(SCENE_CUE_FRESH_HEADER);
+	const weatherRaw = /天气[：:]\s*([^\s；;\n<()（）]+)/u.exec(block)?.[1]?.trim() ?? "";
+	const locationRaw = /位置[：:]\s*([^\s；;\n<()（）]+)/u.exec(block)?.[1]?.trim() ?? "";
+	return {
+		location: locationRaw === "未知" ? "" : locationRaw,
+		weather: weatherRaw === "未知" ? "" : weatherRaw,
+		fresh,
+	};
+}
+
+function observeSessionWorldTransition(sessionId: string, rawText: string): boolean {
+	if (rawText.includes("<execution-result>")) return false;
+	const parsed = extractWorldLocationWeather(rawText);
+	if (!parsed.fresh) return false;
+	if (parsed.location.length === 0 && parsed.weather.length === 0) return false;
+	const key = `${parsed.location}|${parsed.weather}`;
+	const previous = sessionWorldFingerprints.get(sessionId);
+	sessionWorldFingerprints.set(sessionId, key);
+	return previous !== undefined && previous !== key;
 }
 
 function detectWorldArrivalOrDayCueTurn(rawText: string): string | null {
@@ -1780,8 +1841,9 @@ const REUNION_GREETING_TAIL_IS_A_QUESTION = /[?？]\s*$|(?:吗|呢|么)[!！。.
 const REUNION_MIN_IMPORTANCE = 75;
 /** The whole rendered block, tags included. */
 const REUNION_MAX_CHARS = 360;
-const REUNION_RECALL_DIRECTION = "";
+const REUNION_RECALL_DIRECTION = RECALL_TAIL_PRAGMATIC_DIRECTION;
 const reunionVoicedSessions = new Set<string>();
+const sessionWorldFingerprints = new Map<string, string>();
 
 /**
  * How the reunion lane reads: the payload it may append, or the named reason it has none.
@@ -2033,18 +2095,63 @@ function recalledIdsFromPayloads(payloads: readonly string[]): Set<number> {
 	return ids;
 }
 
+const SESSION_VOICED_MEMORY_MAX_SURFACES = 4;
+
 function sessionVoicedMemoryIds(
 	db: Database,
 	sessionId: string,
+	messages: readonly AgentMessage[],
 	visibleMemoryIds?: ReadonlySet<number> | null,
+	effectiveEntryIds?: readonly (string | undefined)[] | null,
+	entryIdByRef?: ReadonlyMap<object, string> | null,
 ): Set<number> {
 	const ids = new Set<number>(visibleMemoryIds ?? []);
-	for (const decision of getAutoSearchHintDecisions(db, sessionId)) {
+	const decisions = getAutoSearchHintDecisions(db, sessionId);
+	const messageIndexById = buildMessageIndexById(messages, effectiveEntryIds, entryIdByRef);
+	const surfaced = new Map<number, { count: number; firstIndex: number | undefined }>();
+	for (const decision of decisions) {
 		if (decision.decision !== "hint" || typeof decision.text !== "string") continue;
+		const msgIdx = messageIndexById.get(decision.messageId);
+		const seenInDecision = new Set<number>();
 		for (const match of decision.text.matchAll(/#(\d+)\s+\(([^)]+)\)/gu)) {
-			if (match[2] === "ONGOING_NOTE") continue;
+			const category = (match[2] ?? "").trim();
+			if (category !== "SEMANTIC_MEMORY" && category !== "INTERACTION_EPISODE") continue;
 			const id = Number.parseInt(match[1] ?? "", 10);
-			if (Number.isSafeInteger(id)) ids.add(id);
+			if (!Number.isSafeInteger(id) || seenInDecision.has(id)) continue;
+			seenInDecision.add(id);
+			const entry = surfaced.get(id) ?? { count: 0, firstIndex: undefined };
+			entry.count += 1;
+			if (msgIdx !== undefined && (entry.firstIndex === undefined || msgIdx < entry.firstIndex)) {
+				entry.firstIndex = msgIdx;
+			}
+			surfaced.set(id, entry);
+		}
+	}
+	if (surfaced.size === 0) return ids;
+	const contentStatement = db.prepare("SELECT content FROM memories WHERE id = ?");
+	for (const [id, entry] of surfaced) {
+		if (ids.has(id)) continue;
+		if (entry.count >= SESSION_VOICED_MEMORY_MAX_SURFACES) {
+			ids.add(id);
+			continue;
+		}
+		const spoken = assistantSpokenTextAfterIndex(messages, entry.firstIndex ?? -1).toLowerCase();
+		if (spoken.length === 0) continue;
+		const row = contentStatement.get(id) as { content?: unknown } | undefined;
+		const content = typeof row?.content === "string" ? row.content : "";
+		if (content.length === 0) continue;
+		const tokens = noteMentionTokens(content);
+		if (tokens.length === 0) continue;
+		const threshold = tokens.length <= 2 ? tokens.length : 2;
+		let hits = 0;
+		for (const token of tokens) {
+			if (spoken.includes(token.toLowerCase())) {
+				hits += 1;
+				if (hits >= threshold) {
+					ids.add(id);
+					break;
+				}
+			}
 		}
 	}
 	return ids;
@@ -2105,19 +2212,34 @@ function extractWorldDriveRecallCues(rawText: string): string[] {
 
 const WORLD_DRIVE_MIN_IMPORTANCE = 50;
 const WORLD_DRIVE_MAX_CHARS = 360;
-const WORLD_DRIVE_RECALL_DIRECTION = "";
+const WORLD_DRIVE_RECALL_DIRECTION = RECALL_TAIL_PRAGMATIC_DIRECTION;
+const WORLD_DRIVE_SEMANTIC_COSINE_MIN = 0.53;
+const WORLD_DRIVE_SEMANTIC_MAX_ONDEMAND_ROWS = 20;
+const WORLD_DRIVE_SEMANTIC_MAX_QUERY_CHARS = 240;
+const WORLD_DRIVE_NEUTRAL_WEATHER_TOKENS: ReadonlySet<string> = new Set([
+	"晴天",
+	"放晴",
+	"sunny",
+	"clear",
+]);
+
+function worldDriveRecallDirection(category: string): string {
+	if (category === "ONGOING_NOTE") return "";
+	return WORLD_DRIVE_RECALL_DIRECTION;
+}
 
 function buildWorldDriveRecallBlock(memory: { id: number; category: string; content: string }): string {
 	const head = `- #${memory.id} (${memory.category}): `;
+	const direction = worldDriveRecallDirection(memory.category);
 	const budget =
 		WORLD_DRIVE_MAX_CHARS -
 		SCENE_CUE_RECALL_OPEN.length -
 		SCENE_CUE_RECALL_CLOSE.length -
-		WORLD_DRIVE_RECALL_DIRECTION.length;
+		direction.length;
 	const room = Math.max(0, budget - head.length);
 	const content = memory.content.replace(/\s+/gu, " ").trim();
 	const text = content.length <= room ? content : `${content.slice(0, Math.max(0, room - 1))}…`;
-	return `${SCENE_CUE_RECALL_OPEN}${head}${text}${WORLD_DRIVE_RECALL_DIRECTION}${SCENE_CUE_RECALL_CLOSE}`;
+	return `${SCENE_CUE_RECALL_OPEN}${head}${text}${direction}${SCENE_CUE_RECALL_CLOSE}`;
 }
 
 type OngoingRecallSource = "scene" | "reunion" | "memory" | "history" | "world" | "note" | "follow_up";
@@ -2156,6 +2278,9 @@ export interface SelectOngoingTurnRecallArgs {
 	playerRawText: string;
 	semanticQueryReady: boolean;
 	activeModelId: string | null;
+	worldTransitionChanged?: boolean;
+	effectiveEntryIds?: readonly (string | undefined)[] | null;
+	entryIdByRef?: ReadonlyMap<object, string> | null;
 }
 
 export interface OngoingTurnRecallSelection {
@@ -2221,6 +2346,141 @@ function isCalmNonChoreOngoingTurn(args: {
 		return !trivial;
 	}
 	return trivial || args.envTerms.length > 0;
+}
+
+function extractSceneCueTokens(rawText: string): string[] {
+	const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(rawText)?.[1] ?? "";
+	const line = block
+		.split("\n")
+		.map((entry) => entry.trim())
+		.find((entry) => entry.startsWith(SCENE_CUE_HEAD));
+	if (line === undefined) return [];
+	return line
+		.slice(SCENE_CUE_HEAD.length)
+		.split(SCENE_CUE_SEPARATOR)
+		.map((cue) => cue.trim())
+		.filter((cue) => cue.length >= 2 && cue.length <= 24);
+}
+
+function stripParenthesizedQueryNoise(raw: string): string {
+	return raw.replace(/[（(][^）)]*[）)]/gu, "").replace(/\s+/gu, " ").trim();
+}
+
+function buildWorldDriveSemanticQuery(args: {
+	rawPartsText: string;
+	turnContext: TurnRecallContext | undefined;
+	cues: readonly string[];
+	playerTerms: readonly string[];
+	envTerms: readonly string[];
+}): string {
+	const tokens: string[] = [];
+	const seen = new Set<string>();
+	const add = (raw: string): void => {
+		const clean = stripParenthesizedQueryNoise(raw);
+		if (clean.length < 2 || clean.length > 24) return;
+		if (/[<>\n]/u.test(clean)) return;
+		if (seen.has(clean)) return;
+		seen.add(clean);
+		tokens.push(clean);
+	};
+	const parsed = extractWorldLocationWeather(args.rawPartsText);
+	if (args.turnContext !== undefined) {
+		for (const cue of args.turnContext.weatherCues) add(cue);
+		for (const cue of args.cues) add(cue);
+		for (const term of args.envTerms) add(term);
+	} else {
+		const block = /<world-state>([\s\S]*?)<\/world-state>/iu.exec(args.rawPartsText)?.[1] ?? "";
+		const weather = /天气[：:]\s*([^\s；;\n<()（）]+)/u.exec(block)?.[1]?.trim() ?? "";
+		if (weather !== "未知") add(weather);
+	}
+	add(parsed.location);
+	for (const cue of extractSceneCueTokens(args.rawPartsText)) add(cue);
+	for (const term of args.playerTerms) add(term);
+	const hasMeaningfulCue = tokens.some(
+		(token) => !WORLD_DRIVE_NEUTRAL_WEATHER_TOKENS.has(token),
+	);
+	const kept = hasMeaningfulCue
+		? tokens.filter((token) => !WORLD_DRIVE_NEUTRAL_WEATHER_TOKENS.has(token))
+		: tokens;
+	return kept.join(" ").slice(0, WORLD_DRIVE_SEMANTIC_MAX_QUERY_CHARS).trim();
+}
+
+async function semanticWorldDriveRecallFallback(args: {
+	db: Database;
+	projectPath: string;
+	semanticQueryReady: boolean;
+	activeModelId: string | null;
+	excludeIds: ReadonlySet<number>;
+	queryText: string;
+	getEmbedding: (
+		text: string,
+		purpose: "query" | "passage",
+		cacheKey?: string,
+	) => Promise<{ vector: Float32Array; modelId: string | null } | null>;
+}): Promise<{ id: number; category: string; content: string } | undefined> {
+	if (!args.semanticQueryReady) return undefined;
+	const queryText = args.queryText.trim();
+	if (queryText.length < 2) return undefined;
+	const queryEmbed = await args.getEmbedding(queryText, "query", `world_query:${queryText}`);
+	if (queryEmbed === null || queryEmbed.vector.length === 0) return undefined;
+	const modelId = args.activeModelId ?? queryEmbed.modelId;
+	if (modelId === null || modelId === "off") return undefined;
+	const rawRows = args.db
+		.prepare(
+			`SELECT id, category, content FROM memories
+			  WHERE project_path = ?
+			    AND status IN ('active', 'permanent')
+			    AND (expires_at IS NULL OR expires_at > ?)
+			    AND category IN ('SEMANTIC_MEMORY', 'INTERACTION_EPISODE')
+			    AND COALESCE(importance, 50) >= ?
+			    AND instr(content, '<') = 0
+			  ORDER BY COALESCE(importance, 50) DESC, updated_at DESC, id ASC
+			  LIMIT 200`,
+		)
+		.all(args.projectPath, Date.now(), WORLD_DRIVE_MIN_IMPORTANCE) as unknown[];
+	const candidates: Array<{ id: number; category: string; content: string }> = [];
+	for (const raw of rawRows) {
+		if (raw === null || typeof raw !== "object") continue;
+		const row = raw as { id?: unknown; category?: unknown; content?: unknown };
+		if (typeof row.id !== "number" || !Number.isSafeInteger(row.id)) continue;
+		if (row.category !== "SEMANTIC_MEMORY" && row.category !== "INTERACTION_EPISODE") continue;
+		if (typeof row.content !== "string" || row.content.trim().length === 0) continue;
+		if (args.excludeIds.has(row.id)) continue;
+		candidates.push({ id: row.id, category: row.category, content: row.content });
+	}
+	if (candidates.length === 0) return undefined;
+	const stored = loadAllEmbeddings(args.db, args.projectPath, modelId);
+	let onDemandEmbeddings = 0;
+	let best: { row: { id: number; category: string; content: string }; score: number } | undefined;
+	for (const row of candidates) {
+		let vector = stored.get(row.id)?.embedding;
+		if (vector === undefined) {
+			if (onDemandEmbeddings >= WORLD_DRIVE_SEMANTIC_MAX_ONDEMAND_ROWS) continue;
+			const length = row.content.trim().length;
+			if (length < 4 || length > 200) continue;
+			onDemandEmbeddings += 1;
+			const embedded = await args.getEmbedding(
+				row.content,
+				"passage",
+				`world_passage:${String(row.id)}:${row.content}`,
+			);
+			if (embedded === null || embedded.vector.length === 0) continue;
+			if (
+				queryEmbed.modelId !== null &&
+				embedded.modelId !== null &&
+				embedded.modelId !== queryEmbed.modelId
+			) {
+				continue;
+			}
+			vector = embedded.vector;
+		}
+		if (vector.length !== queryEmbed.vector.length) continue;
+		const score = cosineSimilarity(queryEmbed.vector, vector);
+		if (best === undefined || score > best.score) best = { row, score };
+	}
+	if (best === undefined) return undefined;
+	if (best.score < WORLD_DRIVE_SEMANTIC_COSINE_MIN) return undefined;
+	return best.row;
 }
 
 export async function selectOngoingTurnRecall(
@@ -2600,12 +2860,32 @@ export async function selectOngoingTurnRecall(
 	const hasChatWorldCueTurn =
 		args.hasRecallIntent ||
 		(reunion.kind !== "recall" && (!isTrivialChatReply || hasStructuredEnvCues));
+	const rawWorldTrigger =
+		detectWorldDriveTurnKind(args.rawPartsText) ?? detectWorldArrivalOrDayCueTurn(args.rawPartsText);
+	const worldStateReading = extractWorldLocationWeather(args.rawPartsText);
+	const worldTransitionReadingFresh =
+		!args.rawPartsText.includes("<execution-result>") &&
+		(args.rawPartsText.includes("<world-state>")
+			? worldStateReading.fresh
+			: args.turnContext?.sceneFresh === true);
+	const midLabor = isCompanionMidLaborInDeliveredText(args.rawPartsText);
+	const movingWhileBusy = isCompanionMovingInDeliveredText(args.rawPartsText) && !midLabor;
+	const discreteWorldTransition =
+		args.worldTransitionChanged === true &&
+		worldTransitionReadingFresh &&
+		!midLabor &&
+		(!args.companionBusy || movingWhileBusy);
+	const busyAdmittedTrigger =
+		(args.turnContext !== undefined ? worldTriggerFromHost : rawWorldTrigger) ??
+		(discreteWorldTransition ? "world_transition" : undefined);
 	const worldDriveTurn = args.companionBusy
-		? null
+		? (busyAdmittedTrigger ?? null)
 		: args.turnContext !== undefined
-			? (worldTriggerFromHost ?? (hasChatWorldCueTurn ? "player_chat_context" : null))
-			: (detectWorldDriveTurnKind(args.rawPartsText) ??
-				detectWorldArrivalOrDayCueTurn(args.rawPartsText) ??
+			? (worldTriggerFromHost ??
+				(discreteWorldTransition ? "world_transition" : null) ??
+				(hasChatWorldCueTurn ? "player_chat_context" : null))
+			: (rawWorldTrigger ??
+				(discreteWorldTransition ? "world_transition" : null) ??
 				(hasChatWorldCueTurn ? "player_chat_context" : null));
 	if (worldDriveTurn !== null) {
 		const cues =
@@ -2622,7 +2902,10 @@ export async function selectOngoingTurnRecall(
 		const excludeIds = sessionVoicedMemoryIds(
 			args.db,
 			args.sessionId,
+			args.messages,
 			args.options.visibleMemoryIds,
+			args.effectiveEntryIds,
+			args.entryIdByRef,
 		);
 		for (const candidate of candidates.values()) {
 			if (candidate.category === "ONGOING_NOTE") continue;
@@ -2636,8 +2919,27 @@ export async function selectOngoingTurnRecall(
 			excludeIds,
 			1,
 		);
-		if (picked.length > 0) {
-			const memory = picked[0]!;
+		let pickedMemory: { id: number; category: string; content: string } | undefined = picked[0];
+		if (pickedMemory === undefined) {
+			const queryText = buildWorldDriveSemanticQuery({
+				rawPartsText: args.rawPartsText,
+				turnContext: args.turnContext,
+				cues,
+				playerTerms: args.playerTerms,
+				envTerms,
+			});
+			pickedMemory = await semanticWorldDriveRecallFallback({
+				db: args.db,
+				projectPath: args.projectPath,
+				semanticQueryReady,
+				activeModelId: args.activeModelId,
+				excludeIds,
+				queryText,
+				getEmbedding,
+			});
+		}
+		if (pickedMemory !== undefined) {
+			const memory = pickedMemory;
 			const candidateText = memory.content.replace(/\s+/gu, " ").trim();
 			if (
 				!polarityConflict(args.playerRawText, candidateText) &&
@@ -3286,6 +3588,10 @@ export async function runAutoSearchHintForPi(args: {
 				}
 
 				if (ongoingInteraction) {
+					const discreteWorldTransition = observeSessionWorldTransition(
+						sessionId,
+						rawPartsText,
+					);
 					const memoryEnabled = snapshot?.features.memoryEnabled ?? true;
 					if (!memoryEnabled) {
 						if (await persistEmotionalOnlyHint("empty")) return messages;
@@ -3363,6 +3669,9 @@ export async function runAutoSearchHintForPi(args: {
 						playerRawText: rawPlayerText,
 						semanticQueryReady,
 						activeModelId,
+						worldTransitionChanged: discreteWorldTransition,
+						effectiveEntryIds,
+						entryIdByRef,
 					});
 					if (selection.scene.kind === "skipped" && !hasRecallIntent) {
 						emitMemoryRecallObservation(sessionId, {
@@ -3712,5 +4021,6 @@ export function clearAutoSearchForPiSession(sessionId: string): void {
 	clearAutoSearchTimeoutForSession(sessionId);
 	sceneCueFrames.delete(sessionId);
 	reunionVoicedSessions.delete(sessionId);
+	sessionWorldFingerprints.delete(sessionId);
 	// Auto-search decisions live in session_meta and are cleared by clearSession().
 }

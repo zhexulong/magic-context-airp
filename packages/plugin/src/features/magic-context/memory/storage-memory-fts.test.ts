@@ -6,7 +6,10 @@ import { closeQuietly } from "../../../shared/sqlite-helpers";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { insertMemory } from "./storage-memory";
-import { recallMemoriesForSceneCues } from "./storage-memory-fts";
+import {
+    recallHighImportanceMemoryForCues,
+    recallMemoriesForSceneCues,
+} from "./storage-memory-fts";
 
 let db: Database | undefined;
 
@@ -201,5 +204,33 @@ describe("recallMemoriesForSceneCues", () => {
         expect(habitHit?.targetDocumentCount).toBe(2);
         expect(habitHit?.targetDocumentFrequency).toBe(1);
         expect(habitHit?.targetDocumentRatio).toBe(0.5);
+    });
+});
+
+describe("recallHighImportanceMemoryForCues", () => {
+    it("does not let a single Han character inside a structured cue hijack the recall", () => {
+        const database = makeStore();
+        const distractor = insertMemory(database, {
+            projectPath: PROJECT,
+            category: "INTERACTION_EPISODE",
+            content: "零散生活记录第12条：今天把仓棚的旧木板码整齐了。",
+            importance: 90,
+        });
+        const mine = insertMemory(database, {
+            projectPath: PROJECT,
+            category: "INTERACTION_EPISODE",
+            content: "之前在地下矿井差点力竭倒下，后来俩人约定下矿包里先带够生命药水。",
+            importance: 60,
+        });
+
+        const picked = recallHighImportanceMemoryForCues(
+            database,
+            PROJECT,
+            ["矿井（第 1 层）"],
+            50,
+        );
+
+        expect(picked.map((memory) => memory.id)).toEqual([mine.id]);
+        expect(picked.map((memory) => memory.id)).not.toContain(distractor.id);
     });
 });
