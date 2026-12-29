@@ -63,6 +63,7 @@ import {
 	voiceNote,
 	type Note,
 } from "@magic-context/core/features/magic-context/storage-notes";
+import { activeGameNoteScope } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { searchMessageCjkFts } from "@magic-context/core/features/magic-context/message-cjk-fts";
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { autoSearchRelevance } from "@magic-context/core/features/magic-context/auto-search-diagnostics";
@@ -394,17 +395,6 @@ const EMOTIONAL_AFTERMATH_TAG_CLOSE = "</emotional-aftermath>";
 const APOLOGY_OR_EXPLANATION_PATTERN =
 	/(?:对不起|抱歉|对不住|赔(?:个)?不是|道歉|我错了|是我不好|我不该|不该那样|说重了|冲昏头|太冲|不是故意|原谅我|别生气|别往心里去|听我解释|想解释|其实(?:昨晚|昨天|那天)|昨晚(?:我)?(?:不是|只是|因为|太累|心情不好|急了)|sorry|apologiz|my fault|i shouldn'?t|didn'?t mean|forgive me|let me explain)/iu;
 
-function activeSaveIdForNotes(): string | null {
-	return process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
-}
-
-function activeTotalDaysForNotes(): number | null {
-	const raw = process.env.GAMEBUDDY_TOTAL_DAYS?.trim();
-	if (!raw) return null;
-	const parsed = Number(raw);
-	return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
-}
-
 function continuityIdFromProjectPath(projectPath: string): string | null {
 	const marker = ":continuity:";
 	const index = projectPath.lastIndexOf(marker);
@@ -423,8 +413,7 @@ function syncActiveRelationalStance(
 	sessionId: string,
 	projectPath: string,
 ): { note: Note | null; stance: RelationalStance } {
-	const saveId = activeSaveIdForNotes();
-	const currentTotalDays = activeTotalDaysForNotes();
+	const { saveId, totalDays: currentTotalDays } = activeGameNoteScope();
 	const note = getActiveAftermathNote(db, projectPath, {
 		...(saveId === null ? {} : { saveId }),
 		...(currentTotalDays === null ? {} : { currentTotalDays }),
@@ -631,8 +620,7 @@ function collectUnvoicedOngoingNotesForSave(args: {
 	messages: readonly AgentMessage[];
 	surfaceState?: SessionOngoingSurfaceState;
 }): Note[] {
-	const activeSaveId = activeSaveIdForNotes();
-	const currentTotalDays = activeTotalDaysForNotes();
+	const { saveId: activeSaveId, totalDays: currentTotalDays } = activeGameNoteScope();
 	const active = getOngoingNotes(args.db, args.projectPath, {
 		...(currentTotalDays === null ? {} : { currentTotalDays }),
 	}).filter(
@@ -1976,8 +1964,7 @@ function composeReunionGreetingRecall(
 			memories: 1,
 		};
 	}
-	const activeSaveId = activeSaveIdForNotes();
-	const currentTotalDays = activeTotalDaysForNotes();
+	const { saveId: activeSaveId, totalDays: currentTotalDays } = activeGameNoteScope();
 	const unvoiced = getOngoingNotes(args.db, args.projectPath, {
 		saveId: activeSaveId,
 		...(currentTotalDays === null ? {} : { currentTotalDays }),

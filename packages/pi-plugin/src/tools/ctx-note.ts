@@ -51,8 +51,10 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import {
 	getOngoingNotes,
+	isOngoingNoteValidOnDay,
 	voiceNote,
 } from "@magic-context/core/features/magic-context/storage-notes";
+import { activeGameNoteScope } from "@magic-context/core/hooks/magic-context/note-nudger";
 import {
 	adaptCtxNoteDescription,
 	CTX_NOTE_DESCRIPTION,
@@ -205,12 +207,27 @@ function formatNotesById(
 	noteIds: readonly number[],
 	scope: NoteMutationScope,
 	nowMs: number,
+	ongoingScope?: Readonly<{ crossSession: boolean }>,
 ): string {
+	const activeScope = ongoingScope?.crossSession ? activeGameNoteScope() : null;
 	return renderNotesById(
-		noteIds.map((noteId) => ({
-			noteId,
-			note: getNoteByIdInScope(db, noteId, scope),
-		})),
+		noteIds.map((noteId) => {
+			const note = getNoteByIdInScope(db, noteId, scope);
+			if (
+				note !== null &&
+				activeScope !== null &&
+				note.type === "ongoing" &&
+				!isOngoingNoteValidOnDay(note, {
+					saveId: activeScope.saveId,
+					...(activeScope.totalDays === null
+						? {}
+						: { currentTotalDays: activeScope.totalDays }),
+				})
+			) {
+				return { noteId, note: null };
+			}
+			return { noteId, note };
+		}),
 		nowMs,
 	);
 }
@@ -415,13 +432,7 @@ export function createCtxNoteTool(
 					if (!projectIdentity) {
 						return err("Error: Could not resolve project identity for note write.");
 					}
-					const saveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
-					const rawTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS?.trim();
-					const parsedTotalDays = rawTotalDays ? Number(rawTotalDays) : Number.NaN;
-					const writtenAtTotalDays =
-						Number.isFinite(parsedTotalDays) && parsedTotalDays > 0
-							? Math.trunc(parsedTotalDays)
-							: null;
+					const { saveId, totalDays: writtenAtTotalDays } = activeGameNoteScope();
 					const note = addNote(deps.db, "ongoing", {
 						projectPath: projectIdentity,
 						content,
@@ -567,6 +578,7 @@ export function createCtxNoteTool(
 						noteIds,
 						{ projectPath: projectIdentity as string, sessionId },
 						nowMs,
+						{ crossSession },
 					)
 				: renderGlance(
 						readGlanceNotes({
@@ -639,12 +651,17 @@ function readGlanceNotes(args: {
 	crossSession: boolean;
 }): Note[] {
 	const projectIdentity = args.resolveProjectIdentity(args.cwd);
+	const activeScope = activeGameNoteScope();
+	const ongoingScope = {
+		saveId: activeScope.saveId,
+		...(activeScope.totalDays === null ? {} : { currentTotalDays: activeScope.totalDays }),
+	};
 
 	if (args.filter === undefined) {
 		// Default mixed view: the surface's own active notes + every smart note.
 		const ownNotes = args.crossSession
 			? projectIdentity
-				? getOngoingNotes(args.db, projectIdentity)
+				? getOngoingNotes(args.db, projectIdentity, ongoingScope)
 				: []
 			: getSessionNotes(args.db, args.sessionId);
 		const readySmartNotes = projectIdentity
@@ -670,11 +687,7 @@ function readGlanceNotes(args: {
 
 	const ownNotes = args.crossSession
 		? projectIdentity
-			? getNotes(args.db, {
-					projectPath: projectIdentity,
-					type: "ongoing",
-					status,
-				})
+			? getOngoingNotes(args.db, projectIdentity, { ...ongoingScope, status })
 			: []
 		: getNotes(args.db, {
 				sessionId: args.sessionId,

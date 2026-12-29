@@ -5,8 +5,10 @@ import { durableFactImportanceForDomain, type MemoryDomain } from "./domain";
 import { embedTextForProject } from "./embedding";
 import { computeNormalizedHash } from "./normalize-hash";
 import { isOngoingInteractionDurableFactAdmissible } from "./ongoing-interaction-admission";
+import { areEquivalentOngoingSemanticMemories } from "./semantic-equivalence";
 import { areMemorySourcesEligible } from "./source-exclusion";
 import {
+    getMemoriesByProject,
     getMemoryByHash,
     getMemoryById,
     insertMemory,
@@ -95,6 +97,12 @@ export function promoteSessionFactsDurable(
     // or `promoted + refused == emitted` can never be checked: `paired-verify-27` emitted two and promoted one, and
     // the missing one fell through this `continue` with no trace at all.
     let rejectedMalformed = 0;
+    const activeSemanticMemories =
+        domain === "ongoing-interaction"
+            ? getMemoriesByProject(db, projectPath).filter(
+                  (memory) => memory.category === "SEMANTIC_MEMORY",
+              )
+            : [];
     for (const fact of facts) {
         if (
             !fact ||
@@ -132,6 +140,17 @@ export function promoteSessionFactsDurable(
             continue;
         }
 
+        if (domain === "ongoing-interaction" && fact.category === "SEMANTIC_MEMORY") {
+            const equivalentMemory = activeSemanticMemories.find((memory) =>
+                areEquivalentOngoingSemanticMemories(memory.content, fact.content),
+            );
+            if (equivalentMemory) {
+                updateMemorySeenCount(db, equivalentMemory.id);
+                factsPromoted += 1;
+                continue;
+            }
+        }
+
         // Commit-time recheck: a player may exclude the source after a
         // candidate has been parsed but before this publish transaction writes.
         if (!areMemorySourcesEligible(db, projectPath, fact.sourceRefs)) {
@@ -166,6 +185,9 @@ export function promoteSessionFactsDurable(
         };
 
         const memory = insertMemory(db, memoryInput);
+        if (domain === "ongoing-interaction" && fact.category === "SEMANTIC_MEMORY") {
+            activeSemanticMemories.push(memory);
+        }
         newMemoryRefs.push({ memoryId: memory.id, content: memory.content });
         factsPromoted += 1;
     }

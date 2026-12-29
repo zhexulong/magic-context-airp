@@ -45,6 +45,21 @@ export type NoteNudgeTrigger = "historian_complete" | "commit_detected" | "todos
 const STANDING_CONSTRAINT_OPENING =
     "Already brought up in this session — the rule below still stands, and it is not to be raised again:";
 
+export type ActiveGameNoteScope = Readonly<{
+    saveId: string | null;
+    totalDays: number | null;
+}>;
+
+/** The active Game runtime's save scope, read once per note decision. */
+export function activeGameNoteScope(): ActiveGameNoteScope {
+    const saveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+    const raw = process.env.GAMEBUDDY_TOTAL_DAYS?.trim();
+    if (!raw) return { saveId, totalDays: null };
+    const parsed = Number(raw);
+    const totalDays = Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+    return { saveId, totalDays };
+}
+
 export interface NoteNudgeDeliveryEligibility {
     isFirstServe: boolean;
     prefixRewriteCoversAnchor: boolean;
@@ -226,9 +241,12 @@ export function peekNoteNudgeText(
     // THIS session are only CONSTRAINTS - the third row of the domain's state
     // machine, and the reason a resumed session stops bringing a topic up while
     // still not doing the forbidden thing.
-    const activeSaveId = process.env.GAMEBUDDY_SAVE_ID?.trim() || null;
+    const { saveId: activeSaveId, totalDays: currentTotalDays } = activeGameNoteScope();
     const ongoingNotes = projectIdentity
-        ? getOngoingNotes(db, projectIdentity, { saveId: activeSaveId })
+        ? getOngoingNotes(db, projectIdentity, {
+              saveId: activeSaveId,
+              ...(currentTotalDays === null ? {} : { currentTotalDays }),
+          })
         : [];
     const unvoicedOngoing = ongoingNotes.filter((note) => note.voicedSessionId !== sessionId);
     const voicedOngoing = ongoingNotes.filter((note) => note.voicedSessionId === sessionId);

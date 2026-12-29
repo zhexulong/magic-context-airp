@@ -10,6 +10,7 @@ import { addNote } from "../../features/magic-context/storage-notes";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
+    activeGameNoteScope,
     clearNoteNudgeState,
     clearNoteNudgeTriggerOnly,
     getNoteNudgeCooldownCountForTest,
@@ -80,12 +81,26 @@ function makeDb(): Database {
             last_checked_at INTEGER,
             ready_at INTEGER,
             ready_reason TEXT,
+            save_id TEXT,
+            written_at_total_days INTEGER,
+            ongoing_kind TEXT,
+            trigger_kind TEXT,
+            voiced_session_id TEXT,
+            player_locked INTEGER NOT NULL DEFAULT 0,
+            invalid_at_day INTEGER,
+            invalidation_reason TEXT,
+            invalidation_evidence TEXT,
+            superseded_by_note_id INTEGER,
       harness TEXT NOT NULL DEFAULT 'opencode',
       anchor_ordinal INTEGER
     );
     `);
     dbs.push(db);
     return db;
+}
+
+function peekText(...args: Parameters<typeof peekNoteNudgeText>): string | null {
+    return peekNoteNudgeText(...args)?.text ?? null;
 }
 
 function getPersistedRow(db: Database, sessionId: string) {
@@ -111,8 +126,8 @@ describe("note-nudger", () => {
                 "Smart note #42 cannot be checked.\nCondition: CI fails\nReason: dry-run failed: Error: HTTP request failed with status 403\nRepair the condition.",
         });
         onNoteTrigger(db, sessionId, "historian_complete");
-        expect(peekNoteNudgeText(db, sessionId, "u-1")).toBeNull();
-        const text = peekNoteNudgeText(db, sessionId, "u-2")!;
+        expect(peekText(db, sessionId, "u-1")).toBeNull();
+        const text = peekText(db, sessionId, "u-2")!;
         expect(text).toContain("Smart note check unavailable");
         const wrapped = `\n\n<instruction name="deferred_notes">${text}</instruction>`;
         // A failed placement must not consume the notice.
@@ -128,8 +143,8 @@ describe("note-nudger", () => {
         clearNoteNudgeState(db, sessionId);
         for (let turn = 3; turn < 9; turn++) {
             onNoteTrigger(db, sessionId, "todos_complete");
-            expect(peekNoteNudgeText(db, sessionId, `u-${turn}`)).toBeNull();
-            expect(peekNoteNudgeText(db, sessionId, `u-${turn}-next`)).toBeNull();
+            expect(peekText(db, sessionId, `u-${turn}`)).toBeNull();
+            expect(peekText(db, sessionId, `u-${turn}-next`)).toBeNull();
         }
         // A new condition failure is a new state and can notify again.
         addNote(db, "session", {
@@ -138,8 +153,8 @@ describe("note-nudger", () => {
                 "Smart note #42 cannot be checked.\nCondition: release appears\nReason: inaccessible source",
         });
         onNoteTrigger(db, sessionId, "historian_complete");
-        expect(peekNoteNudgeText(db, sessionId, "u-new")).toBeNull();
-        expect(peekNoteNudgeText(db, sessionId, "u-new-next")).toContain("inaccessible source");
+        expect(peekText(db, sessionId, "u-new")).toBeNull();
+        expect(peekText(db, sessionId, "u-new-next")).toContain("inaccessible source");
     });
 
     it("persists trigger deferral and sticky delivery state in session_meta", () => {
@@ -148,7 +163,7 @@ describe("note-nudger", () => {
 
         onNoteTrigger(db, "ses-trigger", "historian_complete");
 
-        expect(peekNoteNudgeText(db, "ses-trigger", "u-1")).toBeNull();
+        expect(peekText(db, "ses-trigger", "u-1")).toBeNull();
         expect(getPersistedRow(db, "ses-trigger")).toEqual({
             triggerPending: 1,
             triggerMessageId: "u-1",
@@ -156,7 +171,7 @@ describe("note-nudger", () => {
             stickyMessageId: "",
         });
 
-        const text = peekNoteNudgeText(db, "ses-trigger", "u-2");
+        const text = peekText(db, "ses-trigger", "u-2");
         expect(text).toContain("0 notes ready, 1 active");
         expect(text).toContain("#1 Follow up later.");
 
@@ -170,7 +185,7 @@ describe("note-nudger", () => {
         });
         expect(getNoteNudgeAnchors(db, "ses-trigger")).toEqual([{ messageId: "u-2", text: text! }]);
         expect(getStickyNoteNudge(db, "ses-trigger")).toBeNull();
-        expect(peekNoteNudgeText(db, "ses-trigger", "u-3")).toBeNull();
+        expect(peekText(db, "ses-trigger", "u-3")).toBeNull();
     });
 
     it("returns null when no notes exist even if triggered", () => {
@@ -193,10 +208,10 @@ describe("note-nudger", () => {
 
         onNoteTrigger(db, "ses-read-watermark", "commit_detected");
         // First peek records the trigger-time message so it gets deferred.
-        expect(peekNoteNudgeText(db, "ses-read-watermark", "u-1", undefined, true)).toBeNull();
+        expect(peekText(db, "ses-read-watermark", "u-1", undefined, true)).toBeNull();
         // Subsequent peek on a new user message: the read watermark is newer
         // than all note activity AND the read is still visible → suppress.
-        expect(peekNoteNudgeText(db, "ses-read-watermark", "u-2", undefined, true)).toBeNull();
+        expect(peekText(db, "ses-read-watermark", "u-2", undefined, true)).toBeNull();
     });
 
     it("re-nudges after work boundary when prior ctx_note(read) is no longer visible (dropped/aged/reduced)", () => {
@@ -212,11 +227,11 @@ describe("note-nudger", () => {
         // A work-boundary trigger fires (commit/historian/todos).
         onNoteTrigger(db, "ses-read-dropped", "historian_complete");
         // Defer first peek (trigger-time message).
-        expect(peekNoteNudgeText(db, "ses-read-dropped", "u-1", undefined, false)).toBeNull();
+        expect(peekText(db, "ses-read-dropped", "u-1", undefined, false)).toBeNull();
         // Subsequent peek: read watermark is newer than note activity, BUT the
         // read is NO LONGER visible (compactified, ctx_reduce'd, or aged out).
         // The agent has lost note visibility, so re-surface the reminder.
-        expect(peekNoteNudgeText(db, "ses-read-dropped", "u-2", undefined, false)).toContain(
+        expect(peekText(db, "ses-read-dropped", "u-2", undefined, false)).toContain(
             "0 notes ready, 1 active",
         );
     });
@@ -251,10 +266,10 @@ describe("note-nudger", () => {
 
         onNoteTrigger(db, "ses-new-activity", "historian_complete");
         // Defer first peek (trigger-time message).
-        expect(peekNoteNudgeText(db, "ses-new-activity", "u-1")).toBeNull();
+        expect(peekText(db, "ses-new-activity", "u-1")).toBeNull();
         // On the next user message, the nudge fires because one note is newer
         // than the last read watermark.
-        expect(peekNoteNudgeText(db, "ses-new-activity", "u-2")).toContain(
+        expect(peekText(db, "ses-new-activity", "u-2")).toContain(
             "0 notes ready, 2 active",
         );
     });
@@ -264,7 +279,7 @@ describe("note-nudger", () => {
         addNote(db, "session", { sessionId: "ses-clear", content: "Circle back." });
 
         onNoteTrigger(db, "ses-clear", "historian_complete");
-        const text = peekNoteNudgeText(db, "ses-clear", "u-2");
+        const text = peekText(db, "ses-clear", "u-2");
         markNoteNudgeDelivered(db, "ses-clear", text!, "u-2");
 
         clearNoteNudgeState(db, "ses-clear");
@@ -288,8 +303,8 @@ describe("note-nudger", () => {
         addNote(db, "session", { sessionId: "ses-cooldown", content: "Circle back." });
 
         onNoteTrigger(db, "ses-cooldown", "todos_complete");
-        expect(peekNoteNudgeText(db, "ses-cooldown", "u-1")).toBeNull();
-        const text = peekNoteNudgeText(db, "ses-cooldown", "u-2");
+        expect(peekText(db, "ses-cooldown", "u-1")).toBeNull();
+        const text = peekText(db, "ses-cooldown", "u-2");
         expect(text).toContain("0 notes ready, 1 active");
         markNoteNudgeDelivered(db, "ses-cooldown", text!, "u-2");
 
@@ -297,16 +312,16 @@ describe("note-nudger", () => {
         // uses — lands inside the 15-minute window, so the peek consumes the trigger
         // instead of nudging again.
         onNoteTrigger(db, "ses-cooldown", "historian_complete");
-        expect(peekNoteNudgeText(db, "ses-cooldown", "u-3")).toBeNull();
-        expect(peekNoteNudgeText(db, "ses-cooldown", "u-4")).toBeNull();
+        expect(peekText(db, "ses-cooldown", "u-3")).toBeNull();
+        expect(peekText(db, "ses-cooldown", "u-4")).toBeNull();
         expect(getPersistedRow(db, "ses-cooldown")?.triggerPending).toBe(0);
 
         // With the window expired, the same arm delivers again — the suppression above
         // was the cooldown and nothing else.
         onNoteTrigger(db, "ses-cooldown", "historian_complete");
         resetNoteNudgeCooldownOnly("ses-cooldown");
-        expect(peekNoteNudgeText(db, "ses-cooldown", "u-5")).toBeNull();
-        expect(peekNoteNudgeText(db, "ses-cooldown", "u-6")).toContain("0 notes ready, 1 active");
+        expect(peekText(db, "ses-cooldown", "u-5")).toBeNull();
+        expect(peekText(db, "ses-cooldown", "u-6")).toContain("0 notes ready, 1 active");
     });
 
     it("shows a different note on each delivery and replays a delivery byte-identically", () => {
@@ -323,15 +338,15 @@ describe("note-nudger", () => {
         // Two consecutive deliveries: each is a fresh trigger after the
         // previous one was marked delivered, so the pick counter advances.
         onNoteTrigger(db, sessionId, "historian_complete");
-        expect(peekNoteNudgeText(db, sessionId, "u-1")).toBeNull();
-        const first = peekNoteNudgeText(db, sessionId, "u-2");
+        expect(peekText(db, sessionId, "u-1")).toBeNull();
+        const first = peekText(db, sessionId, "u-2");
         expect(first).not.toBeNull();
         markNoteNudgeDelivered(db, sessionId, first!, "u-2");
 
         resetNoteNudgeCooldownOnly(sessionId);
         onNoteTrigger(db, sessionId, "todos_complete");
-        expect(peekNoteNudgeText(db, sessionId, "u-3")).toBeNull();
-        const second = peekNoteNudgeText(db, sessionId, "u-4");
+        expect(peekText(db, sessionId, "u-3")).toBeNull();
+        const second = peekText(db, sessionId, "u-4");
         expect(second).not.toBeNull();
         markNoteNudgeDelivered(db, sessionId, second!, "u-4");
 
@@ -357,8 +372,8 @@ describe("note-nudger", () => {
         ).run("Ready smart item");
 
         onNoteTrigger(db, sessionId, "historian_complete");
-        expect(peekNoteNudgeText(db, sessionId, "u-1", "git:project-a")).toBeNull();
-        const text = peekNoteNudgeText(db, sessionId, "u-2", "git:project-a");
+        expect(peekText(db, sessionId, "u-1", "git:project-a")).toBeNull();
+        const text = peekText(db, sessionId, "u-2", "git:project-a");
 
         expect(text).toContain("1 notes ready, 1 active");
         expect(text).toContain("#2 Ready smart item");
@@ -379,6 +394,77 @@ describe("note-nudger", () => {
             { messageId: "m1", text: "one" },
             { messageId: "m2", text: "two" },
         ]);
+    });
+
+    it("reads the active Game note save scope from the environment with strict totalDays parsing", () => {
+        const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
+        const prevTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+        try {
+            process.env.GAMEBUDDY_SAVE_ID = "  save_scope_1  ";
+            process.env.GAMEBUDDY_TOTAL_DAYS = "12";
+            expect(activeGameNoteScope()).toEqual({ saveId: "save_scope_1", totalDays: 12 });
+            process.env.GAMEBUDDY_TOTAL_DAYS = "0";
+            expect(activeGameNoteScope()).toEqual({ saveId: "save_scope_1", totalDays: null });
+            delete process.env.GAMEBUDDY_SAVE_ID;
+            delete process.env.GAMEBUDDY_TOTAL_DAYS;
+            expect(activeGameNoteScope()).toEqual({ saveId: null, totalDays: null });
+        } finally {
+            if (prevSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+            else process.env.GAMEBUDDY_SAVE_ID = prevSaveId;
+            if (prevTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+            else process.env.GAMEBUDDY_TOTAL_DAYS = prevTotalDays;
+        }
+    });
+
+    it("nudges only the active save's live notes, excluding other saves and days past invalid_at_day", () => {
+        const db = makeDb();
+        const projectPath = "gamebuddy:companion:continuity:nudge_save_scope";
+        const sessionId = "ses-nudge-save-scope";
+        const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
+        const prevTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+        try {
+            process.env.GAMEBUDDY_SAVE_ID = "save_b";
+            process.env.GAMEBUDDY_TOTAL_DAYS = "10";
+            addNote(db, "ongoing", {
+                projectPath,
+                content: "other save thought",
+                ongoingKind: "personal_thought",
+                saveId: "save_a",
+                writtenAtTotalDays: 8,
+                replaceActive: false,
+            });
+            addNote(db, "ongoing", {
+                projectPath,
+                content: "expired save_b thought",
+                ongoingKind: "personal_thought",
+                saveId: "save_b",
+                writtenAtTotalDays: 8,
+                replaceActive: false,
+            });
+            db.prepare("UPDATE notes SET invalid_at_day = 10 WHERE content = ?").run(
+                "expired save_b thought",
+            );
+            addNote(db, "ongoing", {
+                projectPath,
+                content: "live save_b thought",
+                ongoingKind: "personal_thought",
+                saveId: "save_b",
+                writtenAtTotalDays: 9,
+                replaceActive: false,
+            });
+            onNoteTrigger(db, sessionId, "historian_complete");
+            const envelope = peekNoteNudgeText(db, sessionId, "u-1", projectPath);
+            const text = peekNoteNudgeText(db, sessionId, "u-2", projectPath);
+            expect(envelope).toBeNull();
+            expect(text?.text).toContain("live save_b thought");
+            expect(text?.text).not.toContain("other save thought");
+            expect(text?.text).not.toContain("expired save_b thought");
+        } finally {
+            if (prevSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+            else process.env.GAMEBUDDY_SAVE_ID = prevSaveId;
+            if (prevTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+            else process.env.GAMEBUDDY_TOTAL_DAYS = prevTotalDays;
+        }
     });
 
     it("drops cooldown entries once their window has passed instead of keeping one per session forever", () => {

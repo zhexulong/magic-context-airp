@@ -419,6 +419,95 @@ describe("promotion", () => {
             ).toEqual(["PROJECT_RULES"]);
         });
 
+        it("skips a historian paraphrase of a dreamer-written mossy-tree agreement without stacking", () => {
+            db = makeMemoryDatabase();
+            const dreamerTree = "地里那棵长青苔的树说好先不动，留着一块看。";
+            const historianTree = "我们约定：地里那棵长了青苔的树先别动，等你回来一起看。";
+            const dreamer = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "SEMANTIC_MEMORY",
+                content: dreamerTree,
+                sourceType: "dreamer",
+                importance: 75,
+            });
+
+            const result = promoteSessionFactsDurable(
+                db,
+                "ses-historian",
+                "/repo/project",
+                [{ category: "SEMANTIC_MEMORY", content: historianTree }],
+                "ongoing-interaction",
+            );
+
+            expect(result.newMemoryRefs).toEqual([]);
+            expect(result.factsPromoted).toBe(1);
+            expect(result.factsRejected).toEqual({
+                category: 0,
+                admission: 0,
+                exclusion: 0,
+                malformed: 0,
+            });
+            expect(
+                getMemoriesByProject(db, "/repo/project")
+                    .filter((memory) => memory.category === "SEMANTIC_MEMORY")
+                    .map((memory) => memory.content),
+            ).toEqual([dreamerTree]);
+            expect(getMemoryById(db, dreamer.id)?.seenCount).toBe(2);
+        });
+
+        it("keeps distinct villager SEMANTIC_MEMORY facts separate from historian promotion", () => {
+            db = makeMemoryDatabase();
+            const robin = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "SEMANTIC_MEMORY",
+                content: "你告诉我，镇上你最愿意和罗宾聊天。",
+                sourceType: "dreamer",
+            });
+            const emily = promoteSessionFactsDurable(
+                db,
+                "ses-historian",
+                "/repo/project",
+                [{ category: "SEMANTIC_MEMORY", content: "你告诉我，镇上你最愿意和艾米丽聊天。" }],
+                "ongoing-interaction",
+            );
+            expect(emily.factsPromoted).toBe(1);
+            expect(emily.newMemoryRefs).toHaveLength(1);
+            expect(
+                getMemoriesByProject(db, "/repo/project")
+                    .filter((memory) => memory.category === "SEMANTIC_MEMORY")
+                    .map((memory) => memory.content)
+                    .sort(),
+            ).toEqual([robin.content, "你告诉我，镇上你最愿意和艾米丽聊天。"].sort());
+        });
+
+        it("keeps distinct-actor phone facts separate from historian promotion", () => {
+            db = makeMemoryDatabase();
+            const d5Fifth = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "SEMANTIC_MEMORY",
+                content:
+                    "半夜偶尔还会下意识摸手机看看有没有消息，翻个身又能睡着，那旧习惯还没褪干净。",
+                sourceType: "dreamer",
+            });
+            const d5Fourth = promoteSessionFactsDurable(
+                db,
+                "ses-historian",
+                "/repo/project",
+                [
+                    {
+                        category: "SEMANTIC_MEMORY",
+                        content:
+                            "你夜里最怕手机响，那是城里加班熬出来的；搬来农场后躺下踏实多了。",
+                    },
+                ],
+                "ongoing-interaction",
+            );
+            expect(d5Fourth.factsPromoted).toBe(1);
+            expect(d5Fourth.newMemoryRefs).toHaveLength(1);
+            expect(getMemoriesByProject(db, "/repo/project")).toHaveLength(2);
+            expect(getMemoryById(db, d5Fifth.id)?.seenCount).toBe(1);
+        });
+
         it("rejects coding categories in ongoing-interaction, so the gate is no wider than the taxonomy", () => {
             db = makeMemoryDatabase();
             // The historian's fact parser restricts first, but this gate must not be correct only by accident:

@@ -255,4 +255,64 @@ describe("createCtxNoteTool prepareArguments", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("isolates ongoing-interaction ctx_note reads by active saveId and invalid day", async () => {
+		const db = createTestDb();
+		const prevSaveId = process.env.GAMEBUDDY_SAVE_ID;
+		const prevTotalDays = process.env.GAMEBUDDY_TOTAL_DAYS;
+		try {
+			const tool = createCtxNoteTool({ db, memoryDomain: "ongoing-interaction" });
+			const ctx = fakeContext("ses-save-isolation", process.cwd()) as never;
+			process.env.GAMEBUDDY_SAVE_ID = "save_alpha";
+			process.env.GAMEBUDDY_TOTAL_DAYS = "4";
+			const writtenAlpha = await tool.execute(
+				"write-alpha",
+				{ action: "write", content: "alpha-save-note", note_ids: [] },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(writtenAlpha.isError).not.toBe(true);
+			process.env.GAMEBUDDY_SAVE_ID = "save_beta";
+			process.env.GAMEBUDDY_TOTAL_DAYS = "6";
+			const writtenBeta = await tool.execute(
+				"write-beta",
+				{ action: "write", content: "beta-save-note", note_ids: [] },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(writtenBeta.isError).not.toBe(true);
+			const rows = db
+				.prepare("SELECT id, content FROM notes ORDER BY id ASC")
+				.all() as Array<{ id: number; content: string }>;
+			const alphaId = rows.find((row) => row.content === "alpha-save-note")?.id;
+			expect(alphaId).toBeDefined();
+			const glance = await tool.execute(
+				"read-beta",
+				{ action: "read", note_ids: [] },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			const glanceText = glance.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+			expect(glanceText).toContain("beta-save-note");
+			expect(glanceText).not.toContain("alpha-save-note");
+			const foreign = await tool.execute(
+				"read-alpha-by-id",
+				{ action: "read", note_ids: [alphaId!] },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			const foreignText = foreign.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+			expect(foreignText).toContain(`Note #${String(alphaId)}: not_found`);
+		} finally {
+			if (prevSaveId === undefined) delete process.env.GAMEBUDDY_SAVE_ID;
+			else process.env.GAMEBUDDY_SAVE_ID = prevSaveId;
+			if (prevTotalDays === undefined) delete process.env.GAMEBUDDY_TOTAL_DAYS;
+			else process.env.GAMEBUDDY_TOTAL_DAYS = prevTotalDays;
+			closeQuietly(db);
+		}
+	});
 });

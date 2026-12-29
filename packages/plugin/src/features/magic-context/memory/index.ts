@@ -6,6 +6,7 @@ export * from "./embedding-cache";
 export * from "./normalize-hash";
 export * from "./ongoing-interaction-admission";
 export * from "./project-identity";
+export * from "./semantic-equivalence";
 export type { PromotedMemoryRef } from "./promotion";
 export { embedPromotedFacts, promoteSessionFactsDurable } from "./promotion";
 export * from "./source-exclusion";

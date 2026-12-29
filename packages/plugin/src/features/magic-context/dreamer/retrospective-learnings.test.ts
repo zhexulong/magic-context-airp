@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
-import { getMemoriesByProject } from "../memory";
+import { getMemoriesByProject, promoteSessionFactsDurable } from "../memory";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { getUserMemoryCandidates } from "../user-memory/storage-user-memory";
@@ -342,5 +342,135 @@ describe("applyRetrospectiveLearnings avoids silent near-duplicate swallowing", 
         });
         expect(second.memoryWritten).toBe(3);
         expect(getMemoriesByProject(database, PROJECT)).toHaveLength(6);
+    });
+});
+
+describe("cross-writer ongoing-interaction SEMANTIC_MEMORY equivalence (9cd663e6 #2/#4)", () => {
+    const DREAMER_TREE = "地里那棵长青苔的树说好先不动，留着一块看。";
+    const HISTORIAN_TREE = "我们约定：地里那棵长了青苔的树先别动，等你回来一起看。";
+
+    test("dreamer skips a paraphrase of a historian-written mossy-tree agreement", () => {
+        const database = freshDb();
+        db = database;
+        const historian = promoteSessionFactsDurable(
+            database,
+            "ses-historian",
+            PROJECT,
+            [{ category: "SEMANTIC_MEMORY", content: HISTORIAN_TREE }],
+            "ongoing-interaction",
+        );
+        expect(historian.factsPromoted).toBe(1);
+
+        const dreamer = applyRetrospectiveLearnings({
+            db: database,
+            projectIdentity: PROJECT,
+            sourceSessionId: "reflect",
+            learnings: [
+                { route: "memory", category: "SEMANTIC_MEMORY", content: DREAMER_TREE },
+            ],
+            userMemoryCollectionEnabled: false,
+            memoryDomain: "ongoing-interaction",
+        });
+
+        expect(dreamer.memoryWritten).toBe(0);
+        expect(
+            getMemoriesByProject(database, PROJECT)
+                .filter((memory) => memory.category === "SEMANTIC_MEMORY")
+                .map((memory) => memory.content),
+        ).toEqual([HISTORIAN_TREE]);
+    });
+
+    test("historian skips a paraphrase of a dreamer-written mossy-tree agreement", () => {
+        const database = freshDb();
+        db = database;
+        const dreamer = applyRetrospectiveLearnings({
+            db: database,
+            projectIdentity: PROJECT,
+            sourceSessionId: "reflect",
+            learnings: [
+                { route: "memory", category: "SEMANTIC_MEMORY", content: DREAMER_TREE },
+            ],
+            userMemoryCollectionEnabled: false,
+            memoryDomain: "ongoing-interaction",
+        });
+        expect(dreamer.memoryWritten).toBe(1);
+
+        const historian = promoteSessionFactsDurable(
+            database,
+            "ses-historian",
+            PROJECT,
+            [{ category: "SEMANTIC_MEMORY", content: HISTORIAN_TREE }],
+            "ongoing-interaction",
+        );
+
+        expect(historian.newMemoryRefs).toEqual([]);
+        expect(historian.factsPromoted).toBe(1);
+        expect(historian.factsRejected).toEqual({
+            category: 0,
+            admission: 0,
+            exclusion: 0,
+            malformed: 0,
+        });
+        const active = getMemoriesByProject(database, PROJECT).filter(
+            (memory) => memory.category === "SEMANTIC_MEMORY",
+        );
+        expect(active.map((memory) => memory.content)).toEqual([DREAMER_TREE]);
+        expect(active[0]?.seenCount).toBe(2);
+    });
+
+    test("dreamer keeps d5-probe-01 #4 and #5 distinct instead of collapsing different actors", () => {
+        const database = freshDb();
+        db = database;
+        const first = "你夜里最怕手机响，那是城里加班熬出来的；搬来农场后躺下踏实多了。";
+        const second = "半夜偶尔还会下意识摸手机看看有没有消息，翻个身又能睡着，那旧习惯还没褪干净。";
+        const applied = applyRetrospectiveLearnings({
+            db: database,
+            projectIdentity: PROJECT,
+            sourceSessionId: "reflect",
+            learnings: [
+                { route: "memory", category: "SEMANTIC_MEMORY", content: first },
+                { route: "memory", category: "SEMANTIC_MEMORY", content: second },
+            ],
+            userMemoryCollectionEnabled: false,
+            memoryDomain: "ongoing-interaction",
+        });
+        expect(applied.memoryWritten).toBe(2);
+        expect(
+            getMemoriesByProject(database, PROJECT)
+                .filter((memory) => memory.category === "SEMANTIC_MEMORY")
+                .map((memory) => memory.content)
+                .sort(),
+        ).toEqual([first, second].sort());
+    });
+
+    test("equivalence helper rejects polarity flips, entity/action swaps, distinct actors, and accepts mossy-tree paraphrase", async () => {
+        const { areEquivalentOngoingSemanticMemories } = await import(
+            "../memory/semantic-equivalence"
+        );
+        expect(areEquivalentOngoingSemanticMemories(DREAMER_TREE, HISTORIAN_TREE)).toBe(true);
+        expect(
+            areEquivalentOngoingSemanticMemories(
+                "你告诉我，一到下雨天你从不喝冰水，只喜欢泡一大杯热姜茶暖暖手。",
+                "你告诉我，一到下雨天你不再喝热姜茶了，现在只喜欢喝冰水。",
+            ),
+        ).toBe(false);
+        expect(
+            areEquivalentOngoingSemanticMemories(
+                "你告诉我，镇上你最愿意和罗宾聊天。",
+                "你告诉我，镇上你最愿意和艾米丽聊天。",
+            ),
+        ).toBe(false);
+        expect(
+            areEquivalentOngoingSemanticMemories(
+                "你告诉我，以后早上我先去河边钓鱼。",
+                "你告诉我，以后早上我先去地里浇水。",
+            ),
+        ).toBe(false);
+        expect(
+            areEquivalentOngoingSemanticMemories(
+                "你夜里最怕手机响，那是城里加班熬出来的；搬来农场后躺下踏实多了。",
+                "半夜偶尔还会下意识摸手机看看有没有消息，翻个身又能睡着，那旧习惯还没褪干净。",
+            ),
+        ).toBe(false);
     });
 });

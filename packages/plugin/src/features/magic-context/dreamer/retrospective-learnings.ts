@@ -6,13 +6,13 @@ import {
     type MemoryDomain,
 } from "../memory/domain";
 import { computeNormalizedHash } from "../memory/normalize-hash";
+import { areEquivalentOngoingSemanticMemories } from "../memory/semantic-equivalence";
 import {
     getMemoriesByProject,
     getMemoryByHash,
     insertMemory,
     supersededMemory,
 } from "../memory/storage-memory";
-import { extractDistinctiveCjkQueryTokens } from "../memory/storage-memory-fts";
 import type { MemoryCategory } from "../memory/types";
 import { insertUserMemoryCandidates } from "../user-memory/storage-user-memory";
 
@@ -258,6 +258,20 @@ export function applyRetrospectiveLearnings(args: {
                 computeNormalizedHash(learning.content),
             );
             if (existing) continue;
+
+            const isOngoingSemantic =
+                args.memoryDomain === "ongoing-interaction" &&
+                learning.category === "SEMANTIC_MEMORY";
+            if (
+                isOngoingSemantic &&
+                !learning.supersedes &&
+                activeSemanticMemories.some((prev) =>
+                    areEquivalentOngoingSemanticMemories(prev.content, learning.content),
+                )
+            ) {
+                continue;
+            }
+
             const inserted = insertMemory(args.db, {
                 projectPath: args.projectIdentity,
                 category: learning.category,
@@ -274,20 +288,21 @@ export function applyRetrospectiveLearnings(args: {
                 ),
                 metadataJson: JSON.stringify({ source: args.source ?? "retrospective" }),
             });
-            if (
-                args.memoryDomain === "ongoing-interaction" &&
-                learning.category === "SEMANTIC_MEMORY" &&
-                learning.supersedes
-            ) {
-                for (const prev of activeSemanticMemories) {
-                    if (
-                        prev.id !== inserted.id &&
-                        (prev.content.includes(learning.supersedes) ||
-                            areNearDuplicateStatements(prev.content, learning.supersedes))
-                    ) {
-                        supersededMemory(args.db, prev.id, inserted.id);
+            if (isOngoingSemantic) {
+                if (learning.supersedes) {
+                    for (let index = activeSemanticMemories.length - 1; index >= 0; index -= 1) {
+                        const prev = activeSemanticMemories[index];
+                        if (
+                            prev.id !== inserted.id &&
+                            (prev.content.includes(learning.supersedes) ||
+                                areNearDuplicateStatements(prev.content, learning.supersedes))
+                        ) {
+                            supersededMemory(args.db, prev.id, inserted.id);
+                            activeSemanticMemories.splice(index, 1);
+                        }
                     }
                 }
+                activeSemanticMemories.push(inserted);
             }
             result.memoryWritten += 1;
             continue;
